@@ -48,6 +48,7 @@ V8 までの Hub（Electron・Node.js）を、Rust で作り直す。目的は�
 | claude の起動 | `cmd /c claude …` | `claude.exe` を直接起動（PATH に `claude.cmd` しか無いときだけ cmd を通す）。セッションごとの cmd.exe が無くなる |
 | 子のプロセスの後始末 | `taskkill /T /F` | セッションごとのジョブ（Job Object）にまとめる。止めるとき・Hub が落ちたときに、まとめて終わる（`taskkill /T` も念のため行う） |
 | メモリの表示 | なし | Hub 自身と、セッションごと（claude とその子）のメモリを数える（`ui:memory`） |
+| 会話の記録（chat log） | なし | Claude Code の `.jsonl` から発言・ツール名・要約の位置を 5 秒ごとに増えた分だけ写し、`session_send` とあわせて `<exe のフォルダ>\log\<YYYY-MM-DD>.jsonl`（書けないときはデータのフォルダ）へ積み上げる。画面の「📒 記録」から検索・切替（MCP からは読めない） |
 
 データ（`hub.json`）の形は V8 と同じ。V9 は `%APPDATA%\buildersloop-hub-v9` を使い、初回だけ V8 のデータをコピーして引き継ぐ（V8 のデータは変えない。V8 と同時に動かせる）。
 

@@ -344,6 +344,35 @@ impl ClaudeStatus {
         let st = self.state.lock();
         st.map.as_ref().and_then(|m| m.get(session_id)).map(|e| e.status.clone()).unwrap_or_default()
     }
+
+    /// 各セッションの pid（自身と子孫）に一致する、いまの会話の ID（/clear で変わったときに見つける）。
+    /// 状態のファイルだけを読む（重い `claude agents --json` は起動しない）。
+    pub fn conv_ids_for_pids(&self, pid_lists: &[Vec<u32>]) -> Vec<Option<String>> {
+        if pid_lists.iter().all(|p| p.is_empty()) {
+            return vec![None; pid_lists.len()];
+        }
+        let map = self.read_files().or_else(|| {
+            let st = self.state.lock();
+            if st.at.map(|a| a.elapsed() <= self.max_age).unwrap_or(false) {
+                st.map.clone()
+            } else {
+                None
+            }
+        });
+        let Some(map) = map else { return vec![None; pid_lists.len()] };
+        pid_lists
+            .iter()
+            .map(|pids| {
+                if pids.is_empty() {
+                    return None;
+                }
+                map.iter()
+                    .filter(|(_, e)| e.pid.map(|p| pids.contains(&p)).unwrap_or(false))
+                    .max_by_key(|(_, e)| e.updated_at)
+                    .map(|(id, _)| id.clone())
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

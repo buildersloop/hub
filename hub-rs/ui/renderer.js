@@ -297,9 +297,9 @@ function sendBounds() {
 }
 
 // ---------------------------------------------------------------- モーダル
-function modal(content) {
+function modal(content, wide = false) {
   const m = $('#modal');
-  m.replaceChildren(el('div', { className: 'card' }, content));
+  m.replaceChildren(el('div', { className: wide ? 'card wide' : 'card' }, content));
   m.classList.remove('hidden');
   window.hub.invoke('browser:visible', false);
 }
@@ -600,6 +600,112 @@ async function openSessionMcp(s) {
       } }))]);
 }
 
+// ---------------------------------------------------------------- 会話の記録（人の画面だけ。MCP からは読めない）
+function fmtClock(at) {
+  if (!at) return '--:--:--';
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? String(at).slice(11, 19) || '--:--:--' : d.toTimeString().slice(0, 8);
+}
+// ツールの名前の一覧を、出た順に「Bash×3、Read」の形にまとめる
+function toolSummary(tools) {
+  const m = new Map();
+  for (const t of tools || []) m.set(t, (m.get(t) || 0) + 1);
+  return [...m].map(([t, n]) => (n > 1 ? `${t}×${n}` : t)).join('、');
+}
+async function openChatLog() {
+  const info = await api('chatlog:info');
+  const toggle = el('input', { type: 'checkbox', checked: !!info.enabled, style: 'width:auto' });
+  const toggleLbl = el('span', { textContent: info.enabled ? '残す' : '残さない' });
+  toggle.onchange = async () => {
+    const next = await api('chatlog:set', { enabled: toggle.checked });
+    toggleLbl.textContent = next.enabled ? '残す' : '残さない';
+    S.settings.chatLog = next.enabled;
+    toast(next.enabled ? '会話の記録を「残す」にしました' : '会話の記録を「残さない」にしました');
+  };
+  const daySel = el('select', { style: 'min-width:130px' });
+  const fillDays = (days, keep) => {
+    daySel.replaceChildren(...(days.length ? days.map((d) => el('option', { value: d, textContent: d })) : [el('option', { value: '', textContent: '（記録なし）' })]));
+    if (keep && days.includes(keep)) daySel.value = keep;
+  };
+  fillDays(info.days || []);
+
+  const bizSel = el('select', { style: 'max-width:180px' },
+    el('option', { value: '', textContent: 'すべての事業' }),
+    ...S.businesses.map((b) => el('option', { value: b.id, textContent: b.name })));
+  const sessSel = el('select', { style: 'max-width:180px' });
+  const fillSessions = () => {
+    const prev = sessSel.value;
+    const bid = bizSel.value;
+    const list = S.sessions.filter((s) => !bid || s.businessId === bid);
+    sessSel.replaceChildren(el('option', { value: '', textContent: 'すべてのセッション' }), ...list.map((s) => el('option', { value: s.id, textContent: s.name })));
+    if (list.some((s) => s.id === prev)) sessSel.value = prev;
+  };
+  fillSessions();
+  const qInp = el('input', { placeholder: '言葉で探す', style: 'flex:1;min-width:160px' });
+  const stat = el('div', { style: 'color:#8a8a8a;font-size:12px;margin:4px 0' });
+  const listBox = el('div', { className: 'cl-list' });
+
+  const kindLabel = (r) => {
+    if (r.kind === 'user') return [r.fromAgent ? '人(連絡)' : '人', 'cl-k-user'];
+    if (r.kind === 'claude') return ['Claude', 'cl-k-claude'];
+    if (r.kind === 'tools') return ['ツール', 'cl-k-tools'];
+    if (r.kind === 'send') return ['連絡', 'cl-k-send'];
+    if (r.kind === 'summary') return ['要約', 'cl-k-summary'];
+    return [r.kind || '', ''];
+  };
+  const statusLabel = (st) => st === 'queued' ? '[預かり]' : st === 'delivered' ? '[配達]' : '[送信]';
+
+  const load = async () => {
+    const day = daySel.value;
+    if (!day) {
+      stat.textContent = '記録はまだありません。';
+      listBox.replaceChildren(el('div', { style: 'color:#8a8a8a;padding:12px;text-align:center', textContent: '会話の記録はまだありません（5 秒ごとに自動で写します）。' }));
+      return;
+    }
+    const rows = await api('chatlog:read', { day, business: bizSel.value || undefined, session: sessSel.value || undefined, q: qInp.value.trim() || undefined, limit: 2000 });
+    stat.textContent = `${day}：${rows.length} 件を表示（新しい順・最大 2000 件）`;
+    if (!rows.length) {
+      listBox.replaceChildren(el('div', { style: 'color:#8a8a8a;padding:12px;text-align:center', textContent: '条件に合う記録はありません。' }));
+      return;
+    }
+    listBox.replaceChildren(...rows.map((r) => {
+      const [kl, kc] = kindLabel(r);
+      const who = r.kind === 'send' ? `${r.from || '不明'} → ${r.to || ''}` : (r.name || '');
+      const body = r.kind === 'tools' ? toolSummary(r.tools) : r.kind === 'send' ? `${statusLabel(r.status)} ${r.text || ''}` : (r.text || '');
+      const tip = [r.businessName, r.role ? `役割：${r.role}` : '', r.session ? `ID：${r.session}` : ''].filter(Boolean).join(' ／ ');
+      return el('div', { className: 'cl-row' },
+        el('span', { className: 'cl-time', textContent: fmtClock(r.at), title: r.at || '' }),
+        el('span', { className: 'cl-name', textContent: who, title: tip }),
+        el('span', { className: 'cl-kind ' + kc, textContent: kl }),
+        el('span', { className: 'cl-text', textContent: body }));
+    }));
+  };
+
+  let timer = null;
+  daySel.onchange = load;
+  bizSel.onchange = () => { fillSessions(); load(); };
+  sessSel.onchange = load;
+  qInp.oninput = () => { clearTimeout(timer); timer = setTimeout(load, 200); };
+  qInp.onkeydown = (e) => { if (e.key === 'Enter') { clearTimeout(timer); load(); } };
+
+  const reloadBtn = el('button', { textContent: '更新', onclick: async () => { const cur = daySel.value; const fresh = await api('chatlog:info'); fillDays(fresh.days || [], cur); load(); } });
+  const openDirBtn = el('button', { textContent: 'フォルダを開く', onclick: () => api('chatlog:openDir') });
+
+  modal([
+    el('h3', { textContent: '📒 会話の記録' }),
+    el('div', { style: 'display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:6px' },
+      el('label', { style: 'display:inline-flex;gap:6px;align-items:center;margin:0;color:#d4d4d4;font-size:13px;cursor:pointer' }, toggle, '会話を記録する（', toggleLbl, '）'),
+      el('div', { style: 'display:flex;gap:6px;align-items:center' }, openDirBtn)),
+    el('div', { style: 'font-size:12px;color:#8a8a8a;word-break:break-all;margin-bottom:4px', textContent: `置き場：${info.dir}（${info.sourceLabel || ''}）` }),
+    el('div', { style: 'font-size:11px;color:#8a8a8a;margin-bottom:8px', textContent: '※ 人の発言・Claude の返事・使ったツールの名前・AI 同士の連絡を残します（ツールの引数や結果・thinking は残しません）。MCP からは読めません。秘密の値が入りうるため、フォルダの扱いに注意してください。' }),
+    el('div', { className: 'cl-bar' }, daySel, bizSel, sessSel, qInp, reloadBtn),
+    stat,
+    listBox,
+    el('div', { className: 'btns' }, el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))
+  ], true);
+  load();
+}
+
 // ---------------------------------------------------------------- ログ
 function addLog(e) {
   const box = $('#log');
@@ -639,6 +745,7 @@ async function init() {
   document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => api('ui:set', { view: b.dataset.view }));
   document.querySelectorAll('[data-dock]').forEach((b) => b.onclick = () => api('browser:mode', b.dataset.dock));
   $('#btnMcp').onclick = openMcp;
+  $('#btnChatLog').onclick = openChatLog;
   $('#btnLight').onclick = openLight;
   refreshMemory(); setInterval(refreshMemory, 15000);
   $('#btnConn').onclick = openConnManager;

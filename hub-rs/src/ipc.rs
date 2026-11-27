@@ -13,10 +13,10 @@ pub struct UiInfo {
     pub notices: Vec<String>,
 }
 
-/// チャンネルの許可リスト（JS 版の preload.js と同じ頭）
+/// チャンネルの許可リスト（JS 版の preload.js と同じ頭＋V9 の会話の記録）
 pub fn allowed(ch: &str) -> bool {
     let head = ch.split([':', '.']).next().unwrap_or("");
-    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings"].contains(&head)
+    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings", "chatlog"].contains(&head)
 }
 
 fn s(a: &[Value], i: usize) -> Result<String> {
@@ -43,6 +43,7 @@ pub fn ui_settings(hub: &Hub, info: &UiInfo) -> Value {
         "orgRules": d.settings.org_rules,
         "sleepIdleMin": d.settings.sleep_idle_min.unwrap_or(0),
         "lowMemory": d.settings.low_memory.unwrap_or(false),
+        "chatLog": d.settings.chat_log != Some(false),
         "version": info.version,
         "inheritedFrom": d.settings.inherited_from.clone().unwrap_or_default(),
         "notices": info.notices,
@@ -285,6 +286,28 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             let ids: Vec<String> = a.get(1).and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
             hub.conn_set_session(&s(a, 0)?, &ids)?
         }
+        // ---- 会話の記録（人の画面だけ。MCP には足さない）
+        "chatlog:info" => hub.chatlog_info(),
+        "chatlog:read" => {
+            let o = obj(a, 0);
+            let day = str_field(&o, "day").ok_or_else(|| anyhow!("day が必要です"))?;
+            let business = str_field(&o, "business");
+            let session = str_field(&o, "session");
+            let q = str_field(&o, "q");
+            let limit = o.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(crate::chatlog::MAX_READ_LIMIT);
+            Value::Array(hub.chatlog.read_day(&day, business.as_deref(), session.as_deref(), q.as_deref(), limit)?)
+        }
+        "chatlog:set" => {
+            let o = obj(a, 0);
+            let enabled = o.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("enabled（true／false）が必要です"))?;
+            hub.set_chatlog_enabled(enabled);
+            hub.chatlog_info()
+        }
+        "chatlog:openDir" => {
+            let dir = hub.chatlog.dir();
+            let _ = std::fs::create_dir_all(dir);
+            json!(platform::open_folder(&dir.to_string_lossy()))
+        }
         _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
     })
 }
@@ -297,6 +320,8 @@ mod tests {
     fn channel_allowlist() {
         assert!(allowed("state:get"));
         assert!(allowed("pty:write"));
+        assert!(allowed("chatlog:info"));
+        assert!(allowed("chatlog:read"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
         assert!(!allowed("evil:x"));

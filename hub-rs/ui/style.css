@@ -73,3 +73,18 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 #tabbar button { margin:0 2px 3px; font-size:12px; flex:none; }
 
 #modal .card button{white-space:nowrap}
+.card.wide { width:880px; max-width:94vw; }
+.cl-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:8px 0; }
+.cl-bar select, .cl-bar input { width:auto; }
+.cl-list { max-height:52vh; overflow:auto; background:#141414; border:1px solid var(--line); border-radius:4px; padding:6px; font-size:12px; }
+.cl-row { display:flex; gap:8px; align-items:flex-start; padding:4px 4px; border-bottom:1px solid #232323; }
+.cl-row:last-child { border-bottom:none; }
+.cl-time { flex:none; color:var(--dim); font-family:Consolas,monospace; width:62px; }
+.cl-name { flex:none; color:#9cdcfe; width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.cl-kind { flex:none; font-size:11px; padding:1px 6px; border-radius:3px; width:64px; text-align:center; background:#2d2d2d; color:var(--fg); }
+.cl-k-user { background:#243a35; color:#8fe3b0; }
+.cl-k-claude { background:#233245; color:#9cdcfe; }
+.cl-k-tools { background:#332f22; color:#dcdcaa; }
+.cl-k-send { background:#3a2838; color:#e6a8dc; }
+.cl-k-summary { background:#2e2e2e; color:#aaa; }
+.cl-text { flex:1; min-width:0; white-space:pre-wrap; word-break:break-word; line-height:1.5; }

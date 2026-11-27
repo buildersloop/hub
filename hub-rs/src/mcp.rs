@@ -113,7 +113,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             let body = sv(a, "text").unwrap_or("");
             hub.refresh_status(true); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
             let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag(sv(a, "from")), body) };
-            let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body))?;
+            let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body), sv(a, "from"))?;
             if r.get("queued") == Some(&json!(true)) {
                 let n = r["count"].as_u64().unwrap_or(0);
                 if r["woke"] == json!(true) {

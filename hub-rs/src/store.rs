@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::util::{home_dir, now_ms, random_hex};
+use crate::util::{civil_from_days, home_dir, now_ms, random_hex};
 
 /// 新しく入れたときの初期設定（JS 版と同じファイル）
 pub const DEFAULTS: &str = include_str!("../../config/default.json");
@@ -119,6 +119,9 @@ pub struct Settings {
     /// 省メモリの設定（claude のメモリの返し方）を、Hub が起動する claude に渡す。人が画面で決める
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub low_memory: Option<bool>,
+    /// 会話の記録を残すか（false のときだけ残さない。既定は残す）。人が画面で決める
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub chat_log: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -143,6 +146,12 @@ pub struct InboxItem {
     pub at: i64,
     #[serde(default)]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -485,19 +494,6 @@ fn chrono_like_stamp() -> String {
     let (y, mo, d) = civil_from_days(secs.div_euclid(86400));
     let rem = secs.rem_euclid(86400);
     format!("{y:04}-{mo:02}-{d:02}T{:02}-{:02}-{:02}-{:03}Z", rem / 3600, (rem / 60) % 60, rem % 60, ms.rem_euclid(1000))
-}
-/// 1970-01-01 からの日数 → 年月日（Howard Hinnant の方法）
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// 引き継げるか：起動のときと同じ読み方で、読めるか

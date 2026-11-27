@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversation, ActivityReader};
+use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
 use crate::guard::{control_char_in, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, permission_words_in, to_terminal_input, KEYS};
 use crate::pty::{PtyEvent, PtyManager, StartOpts};
@@ -75,6 +76,8 @@ pub struct Hub {
     /// この Hub の MCP が動いているか（動いていなければ、セッションに渡さない）
     pub mcp_running: AtomicBool,
     activity: ActivityReader,
+    /// 会話の記録（.jsonl の写しと AI 同士の連絡）
+    pub chatlog: ChatLog,
     /// 人が打鍵したセッション（最後に操作した時刻を、まとめて書く）
     touched: Mutex<HashSet<String>>,
 }
@@ -110,6 +113,11 @@ pub struct CreateArgs {
 
 impl Hub {
     pub fn new(store: Arc<Store>, emit: Emit) -> (Arc<Hub>, Receiver<PtyEvent>) {
+        let chatlog = ChatLog::new(&store.dir());
+        Self::new_with_chatlog(store, emit, chatlog)
+    }
+
+    pub fn new_with_chatlog(store: Arc<Store>, emit: Emit, chatlog: ChatLog) -> (Arc<Hub>, Receiver<PtyEvent>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let hub = Arc::new(Hub {
             store,
@@ -129,6 +137,7 @@ impl Hub {
             emit,
             mcp_running: AtomicBool::new(false),
             activity: ActivityReader::default(),
+            chatlog,
             touched: Mutex::new(HashSet::new()),
         });
         hub.sync_attached();
@@ -377,6 +386,11 @@ impl Hub {
         let data = Self::key(&self.store.dir().to_string_lossy());
         if in_or_eq(&x, &data) || in_or_eq(&data, &x) {
             bail!("Hub のデータのフォルダ（とその親・中）は登録できません");
+        }
+        // 会話の記録のフォルダ（とその中）。親は断らない（exe を置いたフォルダの親を作業に使う人がいるため。MCP のフォルダの道具は、記録の中身を読まない）
+        let log = Self::key(&self.chatlog.dir().to_string_lossy());
+        if in_or_eq(&x, &log) {
+            bail!("Hub の会話の記録のフォルダ（とその中）は登録できません");
         }
         let app_data = Self::key(&std::env::var("APPDATA").unwrap_or_else(|_| home_dir().join("AppData").join("Roaming").to_string_lossy().to_string()));
         if in_or_eq(&app_data, &x) {
@@ -764,6 +778,8 @@ impl Hub {
         let (h1, h2, h3) = (self.clone(), self.clone(), self.clone());
         let (i1, i2, i3) = (id.to_string(), id.to_string(), id.to_string());
         let name2 = name.clone();
+        let items_for_log = items.clone();
+        let sess_for_log = s.clone();
         self.send_when_ready(
             id,
             text,
@@ -785,6 +801,10 @@ impl Hub {
                     h2.inbox_noticed.lock().remove(&i2);
                     if ok {
                         h2.audit("Hub", "inbox", &format!("「{name}」に、預かっていた {n} 件を渡しました"));
+                        for it in &items_for_log {
+                            let (from_name, from_id, body) = Self::inbox_log_parts(it);
+                            h2.record_send_log(&sess_for_log, &from_name, &from_id, "delivered", &body);
+                        }
                     }
                     let more = h2.session(&i2).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
                     if more {
@@ -1286,13 +1306,19 @@ impl Hub {
         }
         Ok(())
     }
-    fn queue(&self, id: &str, text: &str, why: &str) -> Result<Value> {
+    fn queue(&self, id: &str, text: &str, why: &str, from_name: &str, from_id: &str, body: &str) -> Result<Value> {
         let (count, name) = self.with_session(id, |s| -> Result<(usize, String)> {
             let ib = s.inbox.get_or_insert_with(Vec::new);
             if ib.len() >= INBOX_MAX {
                 bail!("「{}」への預かりがいっぱいです（{INBOX_MAX} 件）。人に、相手の様子を見てもらってください", clean_label(&s.name, 80));
             }
-            ib.push(InboxItem { at: now_ms(), text: slice_utf16(text, INBOX_TEXT_MAX) });
+            ib.push(InboxItem {
+                at: now_ms(),
+                text: slice_utf16(text, INBOX_TEXT_MAX),
+                from: if from_name.is_empty() { None } else { Some(from_name.to_string()) },
+                from_id: if from_id.is_empty() { None } else { Some(from_id.to_string()) },
+                body: Some(slice_utf16(body, INBOX_TEXT_MAX)),
+            });
             Ok((ib.len(), s.name.clone()))
         })??;
         self.store.save();
@@ -1303,7 +1329,7 @@ impl Hub {
 
     /// エージェント（MCP）からの送信。承認の語は常に拒否。Enter だけは、確認が出ていないときだけ。相手が停止中・起動の途中なら、預かる。
     /// 呼ぶ前に status.refresh を済ませておく（MCP の入口で行う）。
-    pub fn send_from_agent(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>) -> Result<Value> {
+    pub fn send_from_agent(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>) -> Result<Value> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         Self::assert_agent_input_ok(&s)?;
         let raw = raw_text.unwrap_or(text);
@@ -1330,7 +1356,9 @@ impl Hub {
             if !enter {
                 bail!("「{}」は、{}です。enter:false（打つだけ）の送信は、預かれません", clean_label(&s.name, 80), if running { "起動の途中" } else { "停止中" });
             }
-            let mut r = self.queue(id, text, if running { "starting" } else { "stopped" })?;
+            let (from_name, from_id) = self.resolve_from_sender(from);
+            let mut r = self.queue(id, text, if running { "starting" } else { "stopped" }, &from_name, &from_id, raw)?;
+            self.record_send_log(&s, &from_name, &from_id, "queued", raw);
             if running {
                 self.deliver_inbox(id);
             } else if self.slept_in_this_run(&s) {
@@ -1346,7 +1374,12 @@ impl Hub {
         }
         self.assert_no_permission_prompt(id)?;
         self.assert_not_waiting(id)?;
-        Ok(json!(self.type_and_submit(id, text, enter, None)))
+        let ok = self.type_and_submit(id, text, enter, None);
+        if ok {
+            let (from_name, from_id) = self.resolve_from_sender(from);
+            self.record_send_log(&s, &from_name, &from_id, "sent", raw);
+        }
+        Ok(json!(ok))
     }
 
     /// Enter・Esc・矢印などのキー（権限の確認が出ているときは、拒否）。shift-tab（権限モードの切り替え）は、送れない。
@@ -1596,6 +1629,144 @@ impl Hub {
         Ok(())
     }
 
+    // ---- 会話の記録（chat log）。人の画面だけから見る・切り替える（MCP には足さない）
+    pub fn chatlog_enabled(&self) -> bool {
+        self.store.data.lock().settings.chat_log != Some(false)
+    }
+    pub fn set_chatlog_enabled(&self, enabled: bool) {
+        self.store.data.lock().settings.chat_log = Some(enabled);
+        self.store.save();
+        self.audit("人", "chatlog", if enabled { "会話の記録を「残す」にしました" } else { "会話の記録を「残さない」にしました" });
+    }
+    pub fn chatlog_info(&self) -> Value {
+        json!({
+            "enabled": self.chatlog_enabled(),
+            "dir": self.chatlog.dir().to_string_lossy(),
+            "source": self.chatlog.source().as_str(),
+            "sourceLabel": self.chatlog.source().label(),
+            "fallback": self.chatlog.source() == crate::chatlog::DirSource::Fallback,
+            "days": self.chatlog.list_days(),
+        })
+    }
+    /// 送り主（from：自己申告）を解決する。分かれば名前と ID、分からなければそのままの名前
+    fn resolve_from_sender(&self, from: Option<&str>) -> (String, String) {
+        let Some(f) = from.map(str::trim).filter(|x| !x.is_empty()) else {
+            return (String::new(), String::new());
+        };
+        let exact = self.store.data.lock().sessions.iter().find(|s| s.id == f).cloned();
+        let s = exact.or_else(|| self.resolve_ref(f, None).ok());
+        match s {
+            Some(src) => (clean_label(&src.name, 80), src.id),
+            None => (clean_label(f, 80), String::new()),
+        }
+    }
+    fn inbox_log_parts(it: &InboxItem) -> (String, String, String) {
+        if it.from.is_some() || it.from_id.is_some() || it.body.is_some() {
+            return (
+                it.from.clone().unwrap_or_default(),
+                it.from_id.clone().unwrap_or_default(),
+                it.body.clone().unwrap_or_else(|| it.text.clone()),
+            );
+        }
+        // V8 などで預かった項目（from/body が無い）は、見出しから取り出す
+        if let Some(rest) = it.text.strip_prefix("【送信元：") {
+            if let Some((head, body)) = rest.split_once("】\n") {
+                let name = head.split('（').next().unwrap_or("").trim().to_string();
+                let from_id = head.split("ID=").nth(1).map(|x| x.trim_end_matches('）').trim().to_string()).unwrap_or_default();
+                return (clean_label(&name, 80), from_id, body.to_string());
+            }
+        }
+        (String::new(), String::new(), it.text.clone())
+    }
+    fn record_send_log(&self, to: &Session, from_name: &str, from_id: &str, status: &'static str, body: &str) {
+        if !self.chatlog_enabled() {
+            return;
+        }
+        let bname = self.business_name(&to.business_id);
+        let sm = SendMeta {
+            business: to.business_id.clone(),
+            business_name: bname,
+            from: from_name.to_string(),
+            from_id: from_id.to_string(),
+            to: to.name.clone(),
+            to_id: to.id.clone(),
+            to_role: Self::role_of(to),
+            status,
+            text: body.to_string(),
+        };
+        let _ = self.chatlog.record_send(&sm);
+    }
+    /// 全 Claude Code セッション（停止中も含む）の会話の記録（.jsonl）の増えた分を写す
+    pub fn sync_chatlog(&self) {
+        if !self.chatlog_enabled() {
+            return;
+        }
+        let (sessions, biz_names): (Vec<Session>, HashMap<String, String>) = {
+            let d = self.store.data.lock();
+            let ss = d.sessions.iter().filter(|s| s.kind == "claude").cloned().collect();
+            let bs = d.businesses.iter().map(|b| (b.id.clone(), b.name.clone())).collect();
+            (ss, bs)
+        };
+        // /clear で会話の ID が変わったセッションを、pid の木と claude_status のファイルから見つける
+        let running: Vec<(String, Option<u32>)> = sessions.iter().filter(|s| self.ptys.is_running(&s.id)).map(|s| (s.id.clone(), self.ptys.pid(&s.id))).collect();
+        if !running.is_empty() {
+            let root_pids: Vec<Option<u32>> = running.iter().map(|(_, p)| *p).collect();
+            let trees = crate::memory::process_trees(&root_pids);
+            let convs = self.status.conv_ids_for_pids(&trees);
+            for ((sid, _), cid) in running.into_iter().zip(convs) {
+                if let Some(cid) = cid {
+                    self.chatlog.note_conv(&sid, &cid);
+                }
+            }
+        }
+        // 1 回の見回りで読むのは、全体で 16MB まで（初めて写す過去の会話が多くても、軽く保つ。残りは次の回）。
+        // 毎回、始めるセッションをずらして、後ろのセッションの写しが遅れ続けないようにする
+        static ROTATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        const BUDGET: u64 = 16 * 1024 * 1024;
+        let mut used: u64 = 0;
+        let n = sessions.len().max(1);
+        let start = ROTATE.fetch_add(1, Ordering::Relaxed) % n;
+        for s in sessions.iter().cycle().skip(start).take(sessions.len()) {
+            if used >= BUDGET {
+                break;
+            }
+            if s.cwd.is_empty() {
+                continue;
+            }
+            let bname = biz_names.get(&s.business_id).cloned().unwrap_or_default();
+            let role = Self::role_of(s);
+            let meta = SessionMeta {
+                business: s.business_id.clone(),
+                business_name: bname.clone(),
+                session: s.id.clone(),
+                name: s.name.clone(),
+                role: role.clone(),
+                conv: None,
+            };
+            if let Ok((_, b)) = self.chatlog.sync_file_counted(&transcript_path(&s.cwd, &s.id), &meta) {
+                used += b;
+            }
+            for conv_id in self.chatlog.extra_convs_of(&s.id) {
+                let mut m2 = meta.clone();
+                m2.conv = Some(conv_id.clone());
+                if let Ok((_, b)) = self.chatlog.sync_file_counted(&transcript_path(&s.cwd, &conv_id), &m2) {
+                    used += b;
+                }
+            }
+        }
+    }
+    /// 会話の記録の見回り（5 秒ごと）。設定で無効なら何もしない
+    pub fn run_chatlog(self: &Arc<Self>) {
+        let hub = self.clone();
+        std::thread::Builder::new()
+            .name("chatlog".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                hub.sync_chatlog();
+            })
+            .expect("糸を作れません");
+    }
+
     /// 終わるとき：すべて止めて、保存する
     /// 止めてから、終わりを（3 秒まで）待ち、終わりの記録（app-quit）を書いてから保存する
     pub fn shutdown(&self) {
@@ -1607,6 +1778,7 @@ impl Hub {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(200)); // 終わりの知らせ（on_exit）が、記録を書く間
+        self.sync_chatlog();
         let _ = self.store.save_now();
     }
 }

@@ -23,7 +23,7 @@ pub fn dir_of(p: &str) -> String {
     }
 }
 
-fn text_of(content: &Value) -> String {
+pub fn text_of(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(a) => a
@@ -35,18 +35,18 @@ fn text_of(content: &Value) -> String {
         _ => String::new(),
     }
 }
-fn flag(o: &Value, k: &str) -> bool {
+pub fn flag(o: &Value, k: &str) -> bool {
     o.get(k).map(|v| v.as_bool().unwrap_or(!v.is_null())).unwrap_or(false)
 }
-fn is_compact_summary(o: &Value) -> bool {
+pub fn is_compact_summary(o: &Value) -> bool {
     flag(o, "isCompactSummary")
 }
 /// 人の発言ではない行（サブエージェント・内部の行・要約）
-fn is_not_human(o: &Value) -> bool {
+pub fn is_not_human(o: &Value) -> bool {
     flag(o, "isSidechain") || flag(o, "isMeta") || flag(o, "isCompactSummary") || flag(o, "isVisibleInTranscriptOnly")
 }
 /// 人が打った発言か（<タグ> で始まる行は除く）
-fn human_text(o: &Value) -> String {
+pub fn human_text(o: &Value) -> String {
     if o.get("type").and_then(|t| t.as_str()) != Some("user") || is_not_human(o) {
         return String::new();
     }

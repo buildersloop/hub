@@ -129,6 +129,45 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// 1970-01-01 からの日数 → 年月日（Howard Hinnant の方法）
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// その PC の時刻での日付（YYYY-MM-DD）
+pub fn local_day(ms: i64) -> String {
+    let local = ms + local_offset_ms();
+    let secs = local.div_euclid(1000);
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    format!("{y:04}-{mo:02}-{d:02}")
+}
+
+/// その PC の時刻での ISO 8601（YYYY-MM-DDTHH:MM:SS.mmm+09:00）
+pub fn format_local_iso(ms: i64) -> String {
+    let off_ms = local_offset_ms();
+    let local = ms + off_ms;
+    let secs = local.div_euclid(1000);
+    let milli = local.rem_euclid(1000);
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    let h = rem / 3600;
+    let mi = (rem / 60) % 60;
+    let se = rem % 60;
+    let off_min = off_ms / 60_000;
+    let sign = if off_min < 0 { '-' } else { '+' };
+    let abs_min = off_min.abs();
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{se:02}.{milli:03}{sign}{:02}:{:02}", abs_min / 60, abs_min % 60)
+}
+
 /// その PC の時刻と、世界標準時の差（ミリ秒）
 pub fn local_offset_ms() -> i64 {
     #[cfg(windows)]

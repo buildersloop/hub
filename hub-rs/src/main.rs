@@ -6,6 +6,7 @@ mod activity;
 mod admin;
 mod browser;
 mod changelog;
+mod chatlog;
 mod claude_status;
 mod connections;
 mod guard;
@@ -140,8 +141,10 @@ fn main() {
     for m in &notices {
         hub.audit("Hub", "version", m);
     }
+    hub.audit("Hub", "chatlog", &format!("会話の記録の置き場：{}（{}）", hub.chatlog.dir().display(), hub.chatlog.source().label()));
     hub.run_events(rx);
     hub.run_sleeper();
+    hub.run_chatlog();
     // 最後に操作した時刻を、まとめて保存する（打鍵のたびに保存しない）
     {
         let h = hub.clone();
