@@ -1,0 +1,109 @@
+// 事業の管理（フォルダ）。JS 版（hub.js の dirUpsert・openableDir・dirDelete・dirTree・businessArchive）と同じ規則。
+// 登録できるフォルダは、安全な場所だけ（不変条件 6）。一覧の道具は、登録したフォルダの中だけ（`..` の脱出を拒否）。
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::path::Path;
+
+use crate::hub::Hub;
+use crate::store::Dir;
+use crate::util::slice_utf16;
+
+impl Hub {
+    fn business_clone(&self, id: &str) -> Result<crate::store::Business> {
+        self.store.data.lock().businesses.iter().find(|b| b.id == id).cloned().ok_or_else(|| anyhow!("事業 {id} がありません"))
+    }
+
+    pub fn dir_upsert(&self, business: &str, label: &str, p: &str) -> Result<Value> {
+        self.business_clone(business)?;
+        if label.is_empty() || p.is_empty() {
+            bail!("label と path が必要です");
+        }
+        let meta = std::fs::metadata(p).map_err(|_| anyhow!("フォルダが見つかりません：{p}"))?;
+        if !meta.is_dir() {
+            bail!("フォルダを指定してください");
+        }
+        self.assert_safe_folder(p)?;
+        let dirs = {
+            let mut d = self.store.data.lock();
+            let b = d.businesses.iter_mut().find(|b| b.id == business).ok_or_else(|| anyhow!("事業 {business} がありません"))?;
+            match b.dirs.iter_mut().find(|x| x.label == label) {
+                Some(x) => x.path = p.to_string(),
+                None => b.dirs.push(Dir { label: slice_utf16(label, 40), path: p.to_string() }),
+            }
+            Hub::dirs_of(b)
+        };
+        self.store.save();
+        self.emit_ui();
+        Ok(Value::Array(dirs))
+    }
+
+    /// 「開く」（人の画面）：登録したフォルダ（index 番目。0 は作業フォルダ）を、フォルダのときだけ返す（ファイルは開かない）
+    pub fn openable_dir(&self, business: &str, index: usize) -> Result<String> {
+        let b = self.business_clone(business)?;
+        let dirs = Hub::dirs_of(&b);
+        let d = dirs.get(index).ok_or_else(|| anyhow!("そのフォルダは登録されていません"))?;
+        let p = d["path"].as_str().unwrap_or("").to_string();
+        let meta = std::fs::metadata(&p).map_err(|_| anyhow!("フォルダが見つかりません：{p}"))?;
+        if !meta.is_dir() {
+            bail!("フォルダではないので、開きません：{p}");
+        }
+        Ok(p)
+    }
+
+    pub fn dir_delete(&self, business: &str, label: &str) -> Result<Value> {
+        let dirs = {
+            let mut d = self.store.data.lock();
+            let b = d.businesses.iter_mut().find(|b| b.id == business).ok_or_else(|| anyhow!("事業 {business} がありません"))?;
+            b.dirs.retain(|x| x.label != label);
+            Hub::dirs_of(b)
+        };
+        self.store.save();
+        self.emit_ui();
+        Ok(Value::Array(dirs))
+    }
+
+    /// フォルダの一覧（読み取り専用・登録フォルダの中だけ・深さと件数に上限）
+    pub fn dir_tree(&self, business: &str, dir: Option<&str>, depth: usize, max: usize) -> Result<String> {
+        let b = self.business_clone(business)?;
+        let root = dir.filter(|d| !d.is_empty()).map(String::from).unwrap_or_else(|| b.cwd.clone());
+        if !Hub::in_dirs(&b, &root) {
+            bail!("登録されたフォルダの外です：{root}（dir_upsert で、先に登録する）");
+        }
+        const SKIP: &[&str] = &["node_modules", ".git", ".playwright-mcp", "dist", "__pycache__", ".venv"];
+        let mut lines: Vec<String> = Vec::new();
+        fn walk(d: &Path, lvl: usize, depth: usize, max: usize, lines: &mut Vec<String>) {
+            if lines.len() >= max {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(d) else { return };
+            let mut ents: Vec<(bool, String)> = rd.flatten().map(|e| (e.file_type().map(|t| t.is_dir()).unwrap_or(false), e.file_name().to_string_lossy().to_string())).collect();
+            ents.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+            for (is_dir, name) in ents {
+                if lines.len() >= max {
+                    lines.push("…（件数の上限）".into());
+                    return;
+                }
+                if SKIP.contains(&name.as_str()) {
+                    continue;
+                }
+                lines.push(format!("{}{}", "  ".repeat(lvl), if is_dir { format!("{name}/") } else { name.clone() }));
+                if is_dir && lvl < depth {
+                    walk(&d.join(&name), lvl + 1, depth, max, lines);
+                }
+            }
+        }
+        walk(Path::new(&root), 0, depth.min(4), max, &mut lines);
+        Ok(format!("{root}\n{}", lines.join("\n")))
+    }
+
+    pub fn business_archive(&self, id: &str, archived: bool) -> Result<Value> {
+        {
+            let mut d = self.store.data.lock();
+            let b = d.businesses.iter_mut().find(|b| b.id == id).ok_or_else(|| anyhow!("事業 {id} がありません"))?;
+            b.archived = archived;
+        }
+        self.store.save();
+        self.emit_ui();
+        Ok(json!({ "id": id, "archived": archived, "note": "事業は消えません（片付けると、一覧から隠れる）。セッションと会話は残ります" }))
+    }
+}

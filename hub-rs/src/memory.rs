@@ -1,0 +1,115 @@
+// メモリの使い方を数える：Hub 自身（画面の WebView2 を含む）と、セッションごと（claude と、その子のプロセス）。
+// 画面に出して、重いセッションを見つけられるようにする（長い会話は、claude 自身が大きくなる。続きから再開すると、軽くなる）。
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+
+use crate::hub::Hub;
+
+#[derive(Clone)]
+struct Proc {
+    parent: u32,
+    name: String,
+}
+
+#[cfg(windows)]
+fn processes() -> HashMap<u32, Proc> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut out = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e);
+        while ok != 0 {
+            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+            out.insert(e.th32ProcessID, Proc { parent: e.th32ParentProcessID, name: String::from_utf16_lossy(&e.szExeFile[..n]) });
+            ok = Process32NextW(snap, &mut e);
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+#[cfg(not(windows))]
+fn processes() -> HashMap<u32, Proc> {
+    HashMap::new()
+}
+
+/// そのプロセスの専用のメモリ（プライベート。タスク マネージャーの「メモリ」に近い）バイト
+#[cfg(windows)]
+fn private_bytes(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return 0;
+        }
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = GetProcessMemoryInfo(h, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, c.cb);
+        CloseHandle(h);
+        if ok == 0 {
+            0
+        } else {
+            c.PrivateUsage as u64
+        }
+    }
+}
+#[cfg(not(windows))]
+fn private_bytes(_pid: u32) -> u64 {
+    0
+}
+
+/// root とその子孫（skip の木は除く）
+fn tree(procs: &HashMap<u32, Proc>, root: u32, skip: &HashSet<u32>) -> Vec<u32> {
+    let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, p) in procs {
+        if *pid != p.parent {
+            kids.entry(p.parent).or_default().push(*pid);
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(p) = stack.pop() {
+        if !seen.insert(p) || skip.contains(&p) {
+            continue;
+        }
+        out.push(p);
+        if let Some(k) = kids.get(&p) {
+            stack.extend(k);
+        }
+    }
+    out
+}
+
+const MB: f64 = 1024.0 * 1024.0;
+
+pub fn report(hub: &Hub) -> Value {
+    let procs = processes();
+    let sessions = hub.ptys.running_pids();
+    let roots: HashSet<u32> = sessions.iter().map(|(_, p)| *p).collect();
+    let me = std::process::id();
+    let hub_tree = tree(&procs, me, &roots);
+    let sum = |pids: &[u32]| -> u64 { pids.iter().map(|p| private_bytes(*p)).sum() };
+    let hub_bytes = sum(&hub_tree);
+    let mut per = Vec::new();
+    let mut all = hub_bytes;
+    for (id, pid) in &sessions {
+        let t = tree(&procs, *pid, &HashSet::new());
+        let b = sum(&t);
+        all += b;
+        let names: Vec<String> = t.iter().filter_map(|p| procs.get(p).map(|x| x.name.clone())).collect();
+        per.push(json!({ "id": id, "mb": (b as f64 / MB).round(), "processes": t.len(), "names": names }));
+    }
+    json!({
+        "hub": { "mb": (hub_bytes as f64 / MB).round(), "processes": hub_tree.len() },
+        "sessions": per,
+        "totalMb": (all as f64 / MB).round(),
+    })
+}

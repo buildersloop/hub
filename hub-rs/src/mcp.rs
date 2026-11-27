@@ -1,0 +1,315 @@
+// アプリ自身を、エージェント（Claude など）が操作するための MCP サーバー（127.0.0.1 のみ・トークン必須）。JS 版（src/mcp.js）と同じ決まり：
+//  - Host が 127.0.0.1:<port>／localhost:<port> 以外は拒否（DNS リバインディング対策）
+//  - Origin ヘッダーつき（ブラウザからの呼び出し）は拒否
+//  - Authorization: Bearer <token> を、時間が一定の比べ方で確かめる
+//  - POST /mcp だけ。本文は 2MB まで
+// ツールの名前・説明・引数の形は、V8 と同じ（mcp-tools.json。V8 の MCP から取り出したもの）。
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
+
+use crate::hub::{By, CreateArgs, Hub};
+
+static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    let mut v: Vec<Value> = serde_json::from_str(include_str!("../mcp-tools.json")).expect("mcp-tools.json");
+    for t in v.iter_mut() {
+        if let Value::Object(o) = t {
+            o.remove("execution");
+        }
+    }
+    v
+});
+const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+fn text(v: impl Into<Value>) -> Value {
+    let v: Value = v.into();
+    let t = match v {
+        Value::String(s) => s,
+        other => serde_json::to_string_pretty(&other).unwrap_or_default(),
+    };
+    json!({ "content": [{ "type": "text", "text": t }] })
+}
+fn fail(e: &str) -> Value {
+    json!({ "isError": true, "content": [{ "type": "text", "text": e }] })
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// 要求を受ける前の検査。通れば None、拒否なら (状態番号, 理由)
+pub fn check_request(host: Option<&str>, origin: Option<&str>, auth: Option<&str>, path: &str, method: &str, port: u16, token: &str) -> Option<(u16, &'static str)> {
+    let h = host.unwrap_or("");
+    if h != format!("127.0.0.1:{port}") && h != format!("localhost:{port}") {
+        return Some((403, "host"));
+    }
+    if origin.is_some() {
+        return Some((403, "origin"));
+    }
+    if !ct_eq(auth.unwrap_or("").as_bytes(), format!("Bearer {token}").as_bytes()) {
+        return Some((401, "unauthorized"));
+    }
+    if !path.starts_with("/mcp") {
+        return Some((404, "not found"));
+    }
+    if method != "POST" {
+        return Some((405, "method not allowed"));
+    }
+    None
+}
+
+fn sv<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(|v| v.as_str())
+}
+fn req<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
+    sv(a, k).ok_or_else(|| anyhow!("{k} が必要です"))
+}
+
+/// ツールを呼ぶ（JS 版と同じく、呼ばれたこと・引数は、操作ログに残す）
+pub fn call_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Value {
+    hub.audit("MCP", name, &a.to_string());
+    match run_tool(hub, name, a) {
+        Ok(v) => v,
+        Err(e) => fail(&e.to_string()),
+    }
+}
+
+fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
+    Ok(match name {
+        "hub_overview" => text(hub.overview(false)),
+        "session_create" => text(hub.create_session(
+            CreateArgs {
+                business_id: req(a, "business")?.to_string(),
+                name: sv(a, "name").map(String::from),
+                role: sv(a, "role").map(String::from),
+                kind: Some("claude".into()),
+                cwd: sv(a, "cwd").map(String::from),
+                prompt: sv(a, "prompt").map(String::from),
+                from: sv(a, "from").map(String::from),
+                ..Default::default()
+            },
+            By::Agent,
+        )?),
+        "session_list" => {
+            let biz = sv(a, "business");
+            let arch = a.get("include_archived").and_then(|v| v.as_bool()).unwrap_or(false);
+            let d = hub.store.data.lock();
+            text(Value::Array(
+                d.sessions.iter().filter(|s| biz.map(|b| s.business_id == b).unwrap_or(true) && (arch || !s.archived)).map(|s| hub.public_session(s)).collect(),
+            ))
+        }
+        "session_read" => {
+            let id = hub.resolve_ref(req(a, "id")?, None)?.id;
+            let max = a.get("max_chars").and_then(|v| v.as_u64()).map(|n| n.clamp(200, 20000) as usize).unwrap_or(6000);
+            text(hub.read_session(&id, max)?)
+        }
+        "session_send" => {
+            let to = hub.resolve_ref(req(a, "id")?, sv(a, "from"))?;
+            let body = sv(a, "text").unwrap_or("");
+            hub.status.refresh(false); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
+            let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag(sv(a, "from")), body) };
+            let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body))?;
+            if r.get("queued") == Some(&json!(true)) {
+                let n = r["count"].as_u64().unwrap_or(0);
+                if r["why"] == json!("stopped") {
+                    text(format!("「{}」は停止中です。送信を預かりました（{n} 件目）。相手が起動したときに、自動で渡します。急ぐときは、人に「{}」の再開を頼んでください。", to.name, to.name))
+                } else {
+                    text(format!("「{}」は起動の途中です（または、先に預かった送信があります）。送信を預かりました（{n} 件目）。入力を受けられるようになったら、順に渡します。", to.name))
+                }
+            } else {
+                text(format!("送信しました（宛先：{}）", to.name))
+            }
+        }
+        "whoami" => {
+            let s = hub.resolve_ref(req(a, "id")?, None)?;
+            let peers: Vec<Value> = hub.directory(Some(&s.id), false).into_iter().filter(|x| x["self"] != json!(true)).collect();
+            let bname = hub.store.data.lock().businesses.iter().find(|b| b.id == s.business_id).map(|b| b.name.clone());
+            let role = s.role.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| s.name.clone());
+            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "business": bname }, "peers": peers }))
+        }
+        "directory" => {
+            let me = match sv(a, "me") {
+                Some(m) => Some(hub.resolve_ref(m, None)?.id),
+                None => None,
+            };
+            text(Value::Array(hub.directory(me.as_deref(), a.get("all").and_then(|v| v.as_bool()).unwrap_or(false))))
+        }
+        "session_key" => {
+            let id = hub.resolve_ref(req(a, "id")?, None)?.id;
+            let key = req(a, "key")?;
+            hub.status.refresh(false);
+            let times = a.get("times").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 10) as u32;
+            hub.send_key(&id, key, times, By::Agent)?;
+            text(format!("{key} を送りました"))
+        }
+        "work_board" => text(hub.board()),
+        "work_claim" => {
+            let areas: Vec<String> = a.get("areas").and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            text(hub.claim(sv(a, "owner").unwrap_or(""), &areas, sv(a, "summary").unwrap_or(""))?)
+        }
+        "work_release" => text(hub.release(sv(a, "owner"), sv(a, "claim_id"))),
+        "session_interrupt" => {
+            let id = hub.resolve_ref(req(a, "id")?, None)?.id;
+            hub.interrupt(&id, sv(a, "how").unwrap_or("esc"))?;
+            text("送信しました")
+        }
+        "session_resume" => {
+            let id = hub.resolve_ref(req(a, "id")?, None)?.id;
+            text(hub.start_session(&id, By::Agent)?)
+        }
+        "session_stop" => {
+            hub.stop_session(req(a, "id")?);
+            text("停止しました")
+        }
+        "session_rename" => {
+            hub.rename_session(req(a, "id")?, req(a, "name")?)?;
+            text("変更しました")
+        }
+        "session_note" => {
+            hub.set_session_note(req(a, "id")?, req(a, "note")?)?;
+            text("保存しました")
+        }
+        "session_archive" => {
+            hub.archive_session(req(a, "id")?)?;
+            text("片付けました")
+        }
+        "session_focus" => {
+            let id = req(a, "id")?;
+            if hub.session_public(id).is_none() {
+                bail!("セッションがありません");
+            }
+            hub.open_pane(id);
+            text("開きました")
+        }
+        "business_note" => {
+            hub.set_business_note(req(a, "business")?, req(a, "note")?)?;
+            text("保存しました")
+        }
+        "ui_layout" => {
+            let cols = a.get("cols").and_then(|v| v.as_u64()).filter(|n| (1..=4).contains(n)).ok_or_else(|| anyhow!("cols は 1〜4"))?;
+            let mut p = serde_json::Map::new();
+            p.insert("cols".into(), json!(cols));
+            hub.set_ui(p);
+            text("変更しました")
+        }
+        _ => bail!("このツールは、Rust 版（V9 の試作）では、まだ使えません：{name}"),
+    })
+}
+
+/// JSON-RPC の 1 件を処理する。通知（id なし）は None。
+pub fn handle_rpc(hub: &Arc<Hub>, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id = id?; // 通知・応答には返さない
+    let params = msg.get("params").cloned().unwrap_or(json!({}));
+    let result: Result<Value, (i64, String)> = match method {
+        "initialize" => {
+            let want = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("");
+            let ver = if PROTOCOLS.contains(&want) { want } else { PROTOCOLS[1] };
+            Ok(json!({ "protocolVersion": ver, "capabilities": { "tools": { "listChanged": true } }, "serverInfo": { "name": "buildersloop-hub", "version": env!("CARGO_PKG_VERSION") } }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": *TOOLS })),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !TOOLS.iter().any(|t| t["name"] == json!(name)) {
+                Err((-32602, format!("ツールがありません：{name}")))
+            } else {
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                Ok(call_tool(hub, name, &args))
+            }
+        }
+        _ => Err((-32601, format!("Method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err((code, m)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": m } }),
+    })
+}
+
+/// MCP サーバーを起動する（127.0.0.1 だけで待つ）。要求ごとに、別の糸で処理する。
+pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
+    let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| anyhow!("MCP を起動できません（127.0.0.1:{port}）：{e}"))?;
+    let server = Arc::new(server);
+    hub.mcp_running.store(true, Ordering::SeqCst);
+    std::thread::Builder::new().name("mcp".into()).spawn(move || {
+        for mut rq in server.incoming_requests() {
+            let hub = hub.clone();
+            let token = token.clone();
+            std::thread::spawn(move || {
+                let header = |n: &'static str| rq.headers().iter().find(|h| h.field.equiv(n)).map(|h| h.value.as_str().to_string());
+                let (host, origin, auth) = (header("Host"), header("Origin"), header("Authorization"));
+                let method = rq.method().as_str().to_string();
+                let path = rq.url().to_string();
+                let json_resp = |code: u16, body: String| {
+                    tiny_http::Response::from_string(body).with_status_code(code).with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
+                };
+                if let Some((code, why)) = check_request(host.as_deref(), origin.as_deref(), auth.as_deref(), &path, &method, port, &token) {
+                    let _ = rq.respond(json_resp(code, json!({ "error": why }).to_string()));
+                    return;
+                }
+                let mut body = Vec::new();
+                if rq.as_reader().take(2_000_001).read_to_end(&mut body).is_err() || body.len() > 2_000_000 {
+                    let _ = rq.respond(json_resp(413, json!({ "error": "too large" }).to_string()));
+                    return;
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                    let _ = rq.respond(json_resp(400, json!({ "error": "bad json" }).to_string()));
+                    return;
+                };
+                let out = match &msg {
+                    Value::Array(items) => {
+                        let rs: Vec<Value> = items.iter().filter_map(|m| handle_rpc(&hub, m)).collect();
+                        if rs.is_empty() {
+                            None
+                        } else {
+                            Some(Value::Array(rs))
+                        }
+                    }
+                    m => handle_rpc(&hub, m),
+                };
+                let _ = match out {
+                    Some(v) => rq.respond(json_resp(200, v.to_string())),
+                    None => rq.respond(tiny_http::Response::empty(202)),
+                };
+            });
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_checks() {
+        let ok = |h, o, a, p, m| check_request(h, o, a, p, m, 17899, "tok");
+        assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer tok"), "/mcp", "POST"), None);
+        assert_eq!(ok(Some("localhost:17899"), None, Some("Bearer tok"), "/mcp", "POST"), None);
+        assert_eq!(ok(Some("evil.example:17899"), None, Some("Bearer tok"), "/mcp", "POST"), Some((403, "host")));
+        assert_eq!(ok(Some("127.0.0.1:17899"), Some("https://evil.example"), Some("Bearer tok"), "/mcp", "POST"), Some((403, "origin")));
+        assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer nope"), "/mcp", "POST"), Some((401, "unauthorized")));
+        assert_eq!(ok(Some("127.0.0.1:17899"), None, None, "/mcp", "POST"), Some((401, "unauthorized")));
+        assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer tok"), "/x", "POST"), Some((404, "not found")));
+        assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer tok"), "/mcp", "GET"), Some((405, "method not allowed")));
+    }
+
+    #[test]
+    fn tool_definitions_match_v8() {
+        assert_eq!(TOOLS.len(), 54);
+        // MCP に、CLAUDE.md を直接書き換えるツール・安全に関わる設定を変えるツール・接続（秘密の値）を扱うツールを足さない（不変条件 2・3・8）
+        for t in TOOLS.iter() {
+            let n = t["name"].as_str().unwrap();
+            assert!(!["claudemd_set", "claudemd_apply", "settings_org_rules", "mcp_conn_upsert", "mcp_conn_list"].contains(&n), "{n}");
+        }
+        let set = TOOLS.iter().find(|t| t["name"] == json!("settings_set")).unwrap();
+        let props: Vec<&String> = set["inputSchema"]["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(props, vec!["coordination"]);
+    }
+}

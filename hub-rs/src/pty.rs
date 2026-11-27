@@ -1,0 +1,696 @@
+// 端末（ConPTY）の管理。本物の claude CLI を起動する。セッション ID を固定して、あとで --resume で再開できる。
+// JS 版（ptys.js）との違い：
+//  - 出力は、セッションごとの専用の糸（スレッド）で読む（画面の糸を止めない・多くのセッションを同時に動かしても重くならない）。
+//  - 出力の控えは、上限つき（BUF_MAX）。画面の状態は、端末の再現（vt100）でも持つ（確認の画面の検出を、2 つの方法で行う）。
+//  - claude.exe は、cmd を通さずに直接起動する（PATH に claude.cmd しか無いときだけ、cmd を通す）。セッションごとに cmd.exe が増えない。
+//  - claude と、その子のプロセスは、ジョブ（Job Object）にまとめる。止めるとき・Hub が落ちたときに、まとめて終わる。
+use anyhow::{anyhow, Result};
+use parking_lot::{Mutex, RwLock};
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+use crate::guard::{after_last_clear, strip_ansi};
+use crate::store::Session;
+use crate::util::{now_ms, tail_utf16, transcript_path};
+
+/// 出力の控えの上限（バイト）。超えたら、古い方から捨てる。
+const BUF_MAX: usize = 600 * 1024;
+/// 端末の再現で持つ、さかのぼりの行数（確認の画面の検出・読み取り用。表示用の履歴は、控えから描き直す）
+const SCREEN_SCROLLBACK: usize = 200;
+
+pub enum PtyEvent {
+    /// end：このセッションの出力の、通しのバイト数（画面の描き直しと、あとから届く出力の重なりを見分ける）
+    Data { id: String, text: String, end: u64 },
+    Exit { id: String, code: i64, ms: i64 },
+}
+
+#[cfg(windows)]
+mod job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    /// 1 つのセッション（claude とその子）をまとめるジョブ。閉じると、中のプロセスは終わる。
+    pub struct Job(HANDLE);
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+    impl Job {
+        pub fn for_pid(pid: u32) -> Option<Job> {
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                // 抜けたいと言うプロセス（CREATE_BREAKAWAY_FROM_JOB）は、抜けてよい（起動の失敗を防ぐ）
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                let p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if p.is_null() {
+                    CloseHandle(h);
+                    return None;
+                }
+                let ok = AssignProcessToJobObject(h, p);
+                CloseHandle(p);
+                if ok == 0 {
+                    CloseHandle(h);
+                    return None;
+                }
+                Some(Job(h))
+            }
+        }
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub struct PtyRec {
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// 端末の出力の控え（最大 BUF_MAX。画面を開き直したときに描き直す・確認の画面の検出）と、通しのバイト数
+    buf: Mutex<(String, u64)>,
+    /// 端末の再現（いま見えている画面）
+    screen: Mutex<vt100::Parser>,
+    last_output_at: AtomicI64,
+    started_at: i64,
+    exited: AtomicBool,
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+pub struct StartOpts {
+    pub cols: u16,
+    pub rows: u16,
+    pub claude_args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+pub struct PtyManager {
+    map: RwLock<HashMap<String, Arc<PtyRec>>>,
+    tx: Sender<PtyEvent>,
+}
+
+// 親の Claude Code のセッションが持つ環境変数を、子に渡さない（渡すと、子の会話の記録が保存されない）。設定用の変数（CLAUDE_CONFIG_DIR 等）は残す。
+pub fn is_session_env(k: &str) -> bool {
+    let k = k;
+    k.starts_with("CLAUDECODE")
+        || k.starts_with("CLAUDE_PID")
+        || ["CHILD", "SESSION", "MESSAGING", "ENTRYPOINT", "PARENT"].iter().any(|p| k.starts_with(&format!("CLAUDE_CODE_{p}")))
+}
+pub fn clean_env() -> Vec<(String, String)> {
+    std::env::vars().filter(|(k, _)| !is_session_env(k)).collect()
+}
+/// 子のプロセスの起動は、作業フォルダの中身に左右されないようにする（コマンドは PATH から探す。PATH の相対の項目は外す）
+pub fn child_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.retain(|(k, _)| k != "NoDefaultCurrentDirectoryInExePath");
+    env.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
+    if let Some(pos) = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+        let v = env[pos].1.clone();
+        env.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+        let kept: Vec<&str> = v
+            .split(';')
+            .filter(|p| {
+                let x = p.trim().trim_matches('"');
+                is_absolute_path_entry(x)
+            })
+            .collect();
+        env.push(("Path".into(), kept.join(";")));
+    }
+    env
+}
+fn is_absolute_path_entry(x: &str) -> bool {
+    let b = x.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        return true;
+    }
+    // \\server\share（\\?\ と \\.\ は外す）
+    b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2] != b'\\' && b[2] != b'?' && b[2] != b'.'
+}
+/// Windows の道具は、Windows のフォルダの絶対パスで起動する
+pub fn sys_tool(rel: &str) -> PathBuf {
+    let root = std::env::var("SystemRoot").or_else(|_| std::env::var("windir")).unwrap_or_else(|_| "C:\\Windows".into());
+    let p = Path::new(&root).join("System32").join(rel);
+    if p.exists() {
+        p
+    } else {
+        PathBuf::from(rel)
+    }
+}
+/// cmd の場所（ComSpec は、絶対パスのときだけ使う）
+pub fn win_shell() -> PathBuf {
+    match std::env::var("ComSpec") {
+        Ok(c) if Path::new(&c).is_absolute() => PathBuf::from(c),
+        _ => sys_tool("cmd.exe"),
+    }
+}
+
+/// cmd が「claude」を探すのと同じ順で探す：PATH の各フォルダで、PATHEXT の順に。見つかったものと、直接起動できるか（.exe／.com）。
+pub fn find_command(name: &str, env: &[(String, String)]) -> Option<(PathBuf, bool)> {
+    let get = |k: &str| env.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+    let path = get("PATH").unwrap_or_default();
+    let exts = get("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+    for dir in path.split(';') {
+        let dir = dir.trim().trim_matches('"');
+        if !is_absolute_path_entry(dir) {
+            continue;
+        }
+        for ext in exts.split(';') {
+            let ext = ext.trim();
+            if ext.is_empty() {
+                continue;
+            }
+            let p = Path::new(dir).join(format!("{name}{ext}"));
+            if p.is_file() {
+                let direct = ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com");
+                return Some((p, direct));
+            }
+        }
+    }
+    None
+}
+
+/// 設定の claudeArgs（JS 版では cmd の行にそのまま並べていた）を、引数に分ける。"…" は 1 つにまとめる。
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut has = false;
+    for c in s.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                has = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+/// 端末への問い合わせに、端末として答える。
+/// ConPTY は、起動の直後にカーソルの位置を問い合わせ（ESC[6n）、答えが来るまで止まる。JS 版は、画面の xterm が答えていたが、
+/// Rust 版は、見えていない区画に端末を持たないので、Hub が答える（画面の xterm の自動の答えは、画面の側で捨てて、二重にしない）。
+///  - ESC[6n（カーソルの位置）→ ESC[行;列R　　- ESC[c・ESC[0c（端末の種類）→ ESC[?1;2c（xterm.js と同じ）
+/// tail：前の読み取りの末尾（問い合わせが、読み取りの切れ目にまたがったとき用）
+fn terminal_replies(tail: &mut Vec<u8>, chunk: &[u8], row: u16, col: u16) -> String {
+    let mut buf = std::mem::take(tail);
+    let tl = buf.len();
+    buf.extend_from_slice(chunk);
+    let mut out = String::new();
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] == 0x1b && buf.get(i + 1) == Some(&b'[') {
+            let rest = &buf[i + 2..];
+            let (len, reply) = if rest.starts_with(b"6n") {
+                (4, Some(format!("\x1b[{};{}R", row + 1, col + 1)))
+            } else if rest.starts_with(b"c") {
+                (3, Some("\x1b[?1;2c".to_string()))
+            } else if rest.starts_with(b"0c") {
+                (4, Some("\x1b[?1;2c".to_string()))
+            } else {
+                (1, None)
+            };
+            // 新しく読んだ分で終わる問い合わせだけに答える（前の読み取りで答えたものに、二度答えない）
+            if let Some(r) = reply {
+                if i + len > tl {
+                    out.push_str(&r);
+                }
+            }
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    let keep = buf.len().saturating_sub(4);
+    *tail = buf[keep..].to_vec();
+    out
+}
+
+/// 出力のバイト列を、文字に直す（文字の途中で切れていたら、残りを次に回す）
+fn take_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                out.push_str(s);
+                pending.clear();
+                return out;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&pending[..valid]).unwrap_or(""));
+                match e.error_len() {
+                    Some(len) => {
+                        out.push('\u{FFFD}');
+                        pending.drain(..valid + len);
+                    }
+                    None => {
+                        pending.drain(..valid);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn trim_front(buf: &mut String, keep: usize) {
+    if buf.len() <= keep {
+        return;
+    }
+    let mut cut = buf.len() - keep;
+    while !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+}
+
+impl PtyManager {
+    pub fn new(tx: Sender<PtyEvent>) -> Self {
+        Self { map: RwLock::new(HashMap::new()), tx }
+    }
+
+    fn get(&self, id: &str) -> Option<Arc<PtyRec>> {
+        self.map.read().get(id).cloned()
+    }
+
+    pub fn has_conversation(sess: &Session) -> bool {
+        transcript_path(&sess.cwd, &sess.id).exists()
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.get(id).map(|r| !r.exited.load(Ordering::SeqCst)).unwrap_or(false)
+    }
+
+    /// 起動するコマンド（プログラムと引数）を決める
+    fn command_for(sess: &Session, claude_args: &[String], env: &[(String, String)]) -> Result<(PathBuf, Vec<String>)> {
+        match sess.kind.as_str() {
+            "claude" => {
+                let mut args: Vec<String> = Vec::new();
+                if Self::has_conversation(sess) {
+                    args.extend(["--resume".to_string(), sess.id.clone()]);
+                } else {
+                    args.extend(["--session-id".to_string(), sess.id.clone()]);
+                }
+                args.extend(sess.args.iter().cloned());
+                for a in claude_args {
+                    args.extend(split_args(a));
+                }
+                match find_command("claude", env) {
+                    Some((exe, true)) => Ok((exe, args)),
+                    Some((_, false)) | None => {
+                        // claude.cmd など：cmd を通す（JS 版と同じ形の行）
+                        let q = |a: &String| {
+                            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:\\*@=".contains(c)) {
+                                a.clone()
+                            } else {
+                                format!("\"{}\"", a.replace('"', ""))
+                            }
+                        };
+                        let line = std::iter::once("claude".to_string()).chain(args.iter().map(q)).collect::<Vec<_>>().join(" ");
+                        Ok((win_shell(), vec!["/d".into(), "/c".into(), line]))
+                    }
+                }
+            }
+            "custom" => {
+                let c = sess.command.clone().ok_or_else(|| anyhow!("custom には command が必要です"))?;
+                Ok((win_shell(), vec!["/d".into(), "/c".into(), c]))
+            }
+            _ => Ok((sys_tool("WindowsPowerShell\\v1.0\\powershell.exe"), vec!["-NoLogo".into()])),
+        }
+    }
+
+    pub fn start(&self, sess: &Session, opts: StartOpts) -> Result<()> {
+        if self.is_running(&sess.id) {
+            return Ok(());
+        }
+        let mut env = child_env(clean_env());
+        env.retain(|(k, _)| !["TERM", "COLORTERM", "BL_HUB_SESSION"].contains(&k.as_str()));
+        env.push(("TERM".into(), "xterm-256color".into()));
+        env.push(("COLORTERM".into(), "truecolor".into()));
+        for (k, v) in opts.extra_env {
+            env.retain(|(x, _)| x != &k);
+            env.push((k, v));
+        }
+        env.push(("BL_HUB_SESSION".into(), sess.id.clone()));
+        let (prog, args) = Self::command_for(sess, &opts.claude_args, &env)?;
+        let cwd = if Path::new(&sess.cwd).is_dir() { PathBuf::from(&sess.cwd) } else { crate::util::home_dir() };
+
+        let (cols, rows) = (opts.cols.max(2), opts.rows.max(2));
+        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
+        let mut cmd = CommandBuilder::new(prog.as_os_str());
+        cmd.args(&args);
+        cmd.cwd(&cwd);
+        cmd.env_clear();
+        for (k, v) in &env {
+            cmd.env(k, v);
+        }
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave);
+        let reader = pair.master.try_clone_reader()?;
+        let writer = pair.master.take_writer()?;
+        let pid = child.process_id();
+        let rec = Arc::new(PtyRec {
+            writer: Mutex::new(writer),
+            master: Mutex::new(Some(pair.master)),
+            killer: Mutex::new(child.clone_killer()),
+            buf: Mutex::new((String::new(), 0)),
+            screen: Mutex::new(vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK)),
+            last_output_at: AtomicI64::new(now_ms()),
+            started_at: now_ms(),
+            exited: AtomicBool::new(false),
+            pid,
+            #[cfg(windows)]
+            job: pid.and_then(job::Job::for_pid),
+        });
+        self.map.write().insert(sess.id.clone(), rec.clone());
+
+        // 出力を読む糸
+        let id = sess.id.clone();
+        let tx = self.tx.clone();
+        let r2 = rec.clone();
+        std::thread::Builder::new().name(format!("pty-read-{}", &id[..id.len().min(8)])).spawn(move || {
+            let mut reader = reader;
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut pending: Vec<u8> = Vec::new();
+            let mut tail: Vec<u8> = Vec::new();
+            loop {
+                let n = match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                r2.last_output_at.store(now_ms(), Ordering::SeqCst);
+                let replies = {
+                    let mut sc = r2.screen.lock();
+                    // 端末の再現が壊れても、出力の読み取りは止めない
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sc.process(&chunk[..n]))).is_err() {
+                        let (rows, cols) = sc.screen().size();
+                        *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+                    }
+                    let (row, col) = sc.screen().cursor_position();
+                    terminal_replies(&mut tail, &chunk[..n], row, col)
+                };
+                // 端末への問い合わせ（カーソルの位置・端末の種類）には、Hub が答える（画面に区画が無くても、止まらないように）
+                if !replies.is_empty() {
+                    let mut w = r2.writer.lock();
+                    let _ = w.write_all(replies.as_bytes()).and_then(|_| w.flush());
+                }
+                pending.extend_from_slice(&chunk[..n]);
+                let text = take_utf8(&mut pending);
+                if text.is_empty() {
+                    continue;
+                }
+                // 控えに足すのと、通しの番号を決めるのは、同じ鍵の中で行う（描き直しの控えと、知らせの順がずれないように）
+                let mut b = r2.buf.lock();
+                b.0.push_str(&text);
+                b.1 += text.len() as u64;
+                let end = b.1;
+                // 毎回切ると重いので、上限の 1.5 倍を超えたら、上限まで切る
+                if b.0.len() > BUF_MAX + BUF_MAX / 2 {
+                    trim_front(&mut b.0, BUF_MAX);
+                }
+                let _ = tx.send(PtyEvent::Data { id: id.clone(), text, end });
+                drop(b);
+            }
+        })?;
+
+        // 終わりを待つ糸
+        let id = sess.id.clone();
+        let tx = self.tx.clone();
+        let r3 = rec.clone();
+        std::thread::Builder::new().name(format!("pty-wait-{}", &id[..id.len().min(8)])).spawn(move || {
+            let code = child.wait().map(|s| s.exit_code() as i64).unwrap_or(-1);
+            r3.exited.store(true, Ordering::SeqCst);
+            // 疑似端末を閉じる（読む糸に、終わりを知らせる）
+            r3.master.lock().take();
+            let ms = now_ms() - r3.started_at;
+            let _ = tx.send(PtyEvent::Exit { id, code, ms });
+        })?;
+        Ok(())
+    }
+
+    pub fn write(&self, id: &str, data: &str) -> bool {
+        let Some(r) = self.get(id) else { return false };
+        if r.exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut w = r.writer.lock();
+        w.write_all(data.as_bytes()).and_then(|_| w.flush()).is_ok()
+    }
+
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) {
+        let Some(r) = self.get(id) else { return };
+        if r.exited.load(Ordering::SeqCst) || cols <= 1 || rows <= 1 {
+            return;
+        }
+        if let Some(m) = r.master.lock().as_ref() {
+            let _ = m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        }
+        r.screen.lock().screen_mut().set_size(rows, cols);
+    }
+
+    /// 端末の出力の控え（画面を開き直したときに描き直す）。末尾 BUF_MAX バイトと、通しのバイト数。
+    pub fn snapshot(&self, id: &str) -> (String, u64) {
+        let Some(r) = self.get(id) else { return (String::new(), 0) };
+        let b = r.buf.lock();
+        let mut start = b.0.len().saturating_sub(BUF_MAX);
+        while !b.0.is_char_boundary(start) {
+            start += 1;
+        }
+        (b.0[start..].to_string(), b.1)
+    }
+
+    /// 控えの大きさ（バイト）。「描画が済んだか」の目安。
+    pub fn snapshot_len(&self, id: &str) -> usize {
+        self.get(id).map(|r| r.buf.lock().0.len()).unwrap_or(0)
+    }
+
+    /// 画面の文字（制御を除く）。JS 版の readText と同じ作り：最後に画面を消したあとの出力を、文字に直す。
+    pub fn read_text(&self, id: &str, max_chars: usize) -> String {
+        let Some(r) = self.get(id) else { return String::new() };
+        let b = r.buf.lock();
+        let t = strip_ansi(after_last_clear(&b.0));
+        drop(b);
+        let joined = t.split('\n').map(|l| l.trim_end()).collect::<Vec<_>>().join("\n");
+        let mut squeezed = String::with_capacity(joined.len());
+        let mut nl = 0;
+        for c in joined.chars() {
+            if c == '\n' {
+                nl += 1;
+                if nl <= 2 {
+                    squeezed.push(c);
+                }
+            } else {
+                nl = 0;
+                squeezed.push(c);
+            }
+        }
+        tail_utf16(&squeezed, max_chars).to_string()
+    }
+
+    /// いま見えている画面（端末の再現）。確認の画面の検出に、read_text と合わせて使う。
+    pub fn screen_text(&self, id: &str) -> String {
+        let Some(r) = self.get(id) else { return String::new() };
+        let sc = r.screen.lock();
+        sc.screen().contents()
+    }
+
+    pub fn last_output_at(&self, id: &str) -> i64 {
+        self.get(id).map(|r| r.last_output_at.load(Ordering::SeqCst)).unwrap_or(0)
+    }
+
+    pub fn pid(&self, id: &str) -> Option<u32> {
+        self.get(id).filter(|r| !r.exited.load(Ordering::SeqCst)).and_then(|r| r.pid)
+    }
+
+    /// 止める：ジョブごと終える（claude が起こした子のプロセスも、まとめて）。念のため taskkill /T も行い、最後に、直接止める。
+    pub fn stop(&self, id: &str) {
+        let Some(r) = self.get(id) else { return };
+        if r.exited.load(Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(j) = &r.job {
+            j.terminate();
+        }
+        if let Some(pid) = r.pid {
+            let _ = std::process::Command::new(sys_tool("taskkill.exe"))
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags_no_window()
+                .spawn();
+        }
+        let r2 = r.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            if !r2.exited.load(Ordering::SeqCst) {
+                let _ = r2.killer.lock().kill();
+            }
+        });
+    }
+
+    pub fn stop_all(&self) {
+        let ids: Vec<String> = self.map.read().keys().cloned().collect();
+        for id in ids {
+            self.stop(&id);
+        }
+    }
+
+    pub fn forget(&self, id: &str) {
+        self.stop(id);
+        self.map.write().remove(id);
+    }
+
+    /// 動いているセッションと、その pid（メモリの表示用）
+    pub fn running_pids(&self) -> Vec<(String, u32)> {
+        self.map
+            .read()
+            .iter()
+            .filter(|(_, r)| !r.exited.load(Ordering::SeqCst))
+            .filter_map(|(k, r)| r.pid.map(|p| (k.clone(), p)))
+            .collect()
+    }
+}
+
+/// 窓を出さずに起動する（taskkill など）
+trait NoWindow {
+    fn creation_flags_no_window(&mut self) -> &mut Self;
+}
+impl NoWindow for std::process::Command {
+    fn creation_flags_no_window(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        }
+        #[cfg(not(windows))]
+        {
+            self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_env_is_removed() {
+        for k in ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_PARENT_X"] {
+            assert!(is_session_env(k), "{k}");
+        }
+        for k in ["CLAUDE_CONFIG_DIR", "PATH", "CLAUDE_CODE_USE_BEDROCK"] {
+            assert!(!is_session_env(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn child_env_drops_relative_path_entries() {
+        let env = child_env(vec![("PATH".into(), "C:\\bin;.;relative\\x;\\\\srv\\share;\\\\?\\C:\\dev;\"D:\\q\"".into())]);
+        let p = env.iter().find(|(k, _)| k == "Path").unwrap().1.clone();
+        assert_eq!(p, "C:\\bin;\\\\srv\\share;\"D:\\q\"");
+        assert!(env.iter().any(|(k, v)| k == "NoDefaultCurrentDirectoryInExePath" && v == "1"));
+    }
+
+    #[test]
+    fn utf8_split_across_reads() {
+        let bytes = "あいう".as_bytes();
+        let mut p = bytes[..4].to_vec();
+        assert_eq!(take_utf8(&mut p), "あ");
+        assert_eq!(p.len(), 1);
+        p.extend_from_slice(&bytes[4..]);
+        assert_eq!(take_utf8(&mut p), "いう");
+        let mut bad = vec![b'a', 0xff, b'b'];
+        assert_eq!(take_utf8(&mut bad), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn args_are_split_like_a_command_line() {
+        assert_eq!(split_args("--model opus"), vec!["--model", "opus"]);
+        assert_eq!(split_args("--allowedTools \"Bash(git:*) Read\""), vec!["--allowedTools", "Bash(git:*) Read"]);
+        assert_eq!(split_args("  "), Vec::<String>::new());
+    }
+
+    /// 本物の ConPTY で、コマンドを動かして、出力を読めるか（手元で：cargo test spawn_real -- --ignored --nocapture）
+    #[test]
+    #[ignore]
+    fn spawn_real() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = PtyManager::new(tx);
+        let sess: Session = serde_json::from_value(serde_json::json!({
+            "id": "11111111-2222-4333-8444-555555555555", "kind": "custom", "cwd": std::env::temp_dir().to_string_lossy(),
+            "command": "echo hi-from-cmd && powershell -NoLogo -NoProfile -Command \"Write-Host ps-ok\""
+        })).unwrap();
+        m.start(&sess, StartOpts { cols: 100, rows: 30, claude_args: vec![], extra_env: vec![] }).unwrap();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(15) {
+            if let Ok(PtyEvent::Exit { code, .. }) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                eprintln!("exit {code}");
+                break;
+            }
+        }
+        let (text, end) = m.snapshot(&sess.id);
+        eprintln!("--- {end} bytes ---
+{}
+--- screen ---
+{}", strip_ansi(&text), m.screen_text(&sess.id));
+        assert!(text.contains("hi-from-cmd"));
+        assert!(text.contains("ps-ok"));
+    }
+
+    #[test]
+    fn answers_terminal_queries_once() {
+        let mut tail = Vec::new();
+        assert_eq!(terminal_replies(&mut tail, b"\x1b[6n", 0, 0), "\x1b[1;1R");
+        assert_eq!(terminal_replies(&mut tail, b"abc", 2, 4), "");
+        // 切れ目にまたがる
+        assert_eq!(terminal_replies(&mut tail, b"x\x1b[", 0, 0), "");
+        assert_eq!(terminal_replies(&mut tail, b"6n", 4, 9), "\x1b[5;10R");
+        assert_eq!(terminal_replies(&mut tail, b"\x1b[c\x1b[0c\x1b[31m", 0, 0), "\x1b[?1;2c\x1b[?1;2c");
+    }
+
+    #[test]
+    fn trim_keeps_char_boundaries() {
+        let mut s = "ああああ".to_string();
+        trim_front(&mut s, 5);
+        assert_eq!(s, "あ");
+    }
+}

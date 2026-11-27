@@ -1,0 +1,1219 @@
+[
+ {
+  "name": "hub_overview",
+  "description": "事業・セッション（状態つき）・画面の状態の一覧。最初にこれを呼ぶ。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_create",
+  "description": "事業の中に、新しい Claude Code のセッションを作って起動する（シェル・コマンドのセッションは、人が画面で作る）。cwd は、事業に登録されたフォルダの中だけ（省略すると、事業の作業フォルダ）。prompt を渡すと、起動後に最初の指示として入力され、先頭に「【送信元：…】」が付く（from に自分のセッション ID）。外部への送信・公開は、その指示の中でも、人の承認が要る。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string",
+     "description": "事業の id（hub_overview で確認）"
+    },
+    "name": {
+     "type": "string"
+    },
+    "role": {
+     "description": "役割（例：セキュリティ）。名簿に出る",
+     "type": "string"
+    },
+    "cwd": {
+     "type": "string"
+    },
+    "prompt": {
+     "type": "string"
+    },
+    "from": {
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）",
+     "type": "string"
+    }
+   },
+   "required": [
+    "business"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_adopt",
+  "description": "既存の Claude Code の会話を、Hub のセッションとして取り込む（起動はしない）。claude_session_id＝会話の ID（環境変数 CLAUDE_CODE_SESSION_ID）、cwd＝その会話を開始したフォルダ。取り込み後、人が「▶ 続きから再開」で、同じ会話を Hub の中で続けられる（元の会話を終了してから）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "claude_session_id": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "cwd": {
+     "type": "string"
+    },
+    "note": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "claude_session_id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_list",
+  "description": "セッションの一覧（状態：running／stopped、working＝出力中）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "include_archived": {
+     "type": "boolean"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_read",
+  "description": "セッションの様子を読む：Claude Code は、会話の記録（人と Claude の発言・使ったツール）と、画面の末尾。再描画で崩れる画面より、記録のほうが確実。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "max_chars": {
+     "type": "integer",
+     "minimum": 200,
+     "maximum": 20000
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_send",
+  "description": "仲間（Claude Code のセッション）に、文章を入力して Enter を押す（複数行は貼り付けとして送る）。仲間への連絡は、これを使う（Claude Code の SendMessage は、Hub の仲間に届かない）。**相手が停止中なら、Hub が預かり、相手が起動したときに渡す。** text を空にすると、Enter だけを送る（入力済みの文章の送信用）。シェル・コマンドのセッションには送れない。**承認の語（y・はい・1・OK 等）は常に拒否。画面に権限の確認が出ているときは、Enter・文字の入力を拒否**：権限の承認は、人が画面で行う。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string",
+     "description": "相手：ID・名前・役割のどれか（同じ事業の中を先に探す。複数あれば、候補を返して拒否）"
+    },
+    "text": {
+     "type": "string"
+    },
+    "enter": {
+     "type": "boolean"
+    },
+    "from": {
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）。指定すると、先頭に「【送信元：…】」が付く",
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "text"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "whoami",
+  "description": "自分が誰か（名前・役割・ID・事業）と、同じ事業の仲間の一覧。id には、自分のセッション ID（環境変数 BL_HUB_SESSION）を渡す。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "directory",
+  "description": "名簿：セッションの名前・役割・ID・事業・状態の一覧（会話の内容は含まない）。me に自分の ID を渡すと、同じ事業だけを返す。all=true で全事業。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "me": {
+     "type": "string"
+    },
+    "all": {
+     "type": "boolean"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_key",
+  "description": "キーを押す：enter・escape・tab・up・down・left・right・ctrl-c。**権限の確認が出ているときの Enter・矢印・Tab は拒否**（escape・ctrl-c の中断は可）。shift-tab（権限モードの切り替え）は、送れない。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string",
+     "enum": [
+      "enter",
+      "escape",
+      "tab",
+      "up",
+      "down",
+      "left",
+      "right",
+      "ctrl-c"
+     ]
+    },
+    "times": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 10
+    }
+   },
+   "required": [
+    "id",
+    "key"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "work_board",
+  "description": "【共同作業】全セッションが、いま何をしているか（直近の指示・編集中のファイル・実行したコマンド・宣言）と、**競合**（同じファイル／同じフォルダを別のセッションが触っている）。作業を始める前に必ず見る。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "work_claim",
+  "description": "【共同作業】これから編集する場所（ファイル・フォルダ）を宣言する。重なる宣言や、他のセッションの最近の編集があれば、警告が返る（その場合は手を止めて、人に知らせる）。owner には、環境変数 BL_HUB_SESSION の値（Hub のセッション ID）か、自分の名前。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "owner": {
+     "type": "string"
+    },
+    "areas": {
+     "minItems": 1,
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "summary": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "owner",
+    "areas"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "work_release",
+  "description": "【共同作業】宣言を解除する（作業が終わったとき）。owner を指定すると、その所有者の全宣言を、claim_id を指定すると、その 1 件を解除する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "owner": {
+     "type": "string"
+    },
+    "claim_id": {
+     "type": "string"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_interrupt",
+  "description": "実行中の処理を止める（Esc または Ctrl+C）。承認の代わりにはならない。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "how": {
+     "type": "string",
+     "enum": [
+      "esc",
+      "ctrl-c"
+     ]
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_resume",
+  "description": "停止中の Claude Code のセッションを、続きから再開する（claude --resume）。シェル・コマンドのセッションは、人が画面で再開する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_stop",
+  "description": "セッションを停止する（会話は保存され、再開できる）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_rename",
+  "description": "セッションの名前を変える。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "name"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_note",
+  "description": "セッションのメモを書く（人にも見える）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "note": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id",
+    "note"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_archive",
+  "description": "セッションを片付ける（停止して、一覧から隠す）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "session_focus",
+  "description": "画面で、そのセッションを開く・前面にする。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "business_note",
+  "description": "事業のメモ（申し送り）を書き換える。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "note": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "note"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "ui_layout",
+  "description": "画面の列数（1〜4）を変える。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "cols": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 4
+    }
+   },
+   "required": [
+    "cols"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "business_upsert",
+  "description": "【設定】事業を追加・更新する。id は英小文字・数字・_・-（2〜30 文字）。新規は name が必要。cwd は、実在するフォルダ。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "color": {
+     "type": "string"
+    },
+    "cwd": {
+     "type": "string"
+    },
+    "note": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "preset_upsert",
+  "description": "【設定】事業の定型の指示（プリセット）を追加・更新する。画面では 🤖 が付き、人が内容を確認できる。外部への送信・公開を勝手に行う内容は入れない。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "prompt": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "name",
+    "prompt"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "preset_delete",
+  "description": "【設定】プリセットを削除する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "name"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "link_upsert",
+  "description": "【設定】事業のリンクを追加・更新する（http／https）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "url": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "name",
+    "url"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "link_delete",
+  "description": "【設定】リンクを削除する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "name"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "profile_list",
+  "description": "【設定】プロファイル（＝初期ターミナルの構成：開くセッションの一式）の一覧。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "profile_upsert",
+  "description": "【設定】プロファイルを追加・更新する。sessions は、[{business, name, kind: claude|shell, prompt?}]。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "description": {
+     "type": "string"
+    },
+    "sessions": {
+     "minItems": 1,
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "business": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "claude",
+         "shell"
+        ]
+       },
+       "prompt": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "business"
+      ]
+     }
+    }
+   },
+   "required": [
+    "name",
+    "sessions"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "profile_delete",
+  "description": "【設定】プロファイルを削除する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "profile_run",
+  "description": "【設定】プロファイルを実行して、セッションを一斉に起動する（動作中のものは、そのまま。停止中の同名は、続きから再開）。実行前に、人の了解を得る。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "settings_get",
+  "description": "【設定】設定の確認（安全に関わるものは、読み取りのみ）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "settings_set",
+  "description": "【設定】変えてよい設定だけ変える（coordination：共同作業の約束の自動付与）。agentKeys・claudeArgs・トークン・ポートは、人だけ。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "coordination": {
+     "type": "boolean"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "business_archive",
+  "description": "【設定】事業を片付ける（一覧から隠す。消えない。archived=false で戻す）。セッションと会話は残る。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "archived": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "id"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "dir_upsert",
+  "description": "【フォルダ】事業のフォルダを登録・更新する（実在するフォルダのみ）。Hub のフォルダの道具（dir_tree・CLAUDE.md の確認と変更案）が扱えるのは、登録されたフォルダの中だけ（Claude Code 自身のファイルの読み書きは、Claude Code の権限の設定で決まる）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "label": {
+     "type": "string"
+    },
+    "path": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "label",
+    "path"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "dir_delete",
+  "description": "【フォルダ】登録したフォルダを外す（フォルダ自体は消えない）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "label": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "label"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "dir_tree",
+  "description": "【フォルダ】登録フォルダの中の一覧（読み取り専用・深さ 2・最大 150 件・node_modules 等は除く）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "dir": {
+     "type": "string"
+    },
+    "depth": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 4
+    }
+   },
+   "required": [
+    "business"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "claudemd_list",
+  "description": "【CLAUDE.md】事業の各フォルダの CLAUDE.md の有無・サイズ・更新日時と、親フォルダの CLAUDE.md、提出済みの変更案。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "claudemd_get",
+  "description": "【CLAUDE.md】CLAUDE.md の中身を読む（dir を省くと作業フォルダ）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "dir": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "claudemd_template",
+  "description": "【CLAUDE.md】事業の情報（フォルダ・メモ）と共通のルールから、雛形を作る（ファイルは書かない）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "claudemd_propose",
+  "description": "【CLAUDE.md】変更案を提出する。**ファイルは書き換わらない**。人が画面（事業の管理）で、差分を見て反映する。reason に、変えたい理由を書く。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    },
+    "dir": {
+     "type": "string"
+    },
+    "content": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "business",
+    "content"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "claudemd_pending",
+  "description": "【CLAUDE.md】提出済みで、まだ反映されていない変更案の一覧。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "business": {
+     "type": "string"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "setup_agent_start",
+  "description": "【設定】「セットアップ担当」（初期設定を行う Claude Code）を、新しいセッションとして起動する。task に、最初に頼むことを書ける（先頭に「【送信元：…】」が付く。from に自分のセッション ID）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "task": {
+     "type": "string"
+    },
+    "from": {
+     "type": "string"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_open",
+  "description": "アプリ内ブラウザで、新しいタブを開く。business を指定すると、その事業のログイン領域（Cookie）を使う。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "url": {
+     "type": "string"
+    },
+    "business": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "url"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_tabs",
+  "description": "開いているタブの一覧。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_navigate",
+  "description": "現在（または指定）のタブを、URL へ移動する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "url": {
+     "type": "string"
+    },
+    "tab": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "url"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_snapshot",
+  "description": "ページの内容を取る：タイトル・本文・操作できる要素の一覧（[番号]）。click・type は、この番号で指定する。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "tab": {
+     "type": "string"
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_click",
+  "description": "番号の要素をクリックする。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "ref": {
+     "type": "integer",
+     "minimum": -9007199254740991,
+     "maximum": 9007199254740991
+    },
+    "tab": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ref"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_type",
+  "description": "番号の入力欄に文字を入れる（submit=true で Enter）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "ref": {
+     "type": "integer",
+     "minimum": -9007199254740991,
+     "maximum": 9007199254740991
+    },
+    "text": {
+     "type": "string"
+    },
+    "submit": {
+     "type": "boolean"
+    },
+    "clear": {
+     "type": "boolean"
+    },
+    "tab": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "ref",
+    "text"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_press",
+  "description": "キーを押す（Enter・Escape・Tab・ArrowDown など）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "key": {
+     "type": "string"
+    },
+    "tab": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "key"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_eval",
+  "description": "ページ内で JavaScript を実行して、結果を返す。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "code": {
+     "type": "string"
+    },
+    "tab": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "code"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_screenshot",
+  "description": "ブラウザの画面を撮る（画像）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "tab": {
+     "type": "string"
+    },
+    "width": {
+     "type": "integer",
+     "minimum": 300,
+     "maximum": 1600
+    }
+   }
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_close_tab",
+  "description": "タブを閉じる。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "tab": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "tab"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "browser_mode",
+  "description": "ブラウザの表示：dock（右に大きく）／mini（右下に小さく）／hidden（隠す）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "mode": {
+     "type": "string",
+     "enum": [
+      "dock",
+      "mini",
+      "hidden"
+     ]
+    }
+   },
+   "required": [
+    "mode"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "ui_screenshot",
+  "description": "アプリのウィンドウ全体の画面を撮る（画像）。ターミナル・ブラウザの見た目の確認用。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ }
+]

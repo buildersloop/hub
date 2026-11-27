@@ -1,0 +1,474 @@
+// 状態の保存（hub.json）。JS 版（store.js）と同じ形・同じ規則で読み書きする（前の版のデータを、そのまま引き継げるように）。
+// 書くときは、一時ファイルに書いてから置き換える（途中で落ちても壊れない）。続けて保存を頼まれても、300ms にまとめて 1 回だけ書く。
+use anyhow::{anyhow, Result};
+use parking_lot::{Condvar, Mutex};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::util::{home_dir, now_ms, random_hex};
+
+/// 新しく入れたときの初期設定（JS 版と同じファイル）
+pub const DEFAULTS: &str = include_str!("../../config/default.json");
+
+// ---- 読めない値があっても、データ全体を捨てない（その項目だけ既定にする）
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+fn lenient_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items
+        .into_iter()
+        .filter_map(|x| match serde_json::from_value(x) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("[store] 読めない項目を飛ばしました：{e}");
+                None
+            }
+        })
+        .collect())
+}
+fn d_port() -> u16 {
+    17890
+}
+fn d_cdp_port() -> u16 {
+    9333
+}
+fn d_kind() -> String {
+    "claude".into()
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Data {
+    #[serde(default, deserialize_with = "lenient")]
+    pub settings: Settings,
+    #[serde(default, deserialize_with = "lenient")]
+    pub ui: Map<String, Value>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub sessions: Vec<Session>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub businesses: Vec<Business>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub claims: Vec<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub profiles: Vec<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub claude_pending: Vec<Value>,
+    /// まだ Rust 版で扱っていない項目（mcpConnections・mcpSecrets など）も、消さずに残す
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default = "d_port", deserialize_with = "lenient_port")]
+    pub mcp_port: u16,
+    #[serde(default, deserialize_with = "lenient")]
+    pub cdp: bool,
+    #[serde(default = "d_cdp_port", deserialize_with = "lenient_cdp")]
+    pub cdp_port: u16,
+    #[serde(default, deserialize_with = "lenient")]
+    pub claude_args: Vec<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub org_rules: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub token: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub mcp_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub inherited_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub secrets_reset: Option<Vec<String>>,
+    /// false のときだけ、自己紹介を渡さない
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub identity: Option<bool>,
+    /// false のときだけ、共同作業の約束を付けない
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub coordination: Option<bool>,
+    /// false のときだけ、エージェントからのキー入力を止める
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub agent_keys: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+fn lenient_port<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or_else(d_port))
+}
+fn lenient_cdp<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or_else(d_cdp_port))
+}
+impl Default for Settings {
+    fn default() -> Self {
+        serde_json::from_value(Value::Object(Map::new())).expect("既定の設定")
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItem {
+    #[serde(default)]
+    pub at: i64,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub business_id: String,
+    #[serde(default = "d_kind")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub cwd: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub command: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub role: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub note: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub adopted: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub created_at: i64,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub last_active_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub inbox: Option<Vec<InboxItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<Value>,
+    /// まだ扱っていない項目（mcp など）も残す
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+fn lenient_ms<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).unwrap_or(0))
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Dir {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Business {
+    pub id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub name: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub color: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient")]
+    pub dirs: Vec<Dir>,
+    #[serde(default, skip_serializing_if = "is_false", deserialize_with = "lenient")]
+    pub archived: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    pub note: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub links: Vec<Value>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub presets: Vec<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+pub struct Store {
+    pub file: PathBuf,
+    pub data: Mutex<Data>,
+    dirty: Mutex<bool>,
+    cv: Condvar,
+}
+
+/// 見本の事業の作業フォルダを置く場所（ホームフォルダそのものは、作業フォルダにしない）
+pub fn default_work_root() -> PathBuf {
+    home_dir().join("BuildersLoopHub")
+}
+
+impl Store {
+    /// データを読む。新しく始めてよいのは「ファイルが無い」ときだけ（ロック中などに新規扱いにすると、既存のデータを上書きしてしまう）。
+    pub fn open(file: PathBuf, work_root: Option<PathBuf>) -> Result<(Arc<Store>, bool)> {
+        let defaults: Data = serde_json::from_str(DEFAULTS)?;
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(anyhow!(
+                    "データ（{}）を読めませんでした（{}）。ほかのプログラムが使っていないか確かめて、開き直してください。",
+                    file.display(),
+                    e
+                ))
+            }
+        };
+        let mut data: Option<Data> = None;
+        if let Some(raw) = raw {
+            // BOM つきでも読む
+            let raw = raw.trim_start_matches('\u{feff}');
+            match serde_json::from_str::<Data>(raw) {
+                Ok(d) => data = Some(d),
+                Err(_) => {
+                    // 読めない（手で直して書き間違えた等）：上書きする前に、元のファイルを残す
+                    let ts = chrono_like_stamp();
+                    let _ = std::fs::rename(&file, PathBuf::from(format!("{}.broken-{ts}", file.display())));
+                }
+            }
+        }
+        let fresh = data.is_none();
+        let mut data = data.unwrap_or_else(|| defaults.clone());
+        // 足りない設定・画面の状態は、既定で埋める（既存の値が優先）
+        let mut ui = defaults.ui.clone();
+        for (k, v) in std::mem::take(&mut data.ui) {
+            ui.insert(k, v);
+        }
+        data.ui = ui;
+        if data.businesses.is_empty() {
+            data.businesses = defaults.businesses.clone();
+        }
+        // 作業フォルダが空の事業（既定の見本）は、専用のフォルダを作って使う
+        let root = work_root.unwrap_or_else(default_work_root);
+        for b in data.businesses.iter_mut() {
+            if !b.cwd.is_empty() {
+                continue;
+            }
+            let id: String = (if b.id.is_empty() { "general" } else { &b.id })
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let dir = root.join(id);
+            let _ = std::fs::create_dir_all(&dir);
+            b.cwd = dir.to_string_lossy().to_string();
+        }
+        let cur = data.ui.get("currentBusiness").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !data.businesses.iter().any(|b| b.id == cur) {
+            let first = data.businesses.iter().find(|b| !b.archived).or(data.businesses.first()).map(|b| b.id.clone()).unwrap_or_default();
+            data.ui.insert("currentBusiness".into(), Value::String(first));
+        }
+        if !data.ui.get("open").map(|v| v.is_array()).unwrap_or(false) {
+            data.ui.insert("open".into(), Value::Array(vec![]));
+        }
+        if data.settings.token.is_empty() {
+            data.settings.token = random_hex(24);
+        }
+        let store = Arc::new(Store { file, data: Mutex::new(data), dirty: Mutex::new(false), cv: Condvar::new() });
+        if fresh {
+            store.save_now()?;
+        }
+        // 保存の係（まとめて書く）
+        let weak = Arc::downgrade(&store);
+        std::thread::Builder::new()
+            .name("store-saver".into())
+            .spawn(move || loop {
+                let Some(s) = weak.upgrade() else { return };
+                {
+                    let mut d = s.dirty.lock();
+                    if !*d {
+                        s.cv.wait_for(&mut d, Duration::from_secs(5));
+                    }
+                    if !*d {
+                        continue;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                *s.dirty.lock() = false;
+                if let Err(e) = s.save_now() {
+                    eprintln!("[store] 保存できません：{e}");
+                }
+            })?;
+        Ok((store, fresh))
+    }
+
+    /// 保存を頼む（300ms にまとめて書く）
+    pub fn save(&self) {
+        *self.dirty.lock() = true;
+        self.cv.notify_one();
+    }
+
+    /// いますぐ書く（一時ファイル → 置き換え）
+    pub fn save_now(&self) -> Result<()> {
+        let text = {
+            let d = self.data.lock();
+            serde_json::to_string_pretty(&*d)?
+        };
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", self.file.display()));
+        std::fs::write(&tmp, text.as_bytes())?;
+        std::fs::rename(&tmp, &self.file)?;
+        Ok(())
+    }
+
+    /// データのフォルダ（hub.json のあるところ）
+    pub fn dir(&self) -> PathBuf {
+        self.file.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+}
+
+/// 「2026-11-27T01-02-03-456Z」の形（壊れたファイルの控えの名前。JS 版と同じ形）
+fn chrono_like_stamp() -> String {
+    let ms = now_ms();
+    let secs = ms.div_euclid(1000);
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86400));
+    let rem = secs.rem_euclid(86400);
+    format!("{y:04}-{mo:02}-{d:02}T{:02}-{:02}-{:02}-{:03}Z", rem / 3600, (rem / 60) % 60, rem % 60, ms.rem_euclid(1000))
+}
+/// 1970-01-01 からの日数 → 年月日（Howard Hinnant の方法）
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn readable_json(f: &Path) -> bool {
+    std::fs::read_to_string(f).ok().map(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).is_ok()).unwrap_or(false)
+}
+
+/// 版の引き継ぎ：新しい版（V<n>）を初めて起動したとき、どのデータ（hub.json）をコピーするか。
+/// 直前の版から順に探し、読める hub.json がある、いちばん新しい版を使う。どれも無ければ、版のない旧版（buildersloop-hub）。
+pub fn find_inherit_source(app_data: &Path, ver_n: u32) -> Option<(PathBuf, String)> {
+    let base = "buildersloop-hub";
+    let mut cands: Vec<(u32, PathBuf, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(app_data) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let Some(rest) = name.strip_prefix(&format!("{base}-v")) else { continue };
+            let Ok(k) = rest.parse::<u32>() else { continue };
+            if k < ver_n {
+                cands.push((k, e.path().join("hub.json"), format!("V{k}")));
+            }
+        }
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0));
+    cands.push((0, app_data.join(base).join("hub.json"), base.to_string()));
+    cands.into_iter().find(|c| c.1.exists() && readable_json(&c.1)).map(|c| (c.1, c.2))
+}
+
+/// 版の初回の起動：ポート（17890＋版の番号）と合言葉を作り直し、この版の MCP をセッションに渡す。
+/// 引き継いだ場合、MCP の接続の秘密の値は消す（暗号化の鍵が違い、新しい版では復号できないため）。消した接続の名前を返す。
+pub fn apply_first_run(data: &mut Data, ver_n: u32, inherited_from: &str) -> Vec<String> {
+    data.settings.mcp_port = 17890 + ver_n as u16;
+    data.settings.token = random_hex(24);
+    data.settings.mcp_override = true;
+    data.settings.inherited_from = Some(inherited_from.to_string());
+    let mut reset = Vec::new();
+    if !inherited_from.is_empty() {
+        if let Some(Value::Object(secrets)) = data.extra.get("mcpSecrets") {
+            let conns = data.extra.get("mcpConnections").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            for id in secrets.keys() {
+                let name = conns
+                    .iter()
+                    .find(|c| c.get("id").and_then(|x| x.as_str()) == Some(id))
+                    .and_then(|c| c.get("name").and_then(|x| x.as_str()))
+                    .unwrap_or(id);
+                reset.push(name.to_string());
+            }
+            data.extra.insert("mcpSecrets".into(), Value::Object(Map::new()));
+        }
+    }
+    data.settings.secrets_reset = Some(reset.clone());
+    reset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("blh-rs-{name}-{}", random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn reads_js_data_and_keeps_unknown_fields() {
+        let d = tmpdir("store");
+        let f = d.join("hub.json");
+        std::fs::write(
+            &f,
+            r##"{"settings":{"mcpPort":17898,"token":"abc","orgRules":5,"future":1},"ui":{"open":["x"]},
+            "sessions":[{"id":"s1","businessId":"b","kind":"claude","name":"n","cwd":"C:\\w","command":null,"args":[],"note":"","archived":false,"createdAt":1,"lastActiveAt":2,"mcp":["gh"]},{"bad":true}],
+            "businesses":[{"id":"b","name":"B","color":"#fff","cwd":"C:\\w","links":[],"presets":[],"note":""}],
+            "mcpConnections":[{"id":"gh","name":"GitHub"}],"mcpSecrets":{"gh":"zzz"}}"##,
+        )
+        .unwrap();
+        let (s, fresh) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        assert!(!fresh);
+        {
+            let data = s.data.lock();
+            assert_eq!(data.settings.mcp_port, 17898);
+            assert_eq!(data.settings.org_rules, ""); // 文字でない値は、空にする（JS 版と同じ）
+            assert_eq!(data.sessions.len(), 1);
+            assert_eq!(data.sessions[0].extra.get("mcp").unwrap(), &serde_json::json!(["gh"]));
+            assert!(data.extra.contains_key("mcpConnections"));
+            assert_eq!(data.ui.get("cols").unwrap(), 2); // 既定で埋める
+        }
+        s.save_now().unwrap();
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(back["settings"]["future"], 1);
+        assert_eq!(back["mcpSecrets"]["gh"], "zzz");
+        let mut data = s.data.lock().clone();
+        let reset = apply_first_run(&mut data, 9, "V8");
+        assert_eq!(reset, vec!["GitHub".to_string()]);
+        assert_eq!(data.settings.mcp_port, 17899);
+    }
+
+    #[test]
+    fn broken_file_is_kept_aside() {
+        let d = tmpdir("broken");
+        let f = d.join("hub.json");
+        std::fs::write(&f, "{ not json").unwrap();
+        let (_s, fresh) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        assert!(fresh);
+        let kept = std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("hub.json.broken-"));
+        assert!(kept);
+    }
+
+    #[test]
+    fn inherit_picks_newest_older_version() {
+        let d = tmpdir("inherit");
+        for v in ["buildersloop-hub-v7", "buildersloop-hub-v8", "buildersloop-hub-v10"] {
+            std::fs::create_dir_all(d.join(v)).unwrap();
+            std::fs::write(d.join(v).join("hub.json"), "{}").unwrap();
+        }
+        let (f, from) = find_inherit_source(&d, 9).unwrap();
+        assert_eq!(from, "V8");
+        assert!(f.ends_with("buildersloop-hub-v8\\hub.json") || f.ends_with("buildersloop-hub-v8/hub.json"));
+    }
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20419), (2025, 11, 27));
+    }
+}

@@ -1,0 +1,195 @@
+// 画面からの操作（IPC）。JS 版（main.js の H('...')）と同じチャンネル名・同じ引数。
+// 画面（人）の操作なので、by は Human を明示する（安全の不変条件 11）。
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+
+use crate::hub::{By, CreateArgs, Hub};
+use crate::platform;
+
+/// 画面に渡す設定（秘密の値は含めない）
+pub struct UiInfo {
+    pub version: String,
+    pub notices: Vec<String>,
+}
+
+/// チャンネルの許可リスト（JS 版の preload.js と同じ頭）
+pub fn allowed(ch: &str) -> bool {
+    let head = ch.split([':', '.']).next().unwrap_or("");
+    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings"].contains(&head)
+}
+
+fn s(a: &[Value], i: usize) -> Result<String> {
+    a.get(i).and_then(|v| v.as_str()).map(String::from).ok_or_else(|| anyhow!("引数 {} がありません", i + 1))
+}
+fn opt_s(a: &[Value], i: usize) -> String {
+    a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+fn obj(a: &[Value], i: usize) -> Map<String, Value> {
+    a.get(i).and_then(|v| v.as_object()).cloned().unwrap_or_default()
+}
+fn u16_of(a: &[Value], i: usize) -> u16 {
+    a.get(i).and_then(|v| v.as_f64()).map(|f| f.clamp(0.0, 1000.0) as u16).unwrap_or(0)
+}
+fn str_field(o: &Map<String, Value>, k: &str) -> Option<String> {
+    o.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from)
+}
+
+pub fn ui_settings(hub: &Hub, info: &UiInfo) -> Value {
+    let d = hub.store.data.lock();
+    json!({
+        "mcpPort": d.settings.mcp_port,
+        "cdp": d.settings.cdp,
+        "orgRules": d.settings.org_rules,
+        "version": info.version,
+        "inheritedFrom": d.settings.inherited_from.clone().unwrap_or_default(),
+        "notices": info.notices,
+        "engine": "rust",
+    })
+}
+
+fn mcp_command(hub: &Hub) -> (u16, String) {
+    let d = hub.store.data.lock();
+    let port = d.settings.mcp_port;
+    (port, format!("claude mcp add --transport http --scope user buildersloop-hub http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {}\"", d.settings.token))
+}
+
+pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<Value> {
+    if !allowed(ch) {
+        bail!("不許可のチャンネル：{ch}");
+    }
+    Ok(match ch {
+        "state:get" => {
+            let mut ov = hub.overview(true);
+            if let Value::Object(o) = &mut ov {
+                o.insert("settings".into(), ui_settings(hub, info));
+                o.insert("audit".into(), Value::Array(hub.audit_tail(100)));
+            }
+            ov
+        }
+        // 組織のルール：人（画面）だけが変える。MCP からは、読むだけ。
+        "settings:orgRules" => {
+            hub.set_org_rules(&opt_s(a, 0))?;
+            ui_settings(hub, info)
+        }
+        "session:create" => {
+            let o = obj(a, 0);
+            let args = CreateArgs {
+                business_id: str_field(&o, "businessId").unwrap_or_default(),
+                name: str_field(&o, "name"),
+                role: str_field(&o, "role"),
+                kind: str_field(&o, "kind"),
+                cwd: str_field(&o, "cwd"),
+                prompt: str_field(&o, "prompt"),
+                command: str_field(&o, "command"),
+                start: o.get("start").and_then(|v| v.as_bool()),
+                args: o.get("args").and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()),
+                no_preamble: o.get("noPreamble").and_then(|v| v.as_bool()).unwrap_or(false),
+                preset: str_field(&o, "preset"),
+                ..Default::default()
+            };
+            hub.create_session(args, By::Human)?
+        }
+        "session:start" => hub.start_session(&s(a, 0)?, By::Human)?,
+        "session:stop" => {
+            hub.stop_session(&s(a, 0)?);
+            Value::Null
+        }
+        "session:rename" => {
+            hub.rename_session(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:role" => {
+            hub.set_role(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:note" => {
+            hub.set_session_note(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:archive" => {
+            hub.archive_session(&s(a, 0)?)?;
+            Value::Null
+        }
+        "session:inbox" => hub.inbox_of(&s(a, 0)?)?,
+        "session:inboxClear" => hub.inbox_clear(&s(a, 0)?)?,
+        "session:openPane" => {
+            hub.open_pane(&s(a, 0)?);
+            Value::Null
+        }
+        "session:closePane" => {
+            hub.close_pane(&s(a, 0)?);
+            Value::Null
+        }
+        "session:key" => json!(hub.send_key(&s(a, 0)?, &s(a, 1)?, 1, By::Human)?),
+        "pty:write" => json!(hub.write(&s(a, 0)?, &opt_s(a, 1))),
+        "pty:resize" => {
+            hub.ptys.resize(&s(a, 0)?, u16_of(a, 1), u16_of(a, 2));
+            Value::Null
+        }
+        // Rust 版：描き直しの控えと、その時点の通しのバイト数（あとから届く出力との重なりを見分ける）
+        // 先に受け取りを始めてから、控えを取る（あいだの出力は、控えにも入り、知らせにも来る。画面は、通しの番号で重なりを捨てる）
+        "pty:snapshot" => {
+            let id = s(a, 0)?;
+            hub.attach_one(&id, a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+            let (text, end) = hub.ptys.snapshot(&id);
+            json!({ "text": text, "end": end })
+        }
+        // Rust 版：画面がいま描いている区画（ここにあるセッションだけ、出力を送る）
+        "pty:attach" => {
+            let ids = a.first().and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            hub.set_attached(ids, a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+            Value::Null
+        }
+        "business:note" => {
+            hub.set_business_note(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "ui:set" => {
+            hub.set_ui(obj(a, 0));
+            Value::Null
+        }
+        "ui:board" => hub.board(),
+        "ui:copy" => {
+            let t = crate::util::slice_utf16(&opt_s(a, 0), 1_000_000);
+            platform::set_clipboard(&t)?;
+            json!(true)
+        }
+        "ui:paste" => json!(platform::get_clipboard()),
+        "ui:memory" => crate::memory::report(hub),
+        "mcp:info" => {
+            let (port, cmd) = mcp_command(hub);
+            json!({ "port": port, "cmd": cmd })
+        }
+        "mcp:copyCommand" => {
+            let (_, cmd) = mcp_command(hub);
+            platform::set_clipboard(&cmd)?;
+            json!(true)
+        }
+        // まだ移していないもの：画面が壊れないよう、空で返す
+        "browser:tabs" => json!([]),
+        "browser:bounds" | "browser:visible" => Value::Null,
+        "browser:mode" => {
+            let mut p = Map::new();
+            p.insert("dock".into(), a.first().cloned().unwrap_or(Value::Null));
+            hub.set_ui(p);
+            Value::Null
+        }
+        "mcp:catalog" | "mcp:conns" => json!([]),
+        _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_allowlist() {
+        assert!(allowed("state:get"));
+        assert!(allowed("pty:write"));
+        assert!(!allowed("shell:exec"));
+        assert!(!allowed("state"));
+        assert!(!allowed("evil:x"));
+    }
+}

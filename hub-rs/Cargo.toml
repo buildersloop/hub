@@ -1,0 +1,41 @@
+[package]
+name = "buildersloop-hub"
+version = "9.0.0"
+edition = "2021"
+license = "MIT"
+description = "BuildersLoop Hub (Rust)"
+publish = false
+
+[[bin]]
+name = "buildersloop-hub-v9"
+path = "src/main.rs"
+
+[features]
+# 試験用のしかけ（画面で JavaScript を実行する）を、最適化した版にも入れる。配る exe には入れない。
+test-hooks = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+portable-pty = "0.9"
+vt100 = "0.16"
+uuid = { version = "1", features = ["v4"] }
+getrandom = "0.3"
+arboard = { version = "3", default-features = false }
+parking_lot = "0.12"
+regex = "1"
+url = "2"
+tiny_http = "0.12"
+anyhow = "1"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
