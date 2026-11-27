@@ -567,8 +567,7 @@ impl PtyManager {
         }
         // 控えが切れているときは、次の行の頭から描き直す（行や色の制御の途中から始めない）
         if start > 0 {
-            if let Some(i) = b.0[start..].find('
-') {
+            if let Some(i) = b.0[start..].find('\n') {
                 start += i + 1;
             }
         }
