@@ -1,0 +1,527 @@
+// アプリ内ブラウザ。事業ごとにログインを分ける（WebView2 のプロファイル）。エージェントが MCP から操作できる。JS 版（browser.js）と同じ決まり：
+//  - 開けるのは http／https だけ（ページの中の移動も同じ）
+//  - ページからの権限の要求（カメラ・マイク・位置情報・通知など）は、すべて断る（不変条件 14）
+//  - 「〜でログイン」のポップアップ（大きさ・位置の指定つき）は、WebView2 の本物の子ウィンドウで開く（同じプロファイル。window.opener で結果を返せる）。
+//    ふつうのリンク（target=_blank）は、タブで開く
+//  - 入力・撮影は、開発者ツールのプロトコル（CDP）で行う（画面が描画されていなくても動く）
+//  - ブラウザのページは、Hub の画面とは別の webview で、Hub の操作の入口（hub_invoke）は入っていない（ページから Hub を操作できない）
+// WebView2 は、画面の糸（メインの糸）でしか触れないので、操作は run_on_main_thread で画面の糸に渡し、結果を待つ。
+use anyhow::{anyhow, bail, Result};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+use wry::{NewWindowResponse, PageLoadEvent, PermissionResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+
+use crate::guard::is_allowed_url;
+
+/// ページの要素を、番号つきで一覧にする（クリック・入力は、この番号で指定する）。JS 版と同じ
+const SNAP: &str = r#"(() => {
+  const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+  document.querySelectorAll('[data-hubref]').forEach((e) => e.removeAttribute('data-hubref'));
+  const sel = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=textbox],[contenteditable=true],[onclick]';
+  let n = 0; const items = [];
+  for (const el of document.querySelectorAll(sel)) {
+    if (!vis(el)) continue;
+    n++; el.setAttribute('data-hubref', n);
+    const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || el.alt || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    items.push('[' + n + '] ' + el.tagName.toLowerCase() + (el.type ? '(' + el.type + ')' : '') + (el.href ? ' -> ' + String(el.href).slice(0, 100) : '') + ' "' + label + '"');
+    if (n >= 250) break;
+  }
+  return { url: location.href, title: document.title, text: (document.body ? document.body.innerText : '').slice(0, 6000), items };
+})()"#;
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabInfo {
+    pub id: String,
+    pub business_id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+    pub loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+struct Tab {
+    id: String,
+    view: WebView,
+}
+
+thread_local! {
+    /// 画面の糸だけが触る：タブの webview と、プロファイルの文脈
+    static TABS: RefCell<Vec<Tab>> = const { RefCell::new(Vec::new()) };
+    static CONTEXTS: RefCell<HashMap<String, WebContext>> = RefCell::new(HashMap::new());
+}
+
+type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+pub struct Browser {
+    app: AppHandle,
+    info: Arc<Mutex<Vec<TabInfo>>>,
+    active: Mutex<Option<String>>,
+    bounds: Mutex<(f64, f64, f64, f64)>,
+    visible: Mutex<bool>,
+    mode: Mutex<String>,
+    data_dir: PathBuf,
+    emit: Emit,
+}
+
+static BROWSER: OnceLock<Arc<Browser>> = OnceLock::new();
+pub fn get() -> Result<Arc<Browser>> {
+    BROWSER.get().cloned().ok_or_else(|| anyhow!("ブラウザの準備がまだです"))
+}
+pub fn init(app: AppHandle, data_dir: PathBuf, mode: String, emit: Emit) {
+    let _ = BROWSER.set(Arc::new(Browser {
+        app,
+        info: Arc::new(Mutex::new(Vec::new())),
+        active: Mutex::new(None),
+        bounds: Mutex::new((0.0, 0.0, 0.0, 0.0)),
+        visible: Mutex::new(true),
+        mode: Mutex::new(mode),
+        data_dir,
+        emit,
+    }));
+}
+
+/// 親のウィンドウ（Tauri の窓）を、wry に渡す形
+struct Parent(isize);
+impl raw_window_handle::HasWindowHandle for Parent {
+    fn window_handle(&self) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+        let nz = std::num::NonZeroIsize::new(self.0).ok_or(raw_window_handle::HandleError::Unavailable)?;
+        let raw = raw_window_handle::RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(nz));
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(raw) })
+    }
+}
+
+/// 画面の糸で f を動かし、結果を待つ
+fn on_main<T: Send + 'static>(app: &AppHandle, f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    let (tx, rx) = mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|e| anyhow!("ブラウザに頼めません：{e}"))?;
+    rx.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("ブラウザが応えません"))
+}
+
+fn with_tab<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T> {
+    TABS.with(|t| {
+        let t = t.borrow();
+        let tab = t.iter().find(|x| x.id == id).ok_or_else(|| anyhow!("開いているタブがありません（browser_open で開く）"))?;
+        Ok(f(&tab.view))
+    })
+}
+
+/// キーの情報（CDP の Input.dispatchKeyEvent 用）。JS 版と同じ
+fn key_info(key: &str) -> Result<Value> {
+    let m: &[(&str, i64, &str, Option<&str>)] = &[
+        ("Enter", 13, "Enter", Some("\r")),
+        ("Escape", 27, "Escape", None),
+        ("Tab", 9, "Tab", None),
+        ("Backspace", 8, "Backspace", None),
+        ("Delete", 46, "Delete", None),
+        ("ArrowUp", 38, "ArrowUp", None),
+        ("ArrowDown", 40, "ArrowDown", None),
+        ("ArrowLeft", 37, "ArrowLeft", None),
+        ("ArrowRight", 39, "ArrowRight", None),
+        ("Space", 32, "Space", Some(" ")),
+        ("Home", 36, "Home", None),
+        ("End", 35, "End", None),
+        ("PageUp", 33, "PageUp", None),
+        ("PageDown", 34, "PageDown", None),
+    ];
+    if let Some((k, vk, code, text)) = m.iter().find(|x| x.0 == key) {
+        let mut v = json!({ "key": if *k == "Space" { " " } else { k }, "code": code, "windowsVirtualKeyCode": vk });
+        if let Some(t) = text {
+            v["text"] = json!(t);
+        }
+        return Ok(v);
+    }
+    let mut cs = key.chars();
+    if let (Some(c), None) = (cs.next(), cs.next()) {
+        let code = if c.is_ascii_alphabetic() { format!("Key{}", c.to_ascii_uppercase()) } else { String::new() };
+        return Ok(json!({ "key": key, "code": code, "windowsVirtualKeyCode": c.to_ascii_uppercase() as u32, "text": key }));
+    }
+    bail!("使えないキーです：{key}（Enter・Escape・Tab・Backspace・Delete・Arrow*・Space・Home・End・PageUp・PageDown・1 文字）")
+}
+
+impl Browser {
+    pub fn info(&self) -> Vec<TabInfo> {
+        let active = self.active.lock().clone();
+        self.info.lock().iter().cloned().map(|mut t| {
+            t.active = Some(&t.id) == active.as_ref();
+            t
+        }).collect()
+    }
+    fn changed(&self) {
+        (self.emit)("browser:tabs", json!([self.info()]));
+    }
+    fn tab_id(&self, id: Option<&str>) -> Result<String> {
+        match id.filter(|x| !x.is_empty()) {
+            Some(x) => Ok(x.to_string()),
+            None => self.active.lock().clone().ok_or_else(|| anyhow!("開いているタブがありません（browser_open で開く）")),
+        }
+    }
+
+    /// タブの見え方（見えるのは、選んでいるタブだけ。パネルが隠れているとき・小さすぎるときは、隠す）
+    fn layout(self: &Arc<Self>) {
+        let (x, y, w, h) = *self.bounds.lock();
+        let show_ok = *self.visible.lock() && self.mode.lock().as_str() != "hidden" && w > 4.0 && h > 4.0;
+        let active = self.active.lock().clone();
+        let app = self.app.clone();
+        let _ = app.run_on_main_thread(move || {
+            TABS.with(|t| {
+                for tab in t.borrow().iter() {
+                    let show = show_ok && Some(&tab.id) == active.as_ref();
+                    if show {
+                        let _ = tab.view.set_bounds(Rect { position: dpi::LogicalPosition::new(x, y).into(), size: dpi::LogicalSize::new(w, h).into() });
+                    }
+                    let _ = tab.view.set_visible(show);
+                }
+            })
+        });
+    }
+    pub fn set_bounds(self: &Arc<Self>, b: &Value) {
+        let f = |k: &str| b.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0).round();
+        *self.bounds.lock() = (f("x"), f("y"), f("width"), f("height"));
+        self.layout();
+    }
+    pub fn set_visible(self: &Arc<Self>, v: bool) {
+        *self.visible.lock() = v;
+        self.layout();
+    }
+    pub fn set_mode(self: &Arc<Self>, m: &str) {
+        *self.mode.lock() = m.to_string();
+        self.layout();
+        (self.emit)("browser:mode", json!([m]));
+    }
+
+    /// 戻る・進むができるかを読み直して、知らせる（ページの読み込みの知らせのあと、画面の糸で）
+    fn refresh_nav(self: &Arc<Self>, id: String) {
+        let me = self.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let r = with_tab(&id, |v| unsafe {
+                let wv = v.webview();
+                let (mut back, mut fwd) = (windows_core::BOOL(0), windows_core::BOOL(0));
+                let _ = wv.CanGoBack(&mut back);
+                let _ = wv.CanGoForward(&mut fwd);
+                (back.as_bool(), fwd.as_bool(), v.url().unwrap_or_default())
+            });
+            if let Ok((b, f, url)) = r {
+                if let Some(t) = me.info.lock().iter_mut().find(|t| t.id == id) {
+                    t.can_go_back = b;
+                    t.can_go_forward = f;
+                    if !url.is_empty() {
+                        t.url = url;
+                    }
+                }
+                me.changed();
+            }
+        });
+    }
+
+    pub fn open_tab(self: &Arc<Self>, url: &str, business: &str) -> Result<String> {
+        let url = if url.is_empty() { "about:blank" } else { url };
+        if !is_allowed_url(url) {
+            bail!("http／https の URL のみ開けます");
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let hwnd = self.app.get_webview_window("main").ok_or_else(|| anyhow!("画面がありません"))?.hwnd().map_err(|e| anyhow!("{e}"))?.0 as isize;
+        let me = self.clone();
+        let (id2, biz, url2) = (id.clone(), business.to_string(), url.to_string());
+        let data_dir = self.data_dir.clone();
+        on_main(&self.app, move || -> Result<()> {
+            // 事業ごとのプロファイル（ログイン・Cookie を分ける）。名前は英数字・_・- だけ
+            let profile: String = format!("biz-{biz}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+            let info = me.info.clone();
+            let emit = me.emit.clone();
+            let (i1, i2, i3) = (id2.clone(), id2.clone(), id2.clone());
+            let (info1, info2) = (info.clone(), info.clone());
+            let (m1, m2, m3) = (me.clone(), me.clone(), me.clone());
+            // 置き場を変えて 2 回まで試すので、中で使うものは、毎回写してから渡す
+            let build = |ctx: &mut WebContext| -> wry::Result<WebView> {
+                let (i1, i2, i3) = (i1.clone(), i2.clone(), i3.clone());
+                let (info1, info2) = (info1.clone(), info2.clone());
+                let (m1, m2, m3) = (m1.clone(), m2.clone(), m3.clone());
+                WebViewBuilder::new_with_web_context(ctx)
+                    .with_url(&url2)
+                    .with_autoplay(true)
+                    .with_profile_name(profile.clone())
+                    .with_bounds(Rect { position: dpi::LogicalPosition::new(0.0, 0.0).into(), size: dpi::LogicalSize::new(1.0, 1.0).into() })
+                    .with_visible(false)
+                    // ページの中の移動も、http／https だけ
+                    .with_navigation_handler(|u| is_allowed_url(&u))
+                    // 権限の要求は、すべて断る
+                    .with_permission_handler(|_kind| PermissionResponse::Deny)
+                    .with_new_window_req_handler(move |u, features| {
+                        let ok = is_allowed_url(&u) || u.is_empty();
+                        let popup = features.size.is_some() || features.position.is_some();
+                        if popup && ok {
+                            return NewWindowResponse::Allow; // ログインのポップアップ：同じプロファイルの子ウィンドウ
+                        }
+                        if is_allowed_url(&u) && u != "about:blank" {
+                            let m = m3.clone();
+                            let b = m.info.lock().iter().find(|t| t.id == i3).map(|t| t.business_id.clone()).unwrap_or_default();
+                            std::thread::spawn(move || {
+                                let _ = m.open_tab(&u, &b);
+                            });
+                        }
+                        NewWindowResponse::Deny
+                    })
+                    .with_document_title_changed_handler(move |title| {
+                        if let Some(t) = info1.lock().iter_mut().find(|t| t.id == i1) {
+                            t.title = title;
+                        }
+                        m1.changed();
+                    })
+                    .with_on_page_load_handler(move |ev, u| {
+                        if let Some(t) = info2.lock().iter_mut().find(|t| t.id == i2) {
+                            t.loading = matches!(ev, PageLoadEvent::Started);
+                            t.url = u;
+                        }
+                        m2.changed();
+                        if matches!(ev, PageLoadEvent::Finished) {
+                            m2.refresh_nav(i2.clone());
+                        }
+                    })
+                    .build_as_child(&Parent(hwnd))
+            };
+            // 画面と同じ置き場（WebView2 の本体を共有して、プロセスを増やさない）。合わなければ、ブラウザ用の置き場に分ける
+            let view = CONTEXTS.with(|c| {
+                let mut c = c.borrow_mut();
+                let shared = c.entry("shared".into()).or_insert_with(|| WebContext::new(Some(data_dir.join("webview"))));
+                match build(shared) {
+                    Ok(v) => Ok(v),
+                    Err(_) => {
+                        let own = c.entry("browser".into()).or_insert_with(|| WebContext::new(Some(data_dir.join("browser"))));
+                        build(own)
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("ブラウザを開けません：{e}"))?;
+            TABS.with(|t| t.borrow_mut().push(Tab { id: id2.clone(), view }));
+            info.lock().push(TabInfo { id: id2.clone(), business_id: biz, title: "(読み込み中)".into(), url: url2, active: true, loading: true, can_go_back: false, can_go_forward: false });
+            let _ = emit;
+            Ok(())
+        })??;
+        *self.active.lock() = Some(id.clone());
+        self.layout();
+        self.changed();
+        Ok(id)
+    }
+
+    pub fn activate(self: &Arc<Self>, id: &str) {
+        if self.info.lock().iter().any(|t| t.id == id) {
+            *self.active.lock() = Some(id.to_string());
+            self.layout();
+            self.changed();
+        }
+    }
+    pub fn close_tab(self: &Arc<Self>, id: &str) -> Result<()> {
+        let id2 = id.to_string();
+        on_main(&self.app, move || TABS.with(|t| t.borrow_mut().retain(|x| x.id != id2)))?;
+        self.info.lock().retain(|t| t.id != id);
+        {
+            let mut a = self.active.lock();
+            if a.as_deref() == Some(id) {
+                *a = self.info.lock().last().map(|t| t.id.clone());
+            }
+        }
+        self.layout();
+        self.changed();
+        Ok(())
+    }
+
+    pub fn navigate(self: &Arc<Self>, url: &str, id: Option<&str>) -> Result<Value> {
+        if !is_allowed_url(url) {
+            bail!("http／https の URL のみ開けます");
+        }
+        let tab = self.tab_id(id)?;
+        let (t2, u2) = (tab.clone(), url.to_string());
+        on_main(&self.app, move || with_tab(&t2, |v| v.load_url(&u2).map_err(|e| anyhow!("{e}"))))???;
+        // 読み込みの終わりを、少し待つ
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(250));
+            if !self.info.lock().iter().find(|t| t.id == tab).map(|t| t.loading).unwrap_or(false) {
+                break;
+            }
+        }
+        let t = self.info.lock().iter().find(|t| t.id == tab).cloned();
+        Ok(json!({ "url": t.as_ref().map(|t| t.url.clone()), "title": t.map(|t| t.title) }))
+    }
+    fn history(self: &Arc<Self>, id: Option<&str>, what: &'static str) -> Result<()> {
+        let tab = self.tab_id(id)?;
+        on_main(&self.app, move || {
+            with_tab(&tab, |v| unsafe {
+                let wv = v.webview();
+                let _ = match what {
+                    "back" => wv.GoBack(),
+                    "forward" => wv.GoForward(),
+                    _ => wv.Reload(),
+                };
+            })
+        })??;
+        Ok(())
+    }
+    pub fn back(self: &Arc<Self>) -> Result<()> {
+        self.history(None, "back")
+    }
+    pub fn forward(self: &Arc<Self>) -> Result<()> {
+        self.history(None, "forward")
+    }
+    pub fn reload(self: &Arc<Self>) -> Result<()> {
+        self.history(None, "reload")
+    }
+
+    /// ページで JavaScript を動かし、結果（JSON）を返す
+    pub fn evaluate(self: &Arc<Self>, code: &str, id: Option<&str>) -> Result<Value> {
+        let tab = self.tab_id(id)?;
+        let (tx, rx) = mpsc::channel::<String>();
+        let js = code.to_string();
+        on_main(&self.app, move || {
+            with_tab(&tab, |v| {
+                v.evaluate_script_with_callback(&js, move |r| {
+                    let _ = tx.send(r);
+                })
+                .map_err(|e| anyhow!("{e}"))
+            })
+        })???;
+        let s = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("ページが応えません"))?;
+        Ok(serde_json::from_str(&s).unwrap_or(Value::String(s)))
+    }
+
+    /// 開発者ツールのプロトコル（CDP）を呼ぶ
+    fn cdp(self: &Arc<Self>, tab: &str, method: &str, params: Value) -> Result<Value> {
+        let (tx, rx) = mpsc::channel::<std::result::Result<String, String>>();
+        let (t2, m2) = (tab.to_string(), method.to_string());
+        on_main(&self.app, move || {
+            with_tab(&t2, |v| unsafe {
+                let wv = v.webview();
+                let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                    let _ = tx.send(hr.map(|_| json).map_err(|e| e.to_string()));
+                    Ok(())
+                }));
+                wv.CallDevToolsProtocolMethod(&windows_core::HSTRING::from(m2.as_str()), &windows_core::HSTRING::from(params.to_string()), &handler).map_err(|e| anyhow!("{e}"))
+            })
+        })???;
+        let s = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("ブラウザが応えません（{method}）"))?.map_err(|e| anyhow!("{method}：{e}"))?;
+        Ok(serde_json::from_str(&s).unwrap_or(Value::Null))
+    }
+
+    pub fn snapshot(self: &Arc<Self>, id: Option<&str>) -> Result<Value> {
+        self.evaluate(SNAP, id)
+    }
+    fn center(self: &Arc<Self>, tab: &str, r: i64) -> Result<(f64, f64)> {
+        let js = format!("(() => {{ const el = document.querySelector('[data-hubref=\"{r}\"]'); if (!el) return null; el.scrollIntoView({{block:'center', inline:'center'}}); const b = el.getBoundingClientRect(); return {{ x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) }}; }})()");
+        let v = self.evaluate(&js, Some(tab))?;
+        match (v.get("x").and_then(|x| x.as_f64()), v.get("y").and_then(|x| x.as_f64())) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => bail!("ref {r} が見つかりません（先に browser_snapshot を実行）"),
+        }
+    }
+    fn key(self: &Arc<Self>, tab: &str, key: &str) -> Result<()> {
+        let k = key_info(key)?;
+        let mut down = k.clone();
+        down["type"] = json!(if k.get("text").is_some() { "keyDown" } else { "rawKeyDown" });
+        self.cdp(tab, "Input.dispatchKeyEvent", down)?;
+        self.cdp(tab, "Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": k["key"], "code": k["code"], "windowsVirtualKeyCode": k["windowsVirtualKeyCode"] }))?;
+        Ok(())
+    }
+    pub fn click(self: &Arc<Self>, r: i64, id: Option<&str>) -> Result<Value> {
+        let tab = self.tab_id(id)?;
+        let (x, y) = self.center(&tab, r)?;
+        let wait = || std::thread::sleep(Duration::from_millis(40));
+        self.cdp(&tab, "Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y, "buttons": 0 }))?;
+        wait();
+        self.cdp(&tab, "Input.dispatchMouseEvent", json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }))?;
+        wait();
+        self.cdp(&tab, "Input.dispatchMouseEvent", json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }))?;
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(json!({ "clicked": r }))
+    }
+    pub fn type_text(self: &Arc<Self>, r: i64, text: &str, submit: bool, clear: bool, id: Option<&str>) -> Result<Value> {
+        let tab = self.tab_id(id)?;
+        self.center(&tab, r)?;
+        let sel = if clear { "if (el.select) el.select(); else if (el.isContentEditable) document.execCommand('selectAll');" } else { "" };
+        self.evaluate(&format!("(() => {{ const el = document.querySelector('[data-hubref=\"{r}\"]'); el.focus(); {sel} }})()"), Some(&tab))?;
+        if clear {
+            self.key(&tab, "Delete")?;
+        }
+        self.cdp(&tab, "Input.insertText", json!({ "text": text }))?;
+        if submit {
+            self.key(&tab, "Enter")?;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(json!({ "typed": text.chars().count(), "submit": submit }))
+    }
+    pub fn press(self: &Arc<Self>, key: &str, id: Option<&str>) -> Result<Value> {
+        let tab = self.tab_id(id)?;
+        self.key(&tab, key)?;
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(json!({ "pressed": key }))
+    }
+    /// 撮影（PNG の base64）。幅が width を超えるときは、縮めて撮る
+    pub fn screenshot(self: &Arc<Self>, id: Option<&str>, width: u32) -> Result<String> {
+        let tab = self.tab_id(id)?;
+        let m = self.evaluate("({ w: window.innerWidth, h: window.innerHeight })", Some(&tab))?;
+        let (w, h) = (m["w"].as_f64().unwrap_or(0.0), m["h"].as_f64().unwrap_or(0.0));
+        let mut p = json!({ "format": "png" });
+        if w > width as f64 && h > 0.0 {
+            p["clip"] = json!({ "x": 0, "y": 0, "width": w, "height": h, "scale": width as f64 / w });
+        }
+        let r = self.cdp(&tab, "Page.captureScreenshot", p)?;
+        r["data"].as_str().map(String::from).ok_or_else(|| anyhow!("撮影できませんでした"))
+    }
+}
+
+/// アプリの画面（Hub の画面）を撮る（PNG の base64。幅 1400 まで）。ブラウザのタブは、別の webview なので写らない
+pub fn ui_screenshot(app: &AppHandle) -> Result<String> {
+    let win = app.get_webview_window("main").ok_or_else(|| anyhow!("画面がありません"))?;
+    let (tx, rx) = mpsc::channel::<std::result::Result<String, String>>();
+    let call = |method: &str, params: Value, tx: mpsc::Sender<std::result::Result<String, String>>| {
+        let m = method.to_string();
+        win.with_webview(move |pw| unsafe {
+            let Ok(wv) = pw.controller().CoreWebView2() else {
+                let _ = tx.send(Err("画面の webview がありません".into()));
+                return;
+            };
+            let tx2 = tx.clone();
+            let handler = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, json| {
+                let _ = tx2.send(hr.map(|_| json).map_err(|e| e.to_string()));
+                Ok(())
+            }));
+            if let Err(e) = wv.CallDevToolsProtocolMethod(&windows_core::HSTRING::from(m.as_str()), &windows_core::HSTRING::from(params.to_string()), &handler) {
+                let _ = tx.send(Err(e.to_string()));
+            }
+        })
+    };
+    call("Page.getLayoutMetrics", json!({}), tx.clone()).map_err(|e| anyhow!("{e}"))?;
+    let lm: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(20)).map_err(|_| anyhow!("画面が応えません"))?.map_err(|e| anyhow!(e))?).unwrap_or(Value::Null);
+    let w = lm["cssLayoutViewport"]["clientWidth"].as_f64().unwrap_or(0.0);
+    let h = lm["cssLayoutViewport"]["clientHeight"].as_f64().unwrap_or(0.0);
+    let mut p = json!({ "format": "png" });
+    if w > 1400.0 && h > 0.0 {
+        p["clip"] = json!({ "x": 0, "y": 0, "width": w, "height": h, "scale": 1400.0 / w });
+    }
+    call("Page.captureScreenshot", p, tx).map_err(|e| anyhow!("{e}"))?;
+    let r: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(20)).map_err(|_| anyhow!("画面が応えません"))?.map_err(|e| anyhow!(e))?).unwrap_or(Value::Null);
+    r["data"].as_str().map(String::from).ok_or_else(|| anyhow!("撮影できませんでした"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys() {
+        assert_eq!(key_info("Enter").unwrap()["text"], "\r");
+        assert_eq!(key_info("Space").unwrap()["key"], " ");
+        assert_eq!(key_info("a").unwrap()["code"], "KeyA");
+        assert!(key_info("F13").is_err());
+    }
+}

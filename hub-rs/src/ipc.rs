@@ -213,13 +213,53 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             platform::set_clipboard(&cmd)?;
             json!(true)
         }
-        // まだ移していないもの：画面が壊れないよう、空で返す
-        "browser:tabs" => json!([]),
-        "browser:bounds" | "browser:visible" => Value::Null,
+        // ---- アプリ内ブラウザ（人の画面）
+        "browser:tabs" => json!(crate::browser::get().map(|b| b.info()).unwrap_or_default()),
+        "browser:bounds" => {
+            if let Ok(b) = crate::browser::get() {
+                b.set_bounds(a.first().unwrap_or(&Value::Null));
+            }
+            Value::Null
+        }
+        "browser:visible" => {
+            if let Ok(b) = crate::browser::get() {
+                b.set_visible(a.first().and_then(|v| v.as_bool()).unwrap_or(true));
+            }
+            Value::Null
+        }
         "browser:mode" => {
+            let m = a.first().and_then(|v| v.as_str()).filter(|m| ["dock", "mini", "hidden"].contains(m)).unwrap_or("dock").to_string();
             let mut p = Map::new();
-            p.insert("dock".into(), a.first().cloned().unwrap_or(Value::Null));
+            p.insert("dock".into(), json!(m));
             hub.set_ui(p);
+            if let Ok(b) = crate::browser::get() {
+                b.set_mode(&m);
+            }
+            Value::Null
+        }
+        "browser:open" => {
+            let biz = a.get(1).and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| hub.current_business());
+            json!(crate::browser::get()?.open_tab(&opt_s(a, 0), &biz)?)
+        }
+        "browser:navigate" => crate::browser::get()?.navigate(&opt_s(a, 0), None)?,
+        "browser:back" => {
+            crate::browser::get()?.back()?;
+            Value::Null
+        }
+        "browser:forward" => {
+            crate::browser::get()?.forward()?;
+            Value::Null
+        }
+        "browser:reload" => {
+            crate::browser::get()?.reload()?;
+            Value::Null
+        }
+        "browser:close" => {
+            crate::browser::get()?.close_tab(&s(a, 0)?)?;
+            Value::Null
+        }
+        "browser:activate" => {
+            crate::browser::get()?.activate(&s(a, 0)?);
             Value::Null
         }
         // ---- MCP の接続（人が画面で行う IPC だけ。MCP のツールには足さない。秘密の値は画面に返さない：不変条件 8）

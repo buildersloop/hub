@@ -4,6 +4,7 @@
 
 mod activity;
 mod admin;
+mod browser;
 mod claude_status;
 mod connections;
 mod guard;
@@ -29,7 +30,7 @@ use crate::ipc::UiInfo;
 const HUB_VERSION: &str = "V9";
 const VER_N: u32 = 9;
 
-static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+pub static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 struct AppState {
     hub: Arc<Hub>,
@@ -152,6 +153,8 @@ fn main() {
 
     let hub_for_exit = hub.clone();
     let webview_dir = data_dir.join("webview");
+    let browser_dir = data_dir.clone();
+    let hub_for_browser = hub.clone();
     let test = std::env::var("BL_HUB_TEST").as_deref() == Ok("1");
     let app = tauri::Builder::default()
         .manage(AppState { hub: hub.clone(), info: UiInfo { version: HUB_VERSION.into(), notices } })
@@ -175,6 +178,14 @@ fn main() {
                 b = b.position(40.0, 40.0).skip_taskbar(true);
             }
             let win = b.build()?;
+            // アプリ内ブラウザ（タブは、開いたときに作る）
+            let dock = hub_for_browser.store.data.lock().ui.get("dock").and_then(|v| v.as_str()).unwrap_or("dock").to_string();
+            let browser_emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|ch: &str, args: Value| {
+                if let Some(app) = APP.get() {
+                    let _ = app.emit_to("main", "hub", json!({ "ch": ch, "args": args }));
+                }
+            });
+            browser::init(app.handle().clone(), browser_dir.clone(), dock, browser_emit);
             // 試験専用（開発用のビルドだけ）：画面で JavaScript を実行する（JS 版の BL_HUB_SHOT_JS と同じ。配る exe では効かない）
             if (cfg!(debug_assertions) || cfg!(feature = "test-hooks")) && test {
                 if let Ok(js_path) = std::env::var("BL_HUB_SHOT_JS") {

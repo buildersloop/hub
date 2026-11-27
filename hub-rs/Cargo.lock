@@ -238,9 +238,11 @@ dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "dpi",
  "getrandom 0.3.4",
  "parking_lot",
  "portable-pty",
+ "raw-window-handle",
  "regex",
  "serde",
  "serde_json",
@@ -250,7 +252,10 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.59.0",
+ "wry",
 ]
 
 [[package]]

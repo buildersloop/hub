@@ -226,6 +226,58 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         "claudemd_propose" => text(hub.claude_md_propose(req(a, "business")?, sv(a, "dir"), req(a, "content")?, sv(a, "reason").unwrap_or(""), By::Agent)?),
         "claudemd_pending" => text(hub.claude_pending_list(sv(a, "business"))),
         "setup_agent_start" => text(hub.start_setup_agent(sv(a, "task"), sv(a, "from"), By::Agent)?),
+        // ---- アプリ内ブラウザ（事業ごとにログインを分離。http／https のみ）
+        "browser_open" => {
+            let biz = sv(a, "business").filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| hub.current_business());
+            text(json!({ "tab": crate::browser::get()?.open_tab(req(a, "url")?, &biz)? }))
+        }
+        "browser_tabs" => text(json!(crate::browser::get()?.info())),
+        "browser_navigate" => text(crate::browser::get()?.navigate(req(a, "url")?, sv(a, "tab"))?),
+        "browser_snapshot" => {
+            let s = crate::browser::get()?.snapshot(sv(a, "tab"))?;
+            let items: Vec<String> = s["items"].as_array().map(|x| x.iter().filter_map(|i| i.as_str().map(String::from)).collect()).unwrap_or_default();
+            text(format!(
+                "URL: {}\nタイトル: {}\n\n--- 操作できる要素 ---\n{}\n\n--- 本文 ---\n{}",
+                s["url"].as_str().unwrap_or(""),
+                s["title"].as_str().unwrap_or(""),
+                items.join("\n"),
+                s["text"].as_str().unwrap_or("")
+            ))
+        }
+        "browser_click" => text(crate::browser::get()?.click(a.get("ref").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("ref が必要です"))?, sv(a, "tab"))?),
+        "browser_type" => text(crate::browser::get()?.type_text(
+            a.get("ref").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("ref が必要です"))?,
+            req(a, "text")?,
+            a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),
+            a.get("clear").and_then(|v| v.as_bool()) != Some(false),
+            sv(a, "tab"),
+        )?),
+        "browser_press" => text(crate::browser::get()?.press(req(a, "key")?, sv(a, "tab"))?),
+        "browser_eval" => text(crate::browser::get()?.evaluate(req(a, "code")?, sv(a, "tab"))?.to_string()),
+        "browser_screenshot" => {
+            let w = a.get("width").and_then(|v| v.as_u64()).map(|n| n.clamp(300, 1600) as u32).unwrap_or(900);
+            json!({ "content": [{ "type": "image", "data": crate::browser::get()?.screenshot(sv(a, "tab"), w)?, "mimeType": "image/png" }] })
+        }
+        "browser_close_tab" => {
+            crate::browser::get()?.close_tab(req(a, "tab")?)?;
+            text("閉じました")
+        }
+        "browser_mode" => {
+            let m = req(a, "mode")?;
+            if !["dock", "mini", "hidden"].contains(&m) {
+                bail!("mode は dock／mini／hidden");
+            }
+            let mut p = serde_json::Map::new();
+            p.insert("dock".into(), json!(m));
+            hub.set_ui(p);
+            crate::browser::get()?.set_mode(m);
+            text("変更しました")
+        }
+        // ---- アプリ全体の画面
+        "ui_screenshot" => {
+            let app = crate::APP.get().ok_or_else(|| anyhow!("画面がありません"))?;
+            json!({ "content": [{ "type": "image", "data": crate::browser::ui_screenshot(app)?, "mimeType": "image/png" }] })
+        }
         _ => bail!("このツールは、Rust 版（V9 の試作）では、まだ使えません：{name}"),
     })
 }

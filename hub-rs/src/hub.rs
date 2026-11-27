@@ -208,6 +208,11 @@ impl Hub {
             (self.emit)("session:update", json!([v]));
         }
     }
+    /// 画面で選んでいる事業（ブラウザのタブのログインの領域に使う）
+    pub fn current_business(&self) -> String {
+        let d = self.store.data.lock();
+        d.ui.get("currentBusiness").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| "default".into())
+    }
     /// 画面へ知らせる（ほかの部分から使う）
     pub fn emit_raw(&self, ch: &str, v: Value) {
         (self.emit)(ch, v)
