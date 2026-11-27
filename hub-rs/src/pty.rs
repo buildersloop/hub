@@ -210,7 +210,9 @@ pub fn resolve_npm_shim(cmd_path: &Path) -> Option<PathBuf> {
         let Some(rest) = l.strip_prefix("\"%dp0%\\") else { continue };
         let Some(end) = rest.find('"') else { continue };
         let rel = &rest[..end];
-        if !rel.to_ascii_lowercase().ends_with(".exe") || rel.contains("..") || rel.contains('%') {
+        // claude.cmd のフォルダの中だけ（..・絶対パス・ドライブ・変数は使わない）
+        let abs = rel.contains(':') || rel.starts_with('\\') || rel.starts_with('/');
+        if !rel.to_ascii_lowercase().ends_with(".exe") || rel.contains("..") || rel.contains('%') || abs {
             continue;
         }
         let p = dir.join(rel);

@@ -81,7 +81,7 @@ fn main() {
         platform::message_box(&title, &format!("{title} は、すでに動いています。\n同じデータを使うため、同じ版は2つ同時には動かせません。\nタスクバーを確認するか、いったん閉じてから、開き直してください。"));
         return;
     }
-    let (store, _fresh) = match store::Store::open(hub_json, None) {
+    let (store, open_info) = match store::Store::open(hub_json, None) {
         Ok(x) => x,
         Err(e) => {
             platform::message_box(&title, &e.to_string());
@@ -101,8 +101,10 @@ fn main() {
             store::apply_first_run(&mut d, VER_N, &inherited_from)
         };
         let _ = store.save_now();
-        if !inherited_from.is_empty() {
+        if !inherited_from.is_empty() && !open_info.fresh {
             notices.push(format!("{title}：{inherited_from} の設定を引き継ぎました（{inherited_from} のデータは、そのままです）。"));
+        } else if !inherited_from.is_empty() {
+            notices.push(format!("{inherited_from} のデータを写しましたが、読めなかったため、新しく始めました（{inherited_from} のデータは、そのままです）。"));
         }
         if !inherit_error.is_empty() {
             notices.push(format!("{inherit_error}（新しく始めました）"));
@@ -112,6 +114,12 @@ fn main() {
         }
     }
 
+    if let Some(b) = &open_info.broken {
+        notices.push(format!("データ（hub.json）を読めなかったため、新しく始めました。元のファイルは {} に残しています。", b.display()));
+    }
+    if let Some(b) = &open_info.repaired {
+        notices.push(format!("データ（hub.json）に読めない値があったため、読めた分で始めました。元のファイルは {} に残しています。", b.display()));
+    }
     let emit: Box<dyn Fn(&str, Value) + Send + Sync> = Box::new(|ch: &str, args: Value| {
         if let Some(app) = APP.get() {
             let _ = app.emit_to("main", "hub", json!({ "ch": ch, "args": args }));

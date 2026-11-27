@@ -1,6 +1,6 @@
 // 状態の保存（hub.json）。JS 版（store.js）と同じ形・同じ規則で読み書きする（前の版のデータを、そのまま引き継げるように）。
 // 書くときは、一時ファイルに書いてから置き換える（途中で落ちても壊れない）。続けて保存を頼まれても、300ms にまとめて 1 回だけ書く。
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use parking_lot::{Condvar, Mutex};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -32,6 +32,24 @@ fn lenient_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<V
             }
         })
         .collect())
+}
+/// 文字の並び：数・真偽は文字に直して残す（JS 版は、引数の行にそのまま並べていた）。読めない要素だけ飛ばす。
+fn lenient_strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items
+        .into_iter()
+        .filter_map(|x| match x {
+            Value::String(s) => Some(s),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+fn lenient_kind<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_str().map(String::from).unwrap_or_else(d_kind))
 }
 fn d_port() -> u16 {
     17890
@@ -74,7 +92,7 @@ pub struct Settings {
     pub cdp: bool,
     #[serde(default = "d_cdp_port", deserialize_with = "lenient_cdp")]
     pub cdp_port: u16,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_strings")]
     pub claude_args: Vec<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub org_rules: String,
@@ -127,7 +145,7 @@ pub struct Session {
     pub id: String,
     #[serde(default, deserialize_with = "lenient")]
     pub business_id: String,
-    #[serde(default = "d_kind")]
+    #[serde(default = "d_kind", deserialize_with = "lenient_kind")]
     pub kind: String,
     #[serde(default, deserialize_with = "lenient")]
     pub name: String,
@@ -135,7 +153,7 @@ pub struct Session {
     pub cwd: String,
     #[serde(default, deserialize_with = "lenient")]
     pub command: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_strings")]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub role: Option<String>,
@@ -202,6 +220,111 @@ pub struct Store {
     pub data: Mutex<Data>,
     dirty: Mutex<bool>,
     cv: Condvar,
+    /// 保存は 1 つずつ（保存の係と、終わるときの保存が重ならないように）
+    save_lock: Mutex<()>,
+}
+
+/// 読んだときの様子（画面に知らせるため）
+#[derive(Default, Debug)]
+pub struct OpenInfo {
+    /// 新しく始めた（ファイルが無い・読めない）
+    pub fresh: bool,
+    /// 読めなかったファイルを残した場所
+    pub broken: Option<PathBuf>,
+    /// 読めない値があったので、元のファイルを残した場所（読めた分で続ける）
+    pub repaired: Option<PathBuf>,
+}
+
+/// Node の JSON.stringify は、片方だけの代理（例：\ud83d。名前などを絵文字の途中で切ったとき）を、そのまま書く。
+/// serde_json は読めないので、読む前に U+FFFD（置き換えの文字）に直す。文字列の中の \u の並びだけを見る。
+pub fn fix_lone_surrogates(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let hex4 = |i: usize| -> Option<u32> {
+        let s = raw.get(i..i + 4)?;
+        if s.chars().all(|c| c.is_ascii_hexdigit()) {
+            u32::from_str_radix(s, 16).ok()
+        } else {
+            None
+        }
+    };
+    let mut out = String::with_capacity(raw.len());
+    let (mut i, mut last, mut in_str) = (0usize, 0usize, false);
+    while i < b.len() {
+        let c = b[i];
+        if !in_str {
+            if c == b'"' {
+                in_str = true;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => {
+                in_str = false;
+                i += 1;
+            }
+            b'\\' if b.get(i + 1) == Some(&b'u') => {
+                let Some(u) = hex4(i + 2) else {
+                    i += 2;
+                    continue;
+                };
+                let high = (0xD800..=0xDBFF).contains(&u);
+                let low = (0xDC00..=0xDFFF).contains(&u);
+                if high {
+                    let pair = b.get(i + 6) == Some(&b'\\') && b.get(i + 7) == Some(&b'u') && hex4(i + 8).map(|v| (0xDC00..=0xDFFF).contains(&v)).unwrap_or(false);
+                    if pair {
+                        i += 12;
+                        continue;
+                    }
+                }
+                if high || low {
+                    out.push_str(&raw[last..i]);
+                    out.push_str("\\ufffd");
+                    i += 6;
+                    last = i;
+                } else {
+                    i += 6;
+                }
+            }
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    out.push_str(&raw[last.min(raw.len())..]);
+    out
+}
+
+/// hub.json の中身を読む（BOM・片方だけの代理を直してから）。読めた値と、元の形（失った値を見つけるため）を返す。
+pub fn parse_data(raw: &str) -> Result<(Data, Value)> {
+    let fixed = fix_lone_surrogates(raw.trim_start_matches('\u{feff}'));
+    let orig: Value = serde_json::from_str(&fixed)?;
+    if !orig.is_object() {
+        bail!("データの形が違います");
+    }
+    let data: Data = serde_json::from_value(orig.clone())?;
+    Ok((data, orig))
+}
+
+/// 元のデータ（a）の値が、読んだあとの形（b）で失われたか。空の値（null・false・""・[]・{}）が省かれたのは、失ったとみなさない。
+fn lost(a: &Value, b: &Value) -> bool {
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::Bool(x) => !*x,
+        Value::String(s) => s.is_empty(),
+        Value::Array(x) => x.is_empty(),
+        Value::Object(x) => x.is_empty(),
+        _ => false,
+    };
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => x.iter().any(|(k, v)| match y.get(k) {
+            None => !empty(v),
+            Some(w) => lost(v, w),
+        }),
+        (Value::Array(x), Value::Array(y)) => x.len() != y.len() || x.iter().zip(y).any(|(v, w)| lost(v, w)),
+        (Value::Number(x), Value::Number(y)) => x.as_f64() != y.as_f64(),
+        (v, Value::Null) => !empty(v),
+        _ => a != b,
+    }
 }
 
 /// 見本の事業の作業フォルダを置く場所（ホームフォルダそのものは、作業フォルダにしない）
@@ -211,7 +334,8 @@ pub fn default_work_root() -> PathBuf {
 
 impl Store {
     /// データを読む。新しく始めてよいのは「ファイルが無い」ときだけ（ロック中などに新規扱いにすると、既存のデータを上書きしてしまう）。
-    pub fn open(file: PathBuf, work_root: Option<PathBuf>) -> Result<(Arc<Store>, bool)> {
+    pub fn open(file: PathBuf, work_root: Option<PathBuf>) -> Result<(Arc<Store>, OpenInfo)> {
+        let mut info = OpenInfo::default();
         let defaults: Data = serde_json::from_str(DEFAULTS)?;
         let raw = match std::fs::read_to_string(&file) {
             Ok(s) => Some(s),
@@ -226,18 +350,29 @@ impl Store {
         };
         let mut data: Option<Data> = None;
         if let Some(raw) = raw {
-            // BOM つきでも読む
-            let raw = raw.trim_start_matches('\u{feff}');
-            match serde_json::from_str::<Data>(raw) {
-                Ok(d) => data = Some(d),
+            match parse_data(&raw) {
+                Ok((d, orig)) => {
+                    // 読めない値（型の違う値など）があって、読んだ形で失われるなら、上書きする前に、元のファイルを残す
+                    let now = serde_json::to_value(&d).unwrap_or(Value::Null);
+                    if lost(&orig, &now) {
+                        let bak = PathBuf::from(format!("{}.bak-{}", file.display(), chrono_like_stamp()));
+                        if std::fs::copy(&file, &bak).is_ok() {
+                            info.repaired = Some(bak);
+                        }
+                    }
+                    data = Some(d);
+                }
                 Err(_) => {
                     // 読めない（手で直して書き間違えた等）：上書きする前に、元のファイルを残す
-                    let ts = chrono_like_stamp();
-                    let _ = std::fs::rename(&file, PathBuf::from(format!("{}.broken-{ts}", file.display())));
+                    let broken = PathBuf::from(format!("{}.broken-{}", file.display(), chrono_like_stamp()));
+                    if std::fs::rename(&file, &broken).is_ok() {
+                        info.broken = Some(broken);
+                    }
                 }
             }
         }
         let fresh = data.is_none();
+        info.fresh = fresh;
         let mut data = data.unwrap_or_else(|| defaults.clone());
         // 足りない設定・画面の状態は、既定で埋める（既存の値が優先）
         let mut ui = defaults.ui.clone();
@@ -273,7 +408,7 @@ impl Store {
         if data.settings.token.is_empty() {
             data.settings.token = random_hex(24);
         }
-        let store = Arc::new(Store { file, data: Mutex::new(data), dirty: Mutex::new(false), cv: Condvar::new() });
+        let store = Arc::new(Store { file, data: Mutex::new(data), dirty: Mutex::new(false), cv: Condvar::new(), save_lock: Mutex::new(()) });
         if fresh {
             store.save_now()?;
         }
@@ -298,7 +433,7 @@ impl Store {
                     eprintln!("[store] 保存できません：{e}");
                 }
             })?;
-        Ok((store, fresh))
+        Ok((store, info))
     }
 
     /// 保存を頼む（300ms にまとめて書く）
@@ -309,6 +444,8 @@ impl Store {
 
     /// いますぐ書く（一時ファイル → 置き換え）
     pub fn save_now(&self) -> Result<()> {
+        // 保存は 1 つずつ。一時ファイルの名前も毎回変える（重なっても、ほかの保存の途中のファイルを使わない）
+        let _g = self.save_lock.lock();
         let text = {
             let d = self.data.lock();
             serde_json::to_string_pretty(&*d)?
@@ -316,9 +453,12 @@ impl Store {
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = PathBuf::from(format!("{}.tmp", self.file.display()));
+        let tmp = PathBuf::from(format!("{}.{}.tmp", self.file.display(), random_hex(4)));
         std::fs::write(&tmp, text.as_bytes())?;
-        std::fs::rename(&tmp, &self.file)?;
+        if let Err(e) = std::fs::rename(&tmp, &self.file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -350,8 +490,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// 引き継げるか：起動のときと同じ読み方で、読めるか
 fn readable_json(f: &Path) -> bool {
-    std::fs::read_to_string(f).ok().map(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).is_ok()).unwrap_or(false)
+    std::fs::read_to_string(f).ok().map(|s| parse_data(&s).is_ok()).unwrap_or(false)
 }
 
 /// 版の引き継ぎ：新しい版（V<n>）を初めて起動したとき、どのデータ（hub.json）をコピーするか。
@@ -422,8 +563,8 @@ mod tests {
             "mcpConnections":[{"id":"gh","name":"GitHub"}],"mcpSecrets":{"gh":"zzz"}}"##,
         )
         .unwrap();
-        let (s, fresh) = Store::open(f.clone(), Some(d.clone())).unwrap();
-        assert!(!fresh);
+        let (s, info) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        assert!(!info.fresh);
         {
             let data = s.data.lock();
             assert_eq!(data.settings.mcp_port, 17898);
@@ -444,12 +585,68 @@ mod tests {
     }
 
     #[test]
+    fn lone_surrogates_from_node_are_read() {
+        // Node が名前を絵文字の途中で切って書いた形（片方だけの代理）
+        let raw = r#"{"sessions":[{"id":"s1","name":"あ\ud83d","note":"\\ud83d は文字のまま","cwd":"C:\\w"}],"x":"ok \ud83d\ude80 \udc00"}"#;
+        let fixed = fix_lone_surrogates(raw);
+        assert!(fixed.contains(r#""あ\ufffd""#));
+        assert!(fixed.contains(r#"\\ud83d は文字のまま"#), "エスケープされた \\ は、そのまま");
+        assert!(fixed.contains(r#"\ud83d\ude80"#), "そろった代理は、そのまま");
+        assert!(fixed.contains(r#" \ufffd""#));
+        let (d, _) = parse_data(raw).unwrap();
+        assert_eq!(d.sessions[0].name, "あ\u{fffd}");
+    }
+
+    #[test]
+    fn values_that_cannot_be_read_are_kept_in_a_backup() {
+        let d = tmpdir("repair");
+        let f = d.join("hub.json");
+        std::fs::write(&f, r#"{"settings":{"claudeArgs":["--model",5],"orgRules":7},"sessions":[{"id":"a","kind":null,"args":[1,true]}],"businesses":[{"id":"b","name":"B","cwd":"C:\\w","archived":false,"dirs":[]}]}"#).unwrap();
+        let (s, info) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        assert!(!info.fresh);
+        let data = s.data.lock();
+        assert_eq!(data.settings.claude_args, vec!["--model", "5"], "数は文字にして残す");
+        assert_eq!(data.sessions[0].kind, "claude");
+        assert_eq!(data.sessions[0].args, vec!["1", "true"]);
+        // orgRules の 7 は読めない → 元のファイルを残す
+        assert!(info.repaired.as_ref().map(|p| p.exists()).unwrap_or(false));
+        // 空の値が省かれただけなら、残さない
+        let f2 = d.join("hub2.json");
+        std::fs::write(&f2, r#"{"settings":{"orgRules":""},"businesses":[{"id":"b","name":"B","cwd":"C:\\w","archived":false,"dirs":[]}]}"#).unwrap();
+        let (_s2, info2) = Store::open(f2, Some(d.clone())).unwrap();
+        assert!(info2.repaired.is_none());
+    }
+
+    #[test]
+    fn saving_from_two_threads_never_breaks_the_file() {
+        let d = tmpdir("race");
+        let f = d.join("hub.json");
+        let (s, _) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        let hs: Vec<_> = (0..2)
+            .map(|_| {
+                let s = s.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        s.save_now().unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert!(parse_data(&std::fs::read_to_string(&f).unwrap()).is_ok());
+        let leftovers = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
     fn broken_file_is_kept_aside() {
         let d = tmpdir("broken");
         let f = d.join("hub.json");
         std::fs::write(&f, "{ not json").unwrap();
-        let (_s, fresh) = Store::open(f.clone(), Some(d.clone())).unwrap();
-        assert!(fresh);
+        let (_s, info) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        assert!(info.fresh && info.broken.is_some());
         let kept = std::fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("hub.json.broken-"));
         assert!(kept);
     }
