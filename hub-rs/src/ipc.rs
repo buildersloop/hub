@@ -143,6 +143,36 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.set_attached(ids, a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
             Value::Null
         }
+        // ---- 事業の管理（人の画面。CLAUDE.md の書き込み・変更案の反映は、ここだけ）
+        "business:upsert" => {
+            let o = obj(a, 0);
+            hub.business_upsert(
+                &str_field(&o, "id").unwrap_or_default(),
+                o.get("name").and_then(|v| v.as_str()),
+                o.get("color").and_then(|v| v.as_str()),
+                o.get("cwd").and_then(|v| v.as_str()),
+                o.get("note").and_then(|v| v.as_str()),
+                By::Human,
+            )?
+        }
+        "business:archive" => hub.business_archive(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(true))?,
+        "business:dirUpsert" => hub.dir_upsert(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2))?,
+        "business:dirDelete" => hub.dir_delete(&s(a, 0)?, &opt_s(a, 1))?,
+        // 登録したフォルダに引き直し、フォルダのときだけ開く
+        "business:dirOpen" => {
+            let idx = a.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            json!(platform::open_folder(&hub.openable_dir(&s(a, 0)?, idx)?))
+        }
+        "business:claudeList" => hub.claude_md_list(&s(a, 0)?)?,
+        "business:claudeGet" => hub.claude_md_get(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
+        "business:claudeSet" => hub.claude_md_set(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()), &opt_s(a, 2))?,
+        "business:claudeTemplate" => json!(hub.claude_md_template(&s(a, 0)?)?),
+        "business:claudeBackups" => hub.claude_md_backups(&s(a, 0)?),
+        "business:pendingGet" => hub.claude_pending_get(&s(a, 0)?)?,
+        "business:pendingApply" => hub.claude_pending_apply(&s(a, 0)?)?,
+        "business:pendingReject" => hub.claude_pending_reject(&s(a, 0)?),
+        "session:setupAgent" => hub.start_setup_agent(a.first().and_then(|v| v.as_str()), None, By::Human)?,
+        "session:profileRun" => hub.profile_run(&s(a, 0)?, By::Human)?,
         "business:note" => {
             hub.set_business_note(&s(a, 0)?, &opt_s(a, 1))?;
             Value::Null

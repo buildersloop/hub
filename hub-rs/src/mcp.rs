@@ -197,6 +197,35 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             hub.set_ui(p);
             text("変更しました")
         }
+        "session_adopt" => text(hub.adopt_session(req(a, "business")?, req(a, "claude_session_id")?, sv(a, "name"), sv(a, "cwd"), sv(a, "note"), By::Agent)?),
+        // ---- 設定（セットアップ担当が使う）。安全に関わる設定は、ここでは変えられない
+        "business_upsert" => text(hub.business_upsert(req(a, "id")?, sv(a, "name"), sv(a, "color"), sv(a, "cwd"), sv(a, "note"), By::Agent)?),
+        "preset_upsert" => text(hub.preset_upsert(req(a, "business")?, req(a, "name")?, req(a, "prompt")?, By::Agent)?),
+        "preset_delete" => text(hub.preset_delete(req(a, "business")?, req(a, "name")?)?),
+        "link_upsert" => text(hub.link_upsert(req(a, "business")?, req(a, "name")?, req(a, "url")?)?),
+        "link_delete" => text(hub.link_delete(req(a, "business")?, req(a, "name")?)?),
+        "profile_list" => text(hub.overview(true)["profiles"].clone()),
+        "profile_upsert" => {
+            let sessions = a.get("sessions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            text(hub.profile_upsert(req(a, "name")?, sv(a, "description"), &sessions, By::Agent)?)
+        }
+        "profile_delete" => text(hub.profile_delete(req(a, "name")?)),
+        "profile_run" => text(hub.profile_run(req(a, "name")?, By::Agent)?),
+        "settings_get" => text(hub.settings_get()),
+        "settings_set" => text(hub.settings_set(&a.as_object().cloned().unwrap_or_default())?),
+        "business_archive" => text(hub.business_archive(req(a, "id")?, a.get("archived").and_then(|v| v.as_bool()).unwrap_or(true))?),
+        "dir_upsert" => text(hub.dir_upsert(req(a, "business")?, req(a, "label")?, req(a, "path")?)?),
+        "dir_delete" => text(hub.dir_delete(req(a, "business")?, req(a, "label")?)?),
+        "dir_tree" => {
+            let depth = a.get("depth").and_then(|v| v.as_u64()).map(|n| n.min(4) as usize).unwrap_or(2);
+            text(hub.dir_tree(req(a, "business")?, sv(a, "dir"), depth, 150)?)
+        }
+        "claudemd_list" => text(hub.claude_md_list(req(a, "business")?)?),
+        "claudemd_get" => text(hub.claude_md_get(req(a, "business")?, sv(a, "dir"))?),
+        "claudemd_template" => text(hub.claude_md_template(req(a, "business")?)?),
+        "claudemd_propose" => text(hub.claude_md_propose(req(a, "business")?, sv(a, "dir"), req(a, "content")?, sv(a, "reason").unwrap_or(""), By::Agent)?),
+        "claudemd_pending" => text(hub.claude_pending_list(sv(a, "business"))),
+        "setup_agent_start" => text(hub.start_setup_agent(sv(a, "task"), sv(a, "from"), By::Agent)?),
         _ => bail!("このツールは、Rust 版（V9 の試作）では、まだ使えません：{name}"),
     })
 }

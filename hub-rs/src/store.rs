@@ -475,6 +475,10 @@ impl Store {
 }
 
 /// 「2026-11-27T01-02-03-456Z」の形（壊れたファイルの控えの名前。JS 版と同じ形）
+/// 控えの名前に使う時刻（JS 版と同じ形）
+pub fn stamp() -> String {
+    chrono_like_stamp()
+}
 fn chrono_like_stamp() -> String {
     let ms = now_ms();
     let secs = ms.div_euclid(1000);

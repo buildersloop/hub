@@ -1,0 +1,598 @@
+// 事業の管理：事業・プリセット・リンク・プロファイル・設定・CLAUDE.md（変更案）・セットアップ担当・会話の取り込み。
+// JS 版（hub.js）と同じ規則。安全の不変条件（2・3・6・10・11・12・15）を弱めない：
+//  - CLAUDE.md は、エージェントは「変更案」まで。書き込みは、人の画面（claude_md_set・claude_pending_apply）だけ
+//  - 安全に関わる設定（agentKeys・claudeArgs・トークン・ポート・組織のルール）は、MCP から変えない（settings_set は coordination だけ）
+//  - エージェントの文（プリセット・プロファイル・セットアップ担当の task）は、送る前の検査を通し、見出しを付ける
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::guard::is_allowed_url;
+use crate::hub::{org_rules_block, safe_arg_path, By, CreateArgs, Hub};
+use crate::store::{Business, Session};
+use crate::util::{clean_label, now_ms, slice_utf16};
+
+/// セットアップ担当が、事前の許可なしで使える MCP ツール。設定用と、名簿を見るだけ（セッションへの入力・起動は入れない）
+pub const SETUP_TOOLS: &[&str] = &[
+    "hub_overview", "work_board", "session_list", "directory", "whoami", "business_upsert", "preset_upsert", "preset_delete", "link_upsert", "link_delete",
+    "profile_list", "profile_upsert", "profile_delete", "settings_get", "settings_set", "business_archive", "dir_upsert", "dir_delete", "dir_tree",
+    "claudemd_list", "claudemd_get", "claudemd_template", "claudemd_propose", "claudemd_pending",
+];
+
+const SETUP_ROLE: &str = "あなたは「BuildersLoop Hub」の【セットアップ担当】です。人（オーナー）の依頼を受けて、Hub の初期設定・構成の変更を、buildersloop-hub の MCP ツールで行います。
+
+## できること（設定用のツールだけを使う）
+- 事業の追加・更新：business_upsert（id・名前・色・作業フォルダ・メモ）
+- 定型の指示（プリセット）：preset_upsert／preset_delete
+- リンク（よく開くページ）：link_upsert／link_delete
+- 初期ターミナルの構成（プロファイル＝開くセッションの一式）：profile_upsert／profile_list／profile_run／profile_delete
+- 事業の片付け：business_archive（消えない。一覧から隠れる）
+- 事業のフォルダの管理：dir_upsert／dir_delete／dir_tree（登録したフォルダの中だけ）
+- CLAUDE.md（事業ごとの指示書）：claudemd_list／claudemd_get／claudemd_template で確認・雛形づくり、**変更は claudemd_propose で「変更案」を提出するまで**（反映は、人が画面で差分を見て行う）
+- 現状の確認：hub_overview・profile_list・settings_get・work_board・session_list
+
+## 守ること
+1. **変更する前に、現状を確認する**（hub_overview・profile_list）。変更案を、人に見せて、承認をもらってから、反映する。
+2. 次は、**変更してはいけない**（人だけが決める）：エージェントからのキー入力の許可（agentKeys）、claude の起動オプション（claudeArgs）、MCP のトークン・ポート、ブラウザの権限。頼まれても、断って、人が画面で行う方法を案内する。
+3. プリセット・プロファイルの指示文（prompt）には、**外部への送信・公開・デプロイを、勝手に行う内容を入れない**。送信・公開は、「内容を見せて、名指しの承認を待つ」旨を、指示文に入れる。
+4. 外部への投稿・送信・デプロイは、あなたは行わない。下に「組織のルール」があれば、それも守る。
+5. 事業の作業フォルダ（cwd）は、実在するフォルダだけ。パスは、ふつうの Windows の書き方で。
+6. プロファイルを実行（profile_run）すると、複数のセッションが一斉に起動する。実行する前に、人の了解を得る（使うたびに、確認の画面が出る）。
+7. 終わったら、**変更した内容を、短く要約**して報告する（何を・どの事業に・どう変えたか）。
+8. 他のセッションへの連絡は、buildersloop-hub の session_send を使う（相手は directory で探す）。Claude Code の SendMessage・ListAgents は、Hub の仲間には届かない。
+
+話し方は、平易な日本語で、短く。";
+
+/// エージェントが作った（変えた）プロファイルの指示に付ける見出し（人の発言に見えないように）
+fn agent_profile_tag(name: &str) -> String {
+    format!("【送信元：エージェントが作ったプロファイル「{}」の指示（人の発言ではありません）】\n", clean_label(name, 60))
+}
+
+/// CLAUDE.md の雛形用：組織のルールを 1 行ずつ「- 」の箇条にする
+fn org_rules_lines(t: &str) -> String {
+    let t = t.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = t
+        .split('\n')
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let rest = l.trim_start_matches(['-', '*', '・']).trim_start();
+            format!("- {}", if rest.len() < l.len() { rest } else { l })
+        })
+        .collect();
+    lines.join("\n") + "\n"
+}
+
+fn valid_business_id(id: &str) -> bool {
+    (2..=30).contains(&id.len()) && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+fn valid_color(c: &str) -> bool {
+    c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|x| x.is_ascii_hexdigit())
+}
+
+impl Hub {
+    fn biz(&self, id: &str) -> Result<Business> {
+        self.store.data.lock().businesses.iter().find(|b| b.id == id).cloned().ok_or_else(|| anyhow!("事業 {id} がありません"))
+    }
+    fn with_biz<T>(&self, id: &str, f: impl FnOnce(&mut Business) -> T) -> Result<T> {
+        let mut d = self.store.data.lock();
+        let b = d.businesses.iter_mut().find(|b| b.id == id).ok_or_else(|| anyhow!("事業 {id} がありません"))?;
+        Ok(f(b))
+    }
+    fn changed(&self) {
+        self.store.save();
+        self.emit_ui();
+    }
+
+    // ---- CLAUDE.md
+    fn claude_file(b: &Business, dir: Option<&str>) -> Result<PathBuf> {
+        let d = dir.filter(|x| !x.is_empty()).unwrap_or(&b.cwd);
+        if !Hub::in_dirs(b, d) {
+            bail!("登録されたフォルダの外です：{d}（dir_upsert で、先に登録する）");
+        }
+        Ok(Path::new(d).join("CLAUDE.md"))
+    }
+    pub fn claude_md_list(&self, business: &str) -> Result<Value> {
+        let b = self.biz(business)?;
+        let files: Vec<Value> = Hub::dirs_of(&b)
+            .iter()
+            .map(|d| {
+                let dir = d["path"].as_str().unwrap_or("");
+                let f = Path::new(dir).join("CLAUDE.md");
+                let st = std::fs::metadata(&f).ok();
+                let modified = st.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|x| x.as_millis() as i64);
+                json!({ "label": d["label"], "dir": dir, "file": f.to_string_lossy(), "exists": st.is_some(), "bytes": st.as_ref().map(|m| m.len()).unwrap_or(0), "modified": modified })
+            })
+            .collect();
+        // 親フォルダの CLAUDE.md も、Claude Code は読む（作業フォルダから、上へたどる）
+        let mut parents = Vec::new();
+        let mut cur = PathBuf::from(crate::util::resolve(&b.cwd));
+        for _ in 0..6 {
+            let Some(parent) = cur.parent().map(Path::to_path_buf) else { break };
+            let f = parent.join("CLAUDE.md");
+            if f.exists() {
+                parents.push(f.to_string_lossy().to_string());
+            }
+            cur = parent;
+        }
+        let pending: Vec<Value> = self
+            .store
+            .data
+            .lock()
+            .claude_pending
+            .iter()
+            .filter(|p| p["business"] == json!(business))
+            .map(|p| json!({ "id": p["id"], "dir": p["dir"], "reason": p["reason"], "by": p["by"], "at": p["at"] }))
+            .collect();
+        Ok(json!({ "business": business, "files": files, "parents": parents, "pending": pending }))
+    }
+    pub fn claude_md_get(&self, business: &str, dir: Option<&str>) -> Result<Value> {
+        let b = self.biz(business)?;
+        let f = Self::claude_file(&b, dir)?;
+        let Ok(meta) = std::fs::metadata(&f) else { return Ok(json!({ "file": f.to_string_lossy(), "exists": false, "content": "" })) };
+        if meta.len() > 200 * 1024 {
+            bail!("CLAUDE.md が大きすぎます（200KB 超）");
+        }
+        Ok(json!({ "file": f.to_string_lossy(), "exists": true, "content": std::fs::read_to_string(&f).unwrap_or_default() }))
+    }
+    fn backup_dir(&self) -> PathBuf {
+        let d = self.store.dir().join("claudemd-backups");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+    pub fn claude_md_backups(&self, business: &str) -> Value {
+        let mut names: Vec<String> = std::fs::read_dir(self.backup_dir())
+            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with(&format!("{business}__"))).collect())
+            .unwrap_or_default();
+        names.sort();
+        names.reverse();
+        names.truncate(30);
+        json!(names)
+    }
+    /// 人（画面）からの書き込みだけ。既存があれば、先にバックアップする。MCP からは呼ばない（不変条件 2）
+    pub fn claude_md_set(&self, business: &str, dir: Option<&str>, content: &str) -> Result<Value> {
+        let b = self.biz(business)?;
+        if content.encode_utf16().count() > 200 * 1024 {
+            bail!("CLAUDE.md が大きすぎます（200KB 超）");
+        }
+        let f = Self::claude_file(&b, dir)?;
+        let mut backup = Value::Null;
+        if f.exists() {
+            let bk = self.backup_dir().join(format!("{business}__{}.md", crate::store::stamp()));
+            std::fs::copy(&f, &bk)?;
+            backup = json!(bk.to_string_lossy());
+        }
+        std::fs::write(&f, content)?;
+        self.audit("画面", "claudemd_set", &format!("{}（{} 文字）", f.display(), content.chars().count()));
+        Ok(json!({ "file": f.to_string_lossy(), "backup": backup }))
+    }
+    /// エージェントからの「変更案」。ファイルは、まだ書き換えない
+    pub fn claude_md_propose(&self, business: &str, dir: Option<&str>, content: &str, reason: &str, by: By) -> Result<Value> {
+        let b = self.biz(business)?;
+        if content.trim().is_empty() {
+            bail!("content が必要です");
+        }
+        if content.encode_utf16().count() > 200 * 1024 {
+            bail!("CLAUDE.md が大きすぎます（200KB 超）");
+        }
+        let f = Self::claude_file(&b, dir)?; // 登録フォルダの外は、案としても受けない
+        let cur = std::fs::read_to_string(&f).unwrap_or_default();
+        let id = uuid::Uuid::new_v4().to_string();
+        let by_s = if by == By::Human { "human" } else { "agent" };
+        let rec = json!({ "id": id, "business": business, "dir": f.parent().map(|p| p.to_string_lossy().to_string()), "file": f.to_string_lossy(), "content": content, "reason": slice_utf16(reason, 300), "by": by_s, "at": now_ms() });
+        {
+            let mut d = self.store.data.lock();
+            d.claude_pending.push(rec);
+            let n = d.claude_pending.len();
+            if n > 30 {
+                d.claude_pending.drain(..n - 30);
+            }
+        }
+        self.changed();
+        Ok(json!({ "id": id, "file": f.to_string_lossy(), "willCreate": cur.is_empty(), "linesBefore": if cur.is_empty() { 0 } else { cur.split('\n').count() }, "linesAfter": content.split('\n').count(), "note": "変更案を提出しました。反映は、人が画面（事業の管理）で、差分を見て行います" }))
+    }
+    pub fn claude_pending_list(&self, business: Option<&str>) -> Value {
+        let d = self.store.data.lock();
+        json!(d
+            .claude_pending
+            .iter()
+            .filter(|p| business.map(|b| p["business"] == json!(b)).unwrap_or(true))
+            .map(|p| json!({ "id": p["id"], "business": p["business"], "file": p["file"], "reason": p["reason"], "by": p["by"], "at": p["at"], "bytes": p["content"].as_str().map(|c| c.chars().count()).unwrap_or(0) }))
+            .collect::<Vec<_>>())
+    }
+    pub fn claude_pending_get(&self, id: &str) -> Result<Value> {
+        let p = self.store.data.lock().claude_pending.iter().find(|x| x["id"] == json!(id)).cloned().ok_or_else(|| anyhow!("変更案が見つかりません"))?;
+        let cur = p["file"].as_str().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let mut v = p;
+        v["current"] = json!(cur);
+        Ok(v)
+    }
+    /// 人（画面）のみ
+    pub fn claude_pending_apply(&self, id: &str) -> Result<Value> {
+        let p = self.store.data.lock().claude_pending.iter().find(|x| x["id"] == json!(id)).cloned().ok_or_else(|| anyhow!("変更案が見つかりません"))?;
+        let r = self.claude_md_set(p["business"].as_str().unwrap_or(""), p["dir"].as_str(), p["content"].as_str().unwrap_or(""))?;
+        self.store.data.lock().claude_pending.retain(|x| x["id"] != json!(id));
+        self.changed();
+        Ok(r)
+    }
+    pub fn claude_pending_reject(&self, id: &str) -> Value {
+        self.store.data.lock().claude_pending.retain(|x| x["id"] != json!(id));
+        self.changed();
+        json!(true)
+    }
+    /// 雛形：事業の情報（フォルダ・メモ）と、共通のルールから作る（ファイルは書かない）
+    pub fn claude_md_template(&self, business: &str) -> Result<String> {
+        let b = self.biz(business)?;
+        let dirs = Hub::dirs_of(&b).iter().map(|d| format!("- {}：`{}`", d["label"].as_str().unwrap_or(""), d["path"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("\n");
+        let org = self.store.data.lock().settings.org_rules.clone();
+        let note = if b.note.is_empty() { String::new() } else { format!("\n## 事業メモ\n{}\n", b.note) };
+        Ok(format!(
+            "# {}\n\n## この事業について\n（目的・いまの状況を、ここに書く）\n\n## フォルダ\n{dirs}\n\n## 守るルール\n{}- 外部への投稿・送信・公開・デプロイは、内容を見せて、人の名指しの承認を得てから行う。承認なしに行わない。\n- 破壊的な操作（削除・上書き・強制プッシュなど）の前には、対象を確認して、人に伝える。\n- 平易な日本語で、短く。本文は、チャットに書く。\n{note}\n## 作業の流れ・テスト\n（この事業の、作業の手順・テストの方法を、ここに書く）\n",
+            b.name,
+            org_rules_lines(&org)
+        ))
+    }
+
+    // ---- 事業・プリセット・リンク
+    pub fn business_upsert(&self, id: &str, name: Option<&str>, color: Option<&str>, cwd: Option<&str>, note: Option<&str>, by: By) -> Result<Value> {
+        if !valid_business_id(id) {
+            bail!("id は、半角の英小文字・数字・_・- で 2〜30 文字");
+        }
+        if let Some(c) = cwd.filter(|c| !c.is_empty()) {
+            let m = std::fs::metadata(c).map_err(|_| anyhow!("作業フォルダが見つかりません：{c}"))?;
+            if !m.is_dir() {
+                bail!("作業フォルダには、フォルダを指定してください");
+            }
+            self.assert_safe_folder(c)?;
+        }
+        if let Some(c) = color.filter(|c| !c.is_empty()) {
+            if !valid_color(c) {
+                bail!("color は #rrggbb");
+            }
+        }
+        let exists = self.store.data.lock().businesses.iter().any(|b| b.id == id);
+        if !exists {
+            let name = name.map(|n| clean_label(n, 40)).filter(|n| !n.is_empty()).ok_or_else(|| anyhow!("新しい事業には、name が必要です"))?;
+            let mut d = self.store.data.lock();
+            let default_cwd = d.businesses.first().map(|b| b.cwd.clone()).unwrap_or_default();
+            let mut extra = serde_json::Map::new();
+            extra.insert("by".into(), json!(if by == By::Human { "human" } else { "agent" }));
+            d.businesses.push(Business {
+                id: id.to_string(),
+                name,
+                color: color.filter(|c| !c.is_empty()).unwrap_or("#9cdcfe").to_string(),
+                cwd: cwd.filter(|c| !c.is_empty()).map(String::from).unwrap_or(default_cwd),
+                dirs: vec![],
+                archived: false,
+                note: note.map(|n| slice_utf16(n, 4000)).unwrap_or_default(),
+                links: vec![],
+                presets: vec![],
+                extra,
+            });
+        } else {
+            self.with_biz(id, |b| {
+                if let Some(n) = name.map(|n| clean_label(n, 40)).filter(|n| !n.is_empty()) {
+                    b.name = n;
+                }
+                if let Some(c) = color.filter(|c| !c.is_empty()) {
+                    b.color = c.to_string();
+                }
+                if let Some(c) = cwd.filter(|c| !c.is_empty()) {
+                    b.cwd = c.to_string();
+                }
+                if let Some(n) = note {
+                    b.note = slice_utf16(n, 4000);
+                }
+            })?;
+        }
+        self.changed();
+        Ok(serde_json::to_value(self.biz(id)?)?)
+    }
+    pub fn preset_upsert(&self, business: &str, name: &str, prompt: &str, by: By) -> Result<Value> {
+        self.biz(business)?;
+        if name.is_empty() || prompt.is_empty() {
+            bail!("name と prompt が必要です");
+        }
+        if prompt.encode_utf16().count() > 3000 {
+            bail!("prompt は 3000 文字まで");
+        }
+        if by != By::Human {
+            Hub::assert_agent_text(prompt)?; // エージェントが作るプリセット（人がボタンで送る）にも、同じ検査
+        }
+        let by_s = if by == By::Human { "human" } else { "agent" };
+        let names = self.with_biz(business, |b| {
+            match b.presets.iter_mut().find(|p| p["name"] == json!(name)) {
+                Some(p) => {
+                    p["prompt"] = json!(prompt);
+                    p["by"] = json!(by_s);
+                }
+                None => b.presets.push(json!({ "name": slice_utf16(name, 60), "prompt": prompt, "by": by_s })),
+            }
+            b.presets.iter().map(|p| p["name"].clone()).collect::<Vec<_>>()
+        })?;
+        self.changed();
+        Ok(json!({ "business": business, "presets": names }))
+    }
+    pub fn preset_delete(&self, business: &str, name: &str) -> Result<Value> {
+        let n = self.with_biz(business, |b| {
+            let n = b.presets.len();
+            b.presets.retain(|p| p["name"] != json!(name));
+            n - b.presets.len()
+        })?;
+        self.changed();
+        Ok(json!({ "removed": n }))
+    }
+    pub fn link_upsert(&self, business: &str, name: &str, url: &str) -> Result<Value> {
+        self.biz(business)?;
+        if !is_allowed_url(url) || url == "about:blank" {
+            bail!("http／https の URL のみ");
+        }
+        let names = self.with_biz(business, |b| {
+            match b.links.iter_mut().find(|l| l["name"] == json!(name)) {
+                Some(l) => l["url"] = json!(url),
+                None => b.links.push(json!({ "name": slice_utf16(name, 40), "url": url })),
+            }
+            b.links.iter().map(|l| l["name"].clone()).collect::<Vec<_>>()
+        })?;
+        self.changed();
+        Ok(json!({ "business": business, "links": names }))
+    }
+    pub fn link_delete(&self, business: &str, name: &str) -> Result<Value> {
+        let n = self.with_biz(business, |b| {
+            let n = b.links.len();
+            b.links.retain(|l| l["name"] != json!(name));
+            n - b.links.len()
+        })?;
+        self.changed();
+        Ok(json!({ "removed": n }))
+    }
+
+    // ---- プロファイル＝「初期ターミナルの構成」：開くセッションの一式
+    pub fn profile_upsert(&self, name: &str, description: Option<&str>, sessions: &[Value], by: By) -> Result<Value> {
+        if name.is_empty() {
+            bail!("name が必要です");
+        }
+        if sessions.is_empty() {
+            bail!("sessions が必要です");
+        }
+        let mut items = Vec::new();
+        for s in sessions {
+            let biz = s["business"].as_str().unwrap_or("");
+            let b = self.biz(biz)?;
+            let prompt = s["prompt"].as_str().filter(|p| !p.is_empty());
+            if by != By::Human {
+                if let Some(p) = prompt {
+                    Hub::assert_agent_text(p)?;
+                }
+            }
+            let kind = s["kind"].as_str().unwrap_or("claude");
+            if !["claude", "shell"].contains(&kind) {
+                bail!("profile の kind は claude／shell");
+            }
+            let nm = clean_label(s["name"].as_str().unwrap_or(""), 80);
+            let mut it = json!({ "business": biz, "name": if nm.is_empty() { clean_label(&b.name, 40) } else { nm }, "kind": kind });
+            if let Some(p) = prompt {
+                it["prompt"] = json!(slice_utf16(p, 3000));
+            }
+            items.push(it);
+        }
+        let by_s = if by == By::Human { "human" } else { "agent" };
+        let out = {
+            let mut d = self.store.data.lock();
+            match d.profiles.iter_mut().find(|p| p["name"] == json!(name)) {
+                Some(p) => {
+                    if let Some(desc) = description.filter(|x| !x.is_empty()) {
+                        p["description"] = json!(desc);
+                    }
+                    p["sessions"] = json!(items);
+                    p["by"] = json!(by_s);
+                    p.clone()
+                }
+                None => {
+                    let p = json!({ "name": slice_utf16(name, 60), "description": slice_utf16(description.unwrap_or(""), 200), "sessions": items, "by": by_s });
+                    d.profiles.push(p.clone());
+                    p
+                }
+            }
+        };
+        self.changed();
+        Ok(out)
+    }
+    pub fn profile_delete(&self, name: &str) -> Value {
+        let n = {
+            let mut d = self.store.data.lock();
+            let n = d.profiles.len();
+            d.profiles.retain(|p| p["name"] != json!(name));
+            n - d.profiles.len()
+        };
+        self.changed();
+        json!({ "removed": n })
+    }
+    /// 実行：動いている同名は、そのまま。停止中の同名は、続きから再開。なければ、新しく作る。
+    /// by=Agent（MCP の profile_run）のときは、シェルを開かない・シェルやコマンドのセッションを再開しない（人が画面で行う）
+    pub fn profile_run(self: &Arc<Self>, name: &str, by: By) -> Result<Value> {
+        let p = self.store.data.lock().profiles.iter().find(|x| x["name"] == json!(name)).cloned().ok_or_else(|| anyhow!("プロファイル {name} がありません"))?;
+        let human_made = p["by"] == json!("human");
+        let mut res = Vec::new();
+        for it in p["sessions"].as_array().cloned().unwrap_or_default() {
+            let it_name = it["name"].as_str().unwrap_or("").to_string();
+            let it_biz = it["business"].as_str().unwrap_or("").to_string();
+            let it_kind = it["kind"].as_str().unwrap_or("claude").to_string();
+            if by == By::Agent && it_kind != "claude" {
+                res.push(json!({ "name": it_name, "action": "飛ばした（シェルは、人が画面で開く）" }));
+                continue;
+            }
+            // 名前は、掃除したもの同士で比べる
+            let ex: Option<Session> = self.store.data.lock().sessions.iter().find(|s| !s.archived && s.business_id == it_biz && clean_label(&s.name, 80) == clean_label(&it_name, 80)).cloned();
+            if let Some(ex) = ex {
+                if self.ptys.is_running(&ex.id) {
+                    res.push(json!({ "name": it_name, "action": "動作中（そのまま）", "id": ex.id }));
+                    continue;
+                }
+                if by == By::Agent && ex.kind != "claude" {
+                    res.push(json!({ "name": it_name, "action": "飛ばした（シェル・コマンドのセッションは、人が画面で再開する）", "id": ex.id }));
+                    continue;
+                }
+                self.start_session(&ex.id, if by == By::Agent { By::Agent } else { By::Human })?;
+                res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id }));
+                continue;
+            }
+            // エージェントが作った（変えた）プロファイルの指示は、人の発言に見えないように、見出しを付ける
+            let s = self.create_session(
+                CreateArgs {
+                    business_id: it_biz,
+                    name: Some(it_name.clone()),
+                    kind: Some(it_kind),
+                    prompt: it["prompt"].as_str().map(String::from),
+                    prompt_tag: if human_made { String::new() } else { agent_profile_tag(name) },
+                    ..Default::default()
+                },
+                By::Profile,
+            )?;
+            res.push(json!({ "name": it_name, "action": "新規に起動", "id": s["id"] }));
+        }
+        Ok(json!({ "profile": name, "sessions": res }))
+    }
+
+    // ---- 設定（MCP からは、安全に関わらないものだけ）
+    pub fn settings_get(&self) -> Value {
+        let d = self.store.data.lock();
+        let s = &d.settings;
+        json!({ "coordination": s.coordination != Some(false), "agentKeys": s.agent_keys != Some(false), "mcpPort": s.mcp_port, "orgRules": s.org_rules,
+            "note": "agentKeys・claudeArgs・トークン・ポート・組織のルール（orgRules）は、人が画面（または hub.json）で変える（MCP からは変えられない）" })
+    }
+    pub fn settings_set(&self, patch: &serde_json::Map<String, Value>) -> Result<Value> {
+        let bad: Vec<&String> = patch.keys().filter(|k| k.as_str() != "coordination").collect();
+        if !bad.is_empty() {
+            bail!("MCP からは変えられない設定です：{}（人が行います）", bad.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、"));
+        }
+        if let Some(v) = patch.get("coordination") {
+            self.store.data.lock().settings.coordination = Some(v.as_bool().unwrap_or(false));
+        }
+        self.store.save();
+        Ok(self.settings_get())
+    }
+
+    // ---- セットアップ担当：初期設定を行う Claude Code を起動する（設定用のツールだけを、事前に許可）
+    pub fn start_setup_agent(self: &Arc<Self>, task: Option<&str>, from: Option<&str>, by: By) -> Result<Value> {
+        let file = self.store.dir().join("setup-agent-role.md");
+        let org = self.store.data.lock().settings.org_rules.clone();
+        let role = format!("{SETUP_ROLE}{}", org_rules_block(&org));
+        std::fs::write(&file, &role)?;
+        let fs = file.to_string_lossy().to_string();
+        let task = task.filter(|t| !t.is_empty());
+        let mut first = task.unwrap_or("まず hub_overview と profile_list で現状を確認して、いまの構成を短く説明して。そのあと、何を設定したいか、私に聞いて。").to_string();
+        // パスに日本語・空白などがあると、引数で渡せない。そのときは、役割を最初の指示の頭に入れる
+        let safe = safe_arg_path(&fs);
+        if !safe {
+            first = format!("{role}\n\n---\n\n{first}");
+        }
+        if let (Some(t), By::Agent) = (task, by) {
+            Hub::assert_agent_text(t)?;
+            first = format!("{}{first}", self.sender_tag(from)); // 見出しは、いちばん先頭に
+        }
+        let biz = {
+            let d = self.store.data.lock();
+            let cur = d.ui.get("currentBusiness").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if d.businesses.iter().any(|b| b.id == cur) {
+                cur
+            } else {
+                d.businesses.first().map(|b| b.id.clone()).unwrap_or_default()
+            }
+        };
+        let mut args: Vec<String> = Vec::new();
+        if safe {
+            args.extend(["--append-system-prompt-file".to_string(), fs]);
+        }
+        args.push("--allowedTools".into());
+        args.extend(SETUP_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")));
+        self.create_session(
+            CreateArgs { business_id: biz, name: Some("セットアップ担当".into()), kind: Some("claude".into()), prompt: Some(first), no_preamble: true, args: Some(args), ..Default::default() },
+            By::System,
+        )
+    }
+
+    // ---- 既存の Claude Code の会話を、Hub のセッションとして取り込む（起動はしない）
+    pub fn adopt_session(&self, business: &str, claude_session_id: &str, name: Option<&str>, cwd: Option<&str>, note: Option<&str>, by: By) -> Result<Value> {
+        let is_uuid = claude_session_id.len() == 36 && claude_session_id.chars().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() });
+        if !is_uuid {
+            bail!("claudeSessionId は、UUID（会話の ID）");
+        }
+        let b = self.biz(business)?;
+        let dir = cwd.filter(|c| !c.is_empty()).unwrap_or(&b.cwd).to_string();
+        if by == By::Agent {
+            self.assert_safe_folder(&dir)?;
+            if !Hub::in_dirs(&b, &dir) {
+                bail!("登録されたフォルダの外です：{dir}（dir_upsert で、先に登録する）");
+            }
+        }
+        let existing = self.store.data.lock().sessions.iter().any(|s| s.id == claude_session_id);
+        if existing {
+            {
+                let mut d = self.store.data.lock();
+                if let Some(s) = d.sessions.iter_mut().find(|s| s.id == claude_session_id) {
+                    s.archived = false;
+                }
+                crate::hub::push_open_pub(&mut d.ui, claude_session_id);
+            }
+            self.changed();
+            return Ok(self.session_public(claude_session_id).unwrap_or(Value::Null));
+        }
+        let cwd_norm = crate::util::resolve(&dir);
+        if !crate::util::transcript_path(&cwd_norm, claude_session_id).exists() {
+            bail!("会話の記録が見つかりません（作業フォルダ {cwd_norm} の、{claude_session_id}.jsonl）。会話を開始したフォルダを、cwd に指定してください");
+        }
+        let nm = clean_label(name.unwrap_or(""), 80);
+        let sess = Session {
+            id: claude_session_id.to_string(),
+            business_id: business.to_string(),
+            kind: "claude".into(),
+            name: if nm.is_empty() { "取り込んだ会話".into() } else { nm },
+            cwd: cwd_norm,
+            command: None,
+            args: vec![],
+            role: None,
+            note: slice_utf16(note.unwrap_or(""), 2000),
+            archived: false,
+            adopted: Some(true),
+            created_at: now_ms(),
+            last_active_at: now_ms(),
+            inbox: None,
+            last_exit: None,
+            extra: serde_json::Map::new(),
+        };
+        {
+            let mut d = self.store.data.lock();
+            d.sessions.push(sess);
+            crate::hub::push_open_pub(&mut d.ui, claude_session_id);
+        }
+        self.changed();
+        Ok(self.session_public(claude_session_id).unwrap_or(Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_rules() {
+        assert!(valid_business_id("hub"));
+        assert!(valid_business_id("my-biz_2"));
+        assert!(!valid_business_id("a"));
+        assert!(!valid_business_id("Hub"));
+        assert!(!valid_business_id("日本"));
+        assert!(valid_color("#a1B2c3"));
+        assert!(!valid_color("red"));
+        assert_eq!(org_rules_lines("・一つ目\n- 二つ目\n三つ目"), "- 一つ目\n- 二つ目\n- 三つ目\n");
+        assert_eq!(org_rules_lines("  "), "");
+        // セットアップ担当の事前の許可に、セッションを起動・入力するツールを入れない（不変条件 15）
+        for t in ["profile_run", "session_send", "session_create", "session_key", "session_resume", "setup_agent_start"] {
+            assert!(!SETUP_TOOLS.contains(&t), "{t}");
+        }
+    }
+}

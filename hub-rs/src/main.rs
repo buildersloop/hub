@@ -8,6 +8,7 @@ mod claude_status;
 mod guard;
 mod hub;
 mod ipc;
+mod manage;
 mod mcp;
 mod memory;
 mod platform;

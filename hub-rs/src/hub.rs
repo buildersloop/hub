@@ -1167,6 +1167,10 @@ impl Hub {
 
     // ---- エージェント（MCP）からの入力（安全の不変条件 1・11・13）
     /// あわせて、改行・タブ以外の制御文字がある文も、送らない
+    /// エージェントの文の検査（制御文字・確認の画面に使われる語）。プリセット・プロファイル・セットアップ担当からも使う
+    pub fn assert_agent_text(text: &str) -> Result<()> {
+        Self::assert_no_permission_words(text)
+    }
     fn assert_no_permission_words(text: &str) -> Result<()> {
         if let Some(c) = control_char_in(text) {
             bail!("文の中に、制御文字（U+{:04X}）があります。改行・タブ以外の制御文字は、送れません", c as u32);
@@ -1509,6 +1513,10 @@ impl Hub {
     }
 }
 
+/// 画面の区画に開く（ほかの部分から使う）
+pub fn push_open_pub(ui: &mut Map<String, Value>, id: &str) {
+    push_open(ui, id)
+}
 fn push_open(ui: &mut Map<String, Value>, id: &str) {
     let open = ui.entry("open").or_insert_with(|| Value::Array(vec![]));
     if !open.is_array() {
