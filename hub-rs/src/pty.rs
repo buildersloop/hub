@@ -25,8 +25,9 @@ const SCREEN_SCROLLBACK: usize = 200;
 
 pub enum PtyEvent {
     /// end：このセッションの出力の、通しのバイト数（画面の描き直しと、あとから届く出力の重なりを見分ける）
-    Data { id: String, text: String, end: u64 },
-    Exit { id: String, code: i64, ms: i64 },
+    /// gen：起動ごとの番号（止めてから再開すると変わる。通しのバイト数は 0 から数え直す）
+    Data { id: String, text: String, end: u64, gen: u64 },
+    Exit { id: String, code: i64, ms: i64, gen: u64 },
 }
 
 #[cfg(windows)]
@@ -99,6 +100,10 @@ pub struct PtyRec {
     started_at: i64,
     exited: AtomicBool,
     pid: Option<u32>,
+    /// 起動ごとの番号
+    gen: u64,
+    /// 打鍵を、届いた順に書く列（セッションごとに 1 本の糸）
+    input: Mutex<Option<std::sync::mpsc::Sender<String>>>,
     #[cfg(windows)]
     job: Option<job::Job>,
 }
@@ -113,6 +118,7 @@ pub struct StartOpts {
 pub struct PtyManager {
     map: RwLock<HashMap<String, Arc<PtyRec>>>,
     tx: Sender<PtyEvent>,
+    next_gen: std::sync::atomic::AtomicU64,
 }
 
 // 親の Claude Code のセッションが持つ環境変数を、子に渡さない（渡すと、子の会話の記録が保存されない）。設定用の変数（CLAUDE_CONFIG_DIR 等）は残す。
@@ -192,6 +198,40 @@ pub fn find_command(name: &str, env: &[(String, String)]) -> Option<(PathBuf, bo
         }
     }
     None
+}
+
+/// npm が作る起動用のファイル（claude.cmd）が、同じフォルダの中の exe を呼ぶだけなら、その exe の場所を返す。
+/// （例：`"%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*`）。cmd を通さずに起動できる。
+pub fn resolve_npm_shim(cmd_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(cmd_path).ok()?;
+    let dir = cmd_path.parent()?;
+    for line in text.lines() {
+        let l = line.trim();
+        let Some(rest) = l.strip_prefix("\"%dp0%\\") else { continue };
+        let Some(end) = rest.find('"') else { continue };
+        let rel = &rest[..end];
+        if !rel.to_ascii_lowercase().ends_with(".exe") || rel.contains("..") || rel.contains('%') {
+            continue;
+        }
+        let p = dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 起動する claude：PATH の claude（cmd と同じ順で探す）。claude.cmd なら、中の claude.exe を直接起動する（できないときだけ cmd を通す）。
+/// 戻り値：(プログラム, 直接起動できるか)
+pub fn find_claude(env: &[(String, String)]) -> Option<(PathBuf, bool)> {
+    let (p, direct) = find_command("claude", env)?;
+    if direct {
+        return Some((p, true));
+    }
+    match resolve_npm_shim(&p) {
+        Some(exe) => Some((exe, true)),
+        None => Some((p, false)),
+    }
 }
 
 /// 設定の claudeArgs（JS 版では cmd の行にそのまま並べていた）を、引数に分ける。"…" は 1 つにまとめる。
@@ -304,7 +344,7 @@ fn trim_front(buf: &mut String, keep: usize) {
 
 impl PtyManager {
     pub fn new(tx: Sender<PtyEvent>) -> Self {
-        Self { map: RwLock::new(HashMap::new()), tx }
+        Self { map: RwLock::new(HashMap::new()), tx, next_gen: std::sync::atomic::AtomicU64::new(1) }
     }
 
     fn get(&self, id: &str) -> Option<Arc<PtyRec>> {
@@ -333,7 +373,7 @@ impl PtyManager {
                 for a in claude_args {
                     args.extend(split_args(a));
                 }
-                match find_command("claude", env) {
+                match find_claude(env) {
                     Some((exe, true)) => Ok((exe, args)),
                     Some((_, false)) | None => {
                         // claude.cmd など：cmd を通す（JS 版と同じ形の行）
@@ -387,6 +427,7 @@ impl PtyManager {
         let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
         let pid = child.process_id();
+        let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let rec = Arc::new(PtyRec {
             writer: Mutex::new(writer),
             master: Mutex::new(Some(pair.master)),
@@ -397,6 +438,8 @@ impl PtyManager {
             started_at: now_ms(),
             exited: AtomicBool::new(false),
             pid,
+            gen,
+            input: Mutex::new(None),
             #[cfg(windows)]
             job: pid.and_then(job::Job::for_pid),
         });
@@ -446,7 +489,7 @@ impl PtyManager {
                 if b.0.len() > BUF_MAX + BUF_MAX / 2 {
                     trim_front(&mut b.0, BUF_MAX);
                 }
-                let _ = tx.send(PtyEvent::Data { id: id.clone(), text, end });
+                let _ = tx.send(PtyEvent::Data { id: id.clone(), text, end, gen });
                 drop(b);
             }
         })?;
@@ -461,7 +504,7 @@ impl PtyManager {
             // 疑似端末を閉じる（読む糸に、終わりを知らせる）
             r3.master.lock().take();
             let ms = now_ms() - r3.started_at;
-            let _ = tx.send(PtyEvent::Exit { id, code, ms });
+            let _ = tx.send(PtyEvent::Exit { id, code, ms, gen });
         })?;
         Ok(())
     }
@@ -475,6 +518,30 @@ impl PtyManager {
         w.write_all(data.as_bytes()).and_then(|_| w.flush()).is_ok()
     }
 
+    /// 人の打鍵を、届いた順に書く（セッションごとの 1 本の糸。書けずに止まっても、ほかのセッションの打鍵を止めない）
+    pub fn write_ordered(&self, id: &str, data: String) -> bool {
+        let Some(r) = self.get(id) else { return false };
+        if r.exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut q = r.input.lock();
+        if q.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let r2 = r.clone();
+            let _ = std::thread::Builder::new().name("pty-input".into()).spawn(move || {
+                for d in rx {
+                    if r2.exited.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut w = r2.writer.lock();
+                    let _ = w.write_all(d.as_bytes()).and_then(|_| w.flush());
+                }
+            });
+            *q = Some(tx);
+        }
+        q.as_ref().map(|tx| tx.send(data).is_ok()).unwrap_or(false)
+    }
+
     pub fn resize(&self, id: &str, cols: u16, rows: u16) {
         let Some(r) = self.get(id) else { return };
         if r.exited.load(Ordering::SeqCst) || cols <= 1 || rows <= 1 {
@@ -486,15 +553,22 @@ impl PtyManager {
         r.screen.lock().screen_mut().set_size(rows, cols);
     }
 
-    /// 端末の出力の控え（画面を開き直したときに描き直す）。末尾 BUF_MAX バイトと、通しのバイト数。
-    pub fn snapshot(&self, id: &str) -> (String, u64) {
-        let Some(r) = self.get(id) else { return (String::new(), 0) };
+    /// 端末の出力の控え（画面を開き直したときに描き直す）。末尾 BUF_MAX バイトと、通しのバイト数と、起動の番号。
+    /// 控えの頭に、いまの入力のモード（貼り付けの囲み・マウスの報告など）を付ける（控えが切れて、起動時の設定が入っていないことがあるため）。
+    pub fn snapshot(&self, id: &str) -> (String, u64, u64) {
+        let Some(r) = self.get(id) else { return (String::new(), 0, 0) };
         let b = r.buf.lock();
+        let modes = String::from_utf8_lossy(&r.screen.lock().screen().input_mode_formatted()).to_string();
         let mut start = b.0.len().saturating_sub(BUF_MAX);
         while !b.0.is_char_boundary(start) {
             start += 1;
         }
-        (b.0[start..].to_string(), b.1)
+        (format!("{}{modes}", &b.0[start..]), b.1, r.gen)
+    }
+
+    /// いま動いている（または最後に動いた）起動の番号
+    pub fn gen_of(&self, id: &str) -> u64 {
+        self.get(id).map(|r| r.gen).unwrap_or(0)
     }
 
     /// 控えの大きさ（バイト）。「描画が済んだか」の目安。
@@ -667,7 +741,7 @@ mod tests {
                 break;
             }
         }
-        let (text, end) = m.snapshot(&sess.id);
+        let (text, end, _) = m.snapshot(&sess.id);
         eprintln!("--- {end} bytes ---
 {}
 --- screen ---
@@ -685,6 +759,19 @@ mod tests {
         assert_eq!(terminal_replies(&mut tail, b"x\x1b[", 0, 0), "");
         assert_eq!(terminal_replies(&mut tail, b"6n", 4, 9), "\x1b[5;10R");
         assert_eq!(terminal_replies(&mut tail, b"\x1b[c\x1b[0c\x1b[31m", 0, 0), "\x1b[?1;2c\x1b[?1;2c");
+    }
+
+    #[test]
+    fn npm_shim_is_resolved_to_the_exe() {
+        let d = std::env::temp_dir().join(format!("blh-shim-{}", crate::util::random_hex(4)));
+        let bin = d.join("node_modules").join("@x").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude.exe"), b"").unwrap();
+        std::fs::write(d.join("claude.cmd"), "@ECHO off\r\nGOTO start\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@x\\bin\\claude.exe\"   %*\r\n").unwrap();
+        assert_eq!(resolve_npm_shim(&d.join("claude.cmd")), Some(bin.join("claude.exe")));
+        // フォルダの外を指すものは使わない
+        std::fs::write(d.join("evil.cmd"), "\"%dp0%\\..\\x.exe\" %*\r\n").unwrap();
+        assert_eq!(resolve_npm_shim(&d.join("evil.cmd")), None);
     }
 
     #[test]

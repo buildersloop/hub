@@ -46,6 +46,12 @@ async fn hub_invoke(state: tauri::State<'_, AppState>, ch: String, args: Vec<Val
     })
 }
 
+/// 人の打鍵の入口。画面の糸（届いた順）で受け取り、セッションごとの列に入れるだけ（すぐ戻る）。打鍵の順番が入れ替わらないように、別の入口にしている。
+#[tauri::command]
+fn hub_write(state: tauri::State<'_, AppState>, id: String, data: String) -> bool {
+    state.hub.write_ordered(&id, data)
+}
+
 fn app_data() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| util::home_dir().join("AppData").join("Roaming"))
 }
@@ -116,6 +122,14 @@ fn main() {
         hub.audit("Hub", "version", m);
     }
     hub.run_events(rx);
+    // 最後に操作した時刻を、まとめて保存する（打鍵のたびに保存しない）
+    {
+        let h = hub.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            h.flush_touched();
+        });
+    }
     // エージェントが操作する入口（MCP）。起動できなくても、画面は動かす（理由は、操作ログに出す）
     let (port, token) = {
         let d = store.data.lock();
@@ -130,7 +144,7 @@ fn main() {
     let test = std::env::var("BL_HUB_TEST").as_deref() == Ok("1");
     let app = tauri::Builder::default()
         .manage(AppState { hub: hub.clone(), info: UiInfo { version: HUB_VERSION.into(), notices } })
-        .invoke_handler(tauri::generate_handler![hub_invoke])
+        .invoke_handler(tauri::generate_handler![hub_invoke, hub_write])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
             let mut b = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))

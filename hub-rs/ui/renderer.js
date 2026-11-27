@@ -167,6 +167,14 @@ function renderPanes() {
   }
   fitAll();
 }
+// （Rust 版）出力を画面に書く。gen は起動ごとの番号：止めてから再開すると変わり、通しのバイト数は 0 から数え直す。
+// 古い起動の出力は捨て、描き直しの控えにもう入っている分（end が、書いた所まで以下）も捨てる。
+function feed(t, d, end, gen) {
+  if (gen < t.gen) return;
+  if (gen > t.gen) { t.gen = gen; t.end = 0; }
+  if (end <= t.end) return;
+  t.end = end; t.term.write(d);
+}
 function makePane(s) {
   const term = new Terminal({ fontFamily: 'Cascadia Mono, Consolas, "Yu Gothic UI", monospace', fontSize: 13, cursorBlink: true, scrollback: 8000, allowProposedApi: true,
     theme: { background: '#1e1e1e', foreground: '#d4d4d4', cursor: '#4ec9b0', selectionBackground: '#264f78' } });
@@ -181,7 +189,7 @@ function makePane(s) {
   $('#grid').append(pane);
   term.open(body);
   // loading：描き直しの控えを待っているあいだ、届いた出力をためる。end：画面に書いた出力の通しのバイト数（重なった分は書かない）
-  const t = { userAt: 0, replaying: false, loading: true, pending: [], end: 0 };
+  const t = { userAt: 0, replaying: false, loading: true, pending: [], end: 0, gen: 0 };
   // Ctrl+C：文字を選んでいるときは「コピー」、選んでいないときは、今までどおり中断（Ctrl+Shift+C は、いつでもコピー）
   term.attachCustomKeyEventHandler((e) => {
     if (e.type !== 'keydown' || !e.ctrlKey || e.altKey || e.metaKey || e.code !== 'KeyC') return true;
@@ -226,7 +234,8 @@ function makePane(s) {
   body.addEventListener('mouseup', touch, true);
   body.addEventListener('keydown', touch, true);
   // （Rust 版）カーソルの位置・端末の種類の問い合わせには、Hub が答える。xterm の自動の答えは送らない（二重の答え・描き直しのときの古い答えを防ぐ）
-  term.onData((d) => { if (/^\x1b\[\d+;\d+R$/.test(d) || /^\x1b\[[?>][\d;]*c$/.test(d)) return; window.hub.invoke('pty:write', s.id, d); });
+  // 描き直しのあいだは、xterm の自動の答えを送らない（古い問い合わせへの答えになるため）
+  term.onData((d) => { if (t.replaying) return; if (/^\x1b\[\d+;\d+R$/.test(d) || /^\x1b\[[?>][\d;]*c$/.test(d)) return; window.hub.invoke('pty:write', s.id, d); });
   term.onResize(({ cols, rows }) => window.hub.invoke('pty:resize', s.id, cols, rows));
   const ro = new ResizeObserver(() => { try { fit.fit(); } catch { /* 非表示中 */ } });
   ro.observe(body);
@@ -235,11 +244,11 @@ function makePane(s) {
   // これまでの出力を描き直す（そのあいだは、OSC 52 などの「動作」を受け付けない）
   // （Rust 版）控えを頼むと、そのセッションの出力を受け取り始める。控えの通しのバイト数より前の出力は、控えに入っているので書かない
   window.hub.invoke('pty:snapshot', s.id, ++attachSeq).then((r) => {
-    const v = (r.ok && r.value) || { text: '', end: 0 };
+    const v = (r.ok && r.value) || { text: '', end: 0, gen: 0 };
     t.replaying = true;
     term.write(v.text || '', () => { t.replaying = false; });
-    t.end = v.end || 0;
-    for (const [d, e] of t.pending) if (e > t.end) { term.write(d); t.end = e; }
+    t.end = v.end || 0; t.gen = v.gen || 0;
+    for (const [d, e, g] of t.pending) feed(t, d, e, g);
     t.pending = []; t.loading = false;
     setTimeout(() => { try { fit.fit(); } catch {} }, 50);
   });
@@ -570,12 +579,11 @@ async function init() {
   const notice = (m) => { toast(m); clearTimeout(toast._t); toast._t = setTimeout(() => $('#toast').classList.add('hidden'), 12000); };
   if ((S.settings.notices || []).length) notice(S.settings.notices.join('　'));
   window.hub.on('ui:notice', notice);
-  window.hub.on('pty:data', (id, d, end) => {
+  window.hub.on('pty:data', (id, d, end, gen) => {
     const t = terms.get(id);
     if (!t) return;
-    if (t.loading) { t.pending.push([d, end]); return; }
-    if (end <= t.end) return;   // 描き直しの控えに、もう入っている
-    t.end = end; t.term.write(d);
+    if (t.loading) { t.pending.push([d, end, gen]); return; }
+    feed(t, d, end, gen);
   });
   window.hub.on('pty:exit', () => {});
   window.hub.on('session:update', (s) => { const i = S.sessions.findIndex((x) => x.id === s.id); if (i >= 0) S.sessions[i] = s; else S.sessions.push(s); renderSide(); renderPanes(); });

@@ -165,8 +165,21 @@ pub fn key_seq(name: &str) -> Option<&'static str> {
     KEYS.iter().find(|(k, _)| *k == n).map(|(_, v)| *v)
 }
 
-/// 端末に送る文字列を作る（複数行は、貼り付けとして送る）
+/// 端末に入れてはいけない制御文字か（改行・タブ・復帰以外の U+0000–001F・U+007F・U+0080–009F）。
+pub fn is_forbidden_control(c: char) -> bool {
+    let u = c as u32;
+    (u <= 0x1f && c != '\t' && c != '\n' && c != '\r') || (0x7f..=0x9f).contains(&u)
+}
+/// 文の中の制御文字（あれば、その 1 文字）。エージェントの文は、これがあれば送る前に断る。
+pub fn control_char_in(text: &str) -> Option<char> {
+    text.chars().find(|c| is_forbidden_control(*c))
+}
+
+/// 端末に送る文字列を作る（複数行は、貼り付けとして送る）。
+/// 制御文字は、必ず除く（断る検査をすり抜けた場合の備え。人の文も同じ。改行・タブは残す）。
 pub fn to_terminal_input(text: &str, enter: bool) -> String {
+    let cleaned: String = text.chars().filter(|c| !is_forbidden_control(*c)).collect();
+    let text = cleaned.as_str();
     let body = if text.contains('\r') || text.contains('\n') {
         format!("\x1b[200~{}\x1b[201~", text.replace("\r\n", "\n").replace('\n', "\r"))
     } else {
@@ -291,6 +304,21 @@ mod tests {
         assert_eq!(permission_words_in("フォルダの信頼の確認を点検して"), "");
         assert!(!permission_words_in("Do you want to proceed? Esc to cancel").is_empty());
         assert_eq!(permission_words_in("権限の確認の扱いを点検して"), "");
+    }
+
+    #[test]
+    fn control_chars_are_found_and_removed() {
+        for t in ["a\x1bb", "stop\x03", "del\x7f", "c1\u{9b}", "nul\0", "bell\x07"] {
+            assert!(control_char_in(t).is_some(), "{t:?}");
+        }
+        for t in ["ふつうの文", "1 行目\n2 行目", "タブ\tあり", "CRLF\r\nあり", ""] {
+            assert_eq!(control_char_in(t), None, "{t:?}");
+        }
+        let out = to_terminal_input("a\x1bb\x03c\u{9b}d\ne", false);
+        assert_eq!(out, "\x1b[200~abcd\re\x1b[201~");
+        assert_eq!(out.matches('\x1b').count(), 2, "ESC は、貼り付けの始まりと終わりの 2 つだけ");
+        assert_eq!(to_terminal_input("x\x1by", true), "xy\r");
+        assert_eq!(to_terminal_input("タブ\tと改行\nは残す", false), "\x1b[200~タブ\tと改行\rは残す\x1b[201~");
     }
 
     #[test]

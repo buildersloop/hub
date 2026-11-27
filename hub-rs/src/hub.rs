@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversation, ActivityReader};
 use crate::claude_status::ClaudeStatus;
-use crate::guard::{has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, permission_words_in, to_terminal_input, KEYS};
+use crate::guard::{control_char_in, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, permission_words_in, to_terminal_input, KEYS};
 use crate::pty::{PtyEvent, PtyManager, StartOpts};
 use crate::store::{Business, InboxItem, Session, Store};
 use crate::util::{clean_label, home_dir, now_ms, resolve, slice_utf16, transcript_path};
@@ -67,6 +67,8 @@ pub struct Hub {
     /// この Hub の MCP が動いているか（動いていなければ、セッションに渡さない）
     pub mcp_running: AtomicBool,
     activity: ActivityReader,
+    /// 人が打鍵したセッション（最後に操作した時刻を、まとめて書く）
+    touched: Mutex<HashSet<String>>,
 }
 
 pub struct SendOpts {
@@ -115,6 +117,7 @@ impl Hub {
             emit,
             mcp_running: AtomicBool::new(false),
             activity: ActivityReader::default(),
+            touched: Mutex::new(HashSet::new()),
         });
         hub.sync_attached();
         (hub, rx)
@@ -128,12 +131,17 @@ impl Hub {
             .spawn(move || {
                 for ev in rx {
                     match ev {
-                        PtyEvent::Data { id, text, end } => {
-                            if hub.attached.read().contains_key(&id) {
-                                (hub.emit)("pty:data", json!([id, text, end]));
+                        // 古い起動（止めたあと、再開する前のプロセス）の知らせは捨てる
+                        PtyEvent::Data { id, text, end, gen } => {
+                            if gen == hub.ptys.gen_of(&id) && hub.attached.read().contains_key(&id) {
+                                (hub.emit)("pty:data", json!([id, text, end, gen]));
                             }
                         }
-                        PtyEvent::Exit { id, code, ms } => hub.on_exit(&id, code, ms),
+                        PtyEvent::Exit { id, code, ms, gen } => {
+                            if gen == hub.ptys.gen_of(&id) {
+                                hub.on_exit(&id, code, ms);
+                            }
+                        }
                     }
                 }
             })
@@ -853,7 +861,35 @@ impl Hub {
         (self.emit)("pty:exit", json!([id, code]));
     }
 
+    /// 人（画面）の打鍵：届いた順に、セッションごとの列で書く（並行に処理しても、順番が入れ替わらない）。
+    /// 人が文字を打ったら（端末の自動の応答・マウスの報告は除く）、そのセッションは「準備済み」とみなす。
+    pub fn write_ordered(self: &Arc<Self>, id: &str, data: String) -> bool {
+        if has_typed_input(&data) {
+            let is_claude = self.store.data.lock().sessions.iter().any(|s| s.id == id && s.kind == "claude");
+            if is_claude && self.ptys.is_running(id) {
+                self.mark_ready(id);
+            }
+        }
+        self.touched.lock().insert(id.to_string());
+        self.ptys.write_ordered(id, data)
+    }
+    /// 打鍵のたびに保存しない：最後に操作した時刻は、ときどき、まとめて書く
+    pub fn flush_touched(&self) {
+        let ids: Vec<String> = self.touched.lock().drain().collect();
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut d = self.store.data.lock();
+            for s in d.sessions.iter_mut().filter(|s| ids.contains(&s.id)) {
+                s.last_active_at = now_ms();
+            }
+        }
+        self.store.save();
+    }
+
     /// 人（画面）からの入力：そのまま送る。人が文字を打ったら（端末の自動の応答・マウスの報告は除く）、そのセッションは「準備済み」とみなす。
+    #[allow(dead_code)]
     pub fn write(self: &Arc<Self>, id: &str, data: &str) -> bool {
         let kind = self.with_session(id, |s| {
             s.last_active_at = now_ms();
@@ -1096,7 +1132,11 @@ impl Hub {
     }
 
     // ---- エージェント（MCP）からの入力（安全の不変条件 1・11・13）
+    /// あわせて、改行・タブ以外の制御文字がある文も、送らない
     fn assert_no_permission_words(text: &str) -> Result<()> {
+        if let Some(c) = control_char_in(text) {
+            bail!("文の中に、制御文字（U+{:04X}）があります。改行・タブ以外の制御文字は、送れません", c as u32);
+        }
         let w = permission_words_in(text);
         if !w.is_empty() {
             bail!("文の中に、確認の画面に使われる語（「{}」）があります。本物の確認の画面と区別できないため、送れません。日本語などに言い換えてください（例：「権限の確認」）", slice_utf16(&w, 40));
@@ -1328,10 +1368,17 @@ impl Hub {
     }
 
     /// 終わるとき：すべて止めて、保存する
+    /// 止めてから、終わりを（3 秒まで）待ち、終わりの記録（app-quit）を書いてから保存する
     pub fn shutdown(&self) {
         self.mark_quitting();
-        let _ = self.store.save_now();
+        self.flush_touched();
         self.ptys.stop_all();
+        let t0 = Instant::now();
+        while !self.ptys.running_pids().is_empty() && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200)); // 終わりの知らせ（on_exit）が、記録を書く間
+        let _ = self.store.save_now();
     }
 }
 

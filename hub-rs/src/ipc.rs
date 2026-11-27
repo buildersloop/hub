@@ -122,7 +122,7 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             Value::Null
         }
         "session:key" => json!(hub.send_key(&s(a, 0)?, &s(a, 1)?, 1, By::Human)?),
-        "pty:write" => json!(hub.write(&s(a, 0)?, &opt_s(a, 1))),
+        "pty:write" => json!(hub.write_ordered(&s(a, 0)?, opt_s(a, 1))),
         "pty:resize" => {
             hub.ptys.resize(&s(a, 0)?, u16_of(a, 1), u16_of(a, 2));
             Value::Null
@@ -132,8 +132,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "pty:snapshot" => {
             let id = s(a, 0)?;
             hub.attach_one(&id, a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
-            let (text, end) = hub.ptys.snapshot(&id);
-            json!({ "text": text, "end": end })
+            let (text, end, gen) = hub.ptys.snapshot(&id);
+            json!({ "text": text, "end": end, "gen": gen })
         }
         // Rust 版：画面がいま描いている区画（ここにあるセッションだけ、出力を送る）
         "pty:attach" => {

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::pty::{child_env, clean_env, find_command, win_shell};
+use crate::pty::{child_env, clean_env, find_claude, win_shell};
 use crate::util::home_dir;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,7 +120,7 @@ impl ClaudeStatus {
             return f();
         }
         let env = child_env(clean_env());
-        let (prog, args): (PathBuf, Vec<String>) = match find_command("claude", &env) {
+        let (prog, args): (PathBuf, Vec<String>) = match find_claude(&env) {
             Some((exe, true)) => (exe, vec!["agents".into(), "--json".into()]),
             _ => (win_shell(), vec!["/d".into(), "/c".into(), "claude agents --json".into()]),
         };
