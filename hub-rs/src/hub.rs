@@ -289,16 +289,24 @@ impl Hub {
     fn norm(p: &str) -> String {
         resolve(p).trim_end_matches(['\\', '/']).to_lowercase()
     }
-    /// 実際の場所（ジャンクション・シンボリックリンクをたどった先）。まだ無いパスは、親の実際の場所＋名前。
-    fn real(p: &str) -> String {
+    /// 実際の場所（ジャンクション・シンボリックリンクをたどった先）。まだ無いパスは、実在するいちばん深い祖先をたどって、残りの部分をつなげる。
+    pub(crate) fn real(p: &str) -> String {
         let abs = resolve(p);
         if let Ok(r) = std::fs::canonicalize(&abs) {
             return strip_verbatim(&r);
         }
-        let pb = PathBuf::from(&abs);
-        if let (Some(parent), Some(name)) = (pb.parent(), pb.file_name()) {
-            if let Ok(r) = std::fs::canonicalize(parent) {
-                return Path::new(&strip_verbatim(&r)).join(name).to_string_lossy().to_string();
+        let mut cur = PathBuf::from(&abs);
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
+            tail.push(name);
+            let Some(parent) = cur.parent() else { break };
+            cur = parent.to_path_buf();
+            if let Ok(r) = std::fs::canonicalize(&cur) {
+                let mut base = PathBuf::from(strip_verbatim(&r));
+                for part in tail.into_iter().rev() {
+                    base.push(part);
+                }
+                return base.to_string_lossy().to_string();
             }
         }
         abs
@@ -344,8 +352,13 @@ impl Hub {
         if xb.len() <= 3 && xb.len() >= 2 && xb[1] == b':' {
             bail!("ドライブの直下は登録できません");
         }
-        // ネットワークドライブ（Z:\ など）は、実際の場所が \\server\share になる。共有の直下も、ドライブの直下と同じく断る
+        // 実際の場所が UNC（\\server\share\…）になる場合：
+        // ローカルのドライブからジャンクション等で UNC を指しているなら断る。ネットワークドライブ（Z:\ など）なら共有の直下だけ断る。
         if Self::is_unc_or_device(&real) {
+            let abs = resolve(raw);
+            if !is_remote_drive(&abs) {
+                bail!("ネットワークの共有・デバイスのパス（\\\\ で始まるもの）は登録できません");
+            }
             let parts = real.trim_start_matches(['\\', '/']).split(['\\', '/']).filter(|p| !p.is_empty()).count();
             if parts <= 2 {
                 bail!("ドライブの直下は登録できません");
@@ -357,6 +370,9 @@ impl Hub {
         }
         if in_or_eq(&x, &Self::key(&home_dir().join(".claude").to_string_lossy())) {
             bail!("~\\.claude（Claude Code の設定）は登録できません");
+        }
+        if in_or_eq(&x, &Self::key(&crate::claude_status::config_dir().to_string_lossy())) {
+            bail!("Claude Code の設定のフォルダ（CLAUDE_CONFIG_DIR）は登録できません");
         }
         let data = Self::key(&self.store.dir().to_string_lossy());
         if in_or_eq(&x, &data) || in_or_eq(&data, &x) {
@@ -419,8 +435,12 @@ impl Hub {
             bail!("custom には command が必要です");
         }
         if let Some(cwd) = a.cwd.as_deref().filter(|c| !c.is_empty()) {
-            if !Path::new(cwd).exists() {
+            let p = Path::new(cwd);
+            if !p.exists() {
                 bail!("作業フォルダが見つかりません：{cwd}");
+            }
+            if !p.is_dir() {
+                bail!("作業フォルダには、フォルダを指定してください");
             }
             self.assert_safe_folder(cwd)?;
             if by == By::Agent {
@@ -527,6 +547,9 @@ impl Hub {
                 "このセッションの作業フォルダが見つかりません：{}。フォルダを元の場所に戻すか、新しいセッションを作ってください（会話の記録は、作業フォルダごとに保存されるため、別のフォルダでは続きから再開できません）",
                 if s.cwd.is_empty() { "（なし）" } else { &s.cwd }
             );
+        }
+        if !Path::new(&s.cwd).is_dir() {
+            bail!("作業フォルダには、フォルダを指定してください");
         }
         // 停止の要求が出ていて、まだ終了していない：終わるのを待ってから、起動する
         if self.stop_req.lock().contains(id) && self.ptys.is_running(id) {
@@ -653,16 +676,21 @@ impl Hub {
     }
 
     /// Claude Code の会話の状態を取り直す（Hub が動かしている claude の会話を渡し、状態のファイルに無ければ、これまでの方法でも聞く）
+    /// cmd を通して起動したときは claude が子プロセスになるため、自身と子孫の pid も含める。
     pub fn refresh_status(&self, force: bool) {
-        let expected: Vec<(String, Option<u32>)> = {
+        let running: Vec<(String, Option<u32>)> = {
             let d = self.store.data.lock();
             d.sessions.iter().filter(|s| s.kind == "claude" && self.ptys.is_running(&s.id)).map(|s| (s.id.clone(), self.ptys.pid(&s.id))).collect()
         };
+        let root_pids: Vec<Option<u32>> = running.iter().map(|(_, p)| *p).collect();
+        let trees = crate::memory::process_trees(&root_pids);
+        let expected: Vec<(String, Vec<u32>)> = running.into_iter().zip(trees).map(|((id, _), pids)| (id, pids)).collect();
         self.status.refresh(force, &expected);
     }
     /// Claude Code が「この会話は、人の答えを待っている」と知らせているか
     pub fn is_waiting(&self, id: &str) -> bool {
-        self.status.waiting(id, self.ptys.pid(id))
+        let pids = self.ptys.pid(id).map(crate::memory::process_tree).unwrap_or_default();
+        self.status.waiting(id, &pids)
     }
 
     /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」（安全な側）
@@ -1054,11 +1082,15 @@ impl Hub {
         let hub = self.clone();
         let id = id.to_string();
         std::thread::spawn(move || {
-            // 文字を打った「あと」に、Claude Code 自身にも聞き始める（間の 600ms と重ねる）
-            let h2 = hub.clone();
-            let fresh = std::thread::spawn(move || h2.refresh_status(true));
             std::thread::sleep(Duration::from_millis(600));
-            let _ = fresh.join();
+            if !hub.ptys.is_running(&id) {
+                if let Some(f) = done {
+                    f(false);
+                }
+                return;
+            }
+            // 600ms 待ってから、Enter の直前の状態を取り直す（待っているあいだに出た確認を見落とさない）
+            hub.refresh_status(true);
             if !hub.ptys.is_running(&id) {
                 if let Some(f) = done {
                     f(false);
@@ -1498,7 +1530,7 @@ impl Hub {
         if crate::memory::descendant_count(pid) > base {
             return false;
         }
-        self.status.idle(id, Some(pid))
+        self.status.idle(id, &crate::memory::process_tree(pid))
     }
     /// 1 つの会話を休ませる（止める。終わりの理由は「休止」。連絡が来たら起こす）
     pub fn sleep_session(&self, id: &str, why: &str) {
@@ -1598,8 +1630,27 @@ fn remove_open(ui: &mut Map<String, Value>, id: &str) {
         a.retain(|x| x.as_str() != Some(id));
     }
 }
+/// そのパスのドライブがネットワークドライブ（DRIVE_REMOTE）か
+#[cfg(windows)]
+fn is_remote_drive(abs_path: &str) -> bool {
+    let b = abs_path.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return false;
+    }
+    let root: Vec<u16> = format!("{}:\\", b[0] as char).encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        const DRIVE_REMOTE: u32 = 4;
+        GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE
+    }
+}
+#[cfg(not(windows))]
+fn is_remote_drive(_abs_path: &str) -> bool {
+    false
+}
+
 /// canonicalize の「\\?\」を外す（JS の realpathSync.native と同じ形にする）
-fn strip_verbatim(p: &Path) -> String {
+pub(crate) fn strip_verbatim(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
@@ -1610,6 +1661,14 @@ fn strip_verbatim(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_hub() -> (Arc<Hub>, PathBuf) {
+        let d = std::env::temp_dir().join(format!("blh-hub-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let (store, _) = crate::store::Store::open(d.join("hub.json"), Some(d.clone())).unwrap();
+        let (hub, _rx) = Hub::new(store, Box::new(|_, _| {}));
+        (hub, d)
+    }
 
     #[test]
     fn safe_arg_paths() {
@@ -1625,5 +1684,40 @@ mod tests {
         assert!(Hub::is_unc_or_device("\\\\?\\C:\\x"));
         assert!(Hub::is_unc_or_device("//server/share"));
         assert!(!Hub::is_unc_or_device("C:\\x"));
+    }
+
+    #[test]
+    fn real_resolves_deep_nonexistent_path_from_ancestor() {
+        let d = std::env::temp_dir().join(format!("blh-real-{}", crate::util::random_hex(4)));
+        let sub = d.join("SubDir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let canon = strip_verbatim(&std::fs::canonicalize(&sub).unwrap());
+        // 実在する祖先（SubDir）より 3 段下のまだ無いパスを、大文字・小文字違いで渡しても、祖先を canonicalize してからつなげる
+        let probe = d.join("subdir").join("not-yet-1").join("not-yet-2").join("leaf.txt");
+        let got = Hub::real(&probe.to_string_lossy());
+        let expected = Path::new(&canon).join("not-yet-1").join("not-yet-2").join("leaf.txt").to_string_lossy().to_string();
+        assert_eq!(got, expected);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn create_session_rejects_file_as_cwd() {
+        let (hub, d) = test_hub();
+        let file = d.join("not-a-dir.txt");
+        std::fs::write(&file, "x").unwrap();
+        let biz = hub.store.data.lock().businesses[0].id.clone();
+        let err = hub
+            .create_session(
+                CreateArgs {
+                    business_id: biz,
+                    cwd: Some(file.to_string_lossy().to_string()),
+                    start: Some(false),
+                    ..Default::default()
+                },
+                By::Human,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("フォルダを指定してください"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

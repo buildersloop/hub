@@ -94,7 +94,33 @@ impl Hub {
         if !Hub::in_dirs(b, d) {
             bail!("登録されたフォルダの外です：{d}（dir_upsert で、先に登録する）");
         }
-        Ok(Path::new(d).join("CLAUDE.md"))
+        let f = Path::new(d).join("CLAUDE.md");
+        // CLAUDE.md 自体がシンボリックリンク・ジャンクションのとき、リンク先が登録フォルダの外なら断る
+        if let Ok(meta) = std::fs::symlink_metadata(&f) {
+            #[cfg(windows)]
+            let is_link = {
+                use std::os::windows::fs::MetadataExt;
+                meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+            };
+            #[cfg(not(windows))]
+            let is_link = meta.file_type().is_symlink();
+            if is_link {
+                let target = match std::fs::canonicalize(&f) {
+                    Ok(r) => crate::hub::strip_verbatim(&r),
+                    Err(_) => match std::fs::read_link(&f) {
+                        Ok(t) => {
+                            let joined = if t.is_absolute() { t } else { Path::new(d).join(t) };
+                            Hub::real(&joined.to_string_lossy())
+                        }
+                        Err(_) => bail!("CLAUDE.md のリンク先を確かめられません：{}", f.display()),
+                    },
+                };
+                if !Hub::in_dirs(b, &target) {
+                    bail!("CLAUDE.md のリンク先が登録されたフォルダの外です：{}", f.display());
+                }
+            }
+        }
+        Ok(f)
     }
     pub fn claude_md_list(&self, business: &str) -> Result<Value> {
         let b = self.biz(business)?;
@@ -182,7 +208,8 @@ impl Hub {
             bail!("CLAUDE.md が大きすぎます（200KB 超）");
         }
         let f = Self::claude_file(&b, dir)?; // 登録フォルダの外は、案としても受けない
-        let cur = std::fs::read_to_string(&f).unwrap_or_default();
+        // UTF-8 でない字があっても、空として扱わない
+        let cur = std::fs::read(&f).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let id = uuid::Uuid::new_v4().to_string();
         let by_s = if by == By::Human { "human" } else { "agent" };
         let rec = json!({ "id": id, "business": business, "dir": f.parent().map(|p| p.to_string_lossy().to_string()), "file": f.to_string_lossy(), "content": content, "reason": slice_utf16(reason, 300), "by": by_s, "at": now_ms() });
@@ -208,7 +235,8 @@ impl Hub {
     }
     pub fn claude_pending_get(&self, id: &str) -> Result<Value> {
         let p = self.store.data.lock().claude_pending.iter().find(|x| x["id"] == json!(id)).cloned().ok_or_else(|| anyhow!("変更案が見つかりません"))?;
-        let cur = p["file"].as_str().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        // UTF-8 でない字があっても、空として扱わない
+        let cur = p["file"].as_str().and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         let mut v = p;
         v["current"] = json!(cur);
         Ok(v)

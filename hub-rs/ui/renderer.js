@@ -311,14 +311,14 @@ function openNewSession() {
   const kind = el('select', {}, el('option', { value: 'claude', textContent: 'Claude Code（会話を保存・再開できる）' }), el('option', { value: 'shell', textContent: 'シェル（PowerShell）' }));
   const preset = el('select', {}, el('option', { value: '', textContent: '（なし）' }));
   const prompt = el('textarea', { placeholder: '最初の指示（任意）。外部への送信・公開は、指示の中でも、人の承認が要ります。' });
-  const refill = () => { const b = bizOf(biz.value); preset.replaceChildren(el('option', { value: '', textContent: '（なし）' }), ...(b.presets || []).map((p, i) => el('option', { value: i, textContent: p.name }))); };
+  const refill = () => { const b = bizOf(biz.value); preset.replaceChildren(el('option', { value: '', textContent: '（なし）' }), ...(b.presets || []).map((p, i) => el('option', { value: i, textContent: (p.by === 'agent' ? '🤖 ' : '') + p.name }))); };
   refill();
   biz.onchange = refill;
   preset.onchange = () => { const p = (bizOf(biz.value).presets || [])[preset.value]; if (p) { prompt.value = p.prompt; if (!name.value) name.value = p.name; } };
   modal([el('h3', { textContent: '新規セッション' }), el('label', { textContent: '事業' }), biz, el('label', { textContent: '名前' }), name, el('label', { textContent: '種類' }), kind,
     el('label', { textContent: 'プリセット' }), preset, el('label', { textContent: '最初の指示' }), prompt,
     el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: closeModal }),
-      el('button', { className: 'on', textContent: '作成して起動', onclick: async () => { closeModal(); await api('session:create', { businessId: biz.value, name: name.value || undefined, kind: kind.value, prompt: prompt.value || undefined }); } }))]);
+      el('button', { className: 'on', textContent: '作成して起動', onclick: async () => { const picked = preset.value !== '' ? (bizOf(biz.value).presets || [])[preset.value] : null; closeModal(); await api('session:create', { businessId: biz.value, name: name.value || undefined, kind: kind.value, prompt: prompt.value || undefined, preset: picked ? picked.name : undefined }); } }))]);
   name.focus();
 }
 async function openMcp() {

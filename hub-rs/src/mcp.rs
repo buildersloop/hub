@@ -111,7 +111,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         "session_send" => {
             let to = hub.resolve_ref(req(a, "id")?, sv(a, "from"))?;
             let body = sv(a, "text").unwrap_or("");
-            hub.refresh_status(false); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
+            hub.refresh_status(true); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
             let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag(sv(a, "from")), body) };
             let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body))?;
             if r.get("queued") == Some(&json!(true)) {
@@ -144,7 +144,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         "session_key" => {
             let id = hub.resolve_ref(req(a, "id")?, None)?.id;
             let key = req(a, "key")?;
-            hub.refresh_status(false);
+            hub.refresh_status(true);
             let times = a.get("times").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 10) as u32;
             hub.send_key(&id, key, times, By::Agent)?;
             text(format!("{key} を送りました"))
@@ -156,8 +156,11 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         }
         "work_release" => text(hub.release(sv(a, "owner"), sv(a, "claim_id"))),
         "session_interrupt" => {
-            let id = hub.resolve_ref(req(a, "id")?, None)?.id;
-            hub.interrupt(&id, sv(a, "how").unwrap_or("esc"))?;
+            let s = hub.resolve_ref(req(a, "id")?, None)?;
+            if s.kind != "claude" {
+                bail!("シェル・コマンドのセッションです。エージェントからは入力できません");
+            }
+            hub.interrupt(&s.id, sv(a, "how").unwrap_or("esc"))?;
             text("送信しました")
         }
         "session_resume" => {
@@ -317,14 +320,42 @@ pub fn handle_rpc(hub: &Arc<Hub>, msg: &Value) -> Option<Value> {
 
 /// MCP サーバーを起動する（127.0.0.1 だけで待つ）。要求ごとに、別の糸で処理する。
 pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
+    const MAX_INFLIGHT: usize = 32;
+    const MAX_BATCH: usize = 50;
     let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| anyhow!("MCP を起動できません（127.0.0.1:{port}）：{e}"))?;
     let server = Arc::new(server);
+    let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     hub.mcp_running.store(true, Ordering::SeqCst);
     std::thread::Builder::new().name("mcp".into()).spawn(move || {
         for mut rq in server.incoming_requests() {
+            // 同時に処理する要求は 32 まで（超えたら 503 を返す）
+            let acquired = loop {
+                let n = inflight.load(Ordering::SeqCst);
+                if n >= MAX_INFLIGHT {
+                    break false;
+                }
+                if inflight.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    break true;
+                }
+            };
+            if !acquired {
+                let resp = tiny_http::Response::from_string(json!({ "error": "too many requests" }).to_string())
+                    .with_status_code(503)
+                    .with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap());
+                let _ = rq.respond(resp);
+                continue;
+            }
             let hub = hub.clone();
             let token = token.clone();
+            let inflight_c = inflight.clone();
             std::thread::spawn(move || {
+                struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = Guard(inflight_c);
                 let header = |n: &'static str| rq.headers().iter().find(|h| h.field.equiv(n)).map(|h| h.value.as_str().to_string());
                 let (host, origin, auth) = (header("Host"), header("Origin"), header("Authorization"));
                 let method = rq.method().as_str().to_string();
@@ -347,6 +378,11 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                 };
                 let out = match &msg {
                     Value::Array(items) => {
+                        // JSON-RPC のバッチは 50 件まで（超えたら 400）
+                        if items.len() > MAX_BATCH {
+                            let _ = rq.respond(json_resp(400, json!({ "error": "batch too large" }).to_string()));
+                            return;
+                        }
                         let rs: Vec<Value> = items.iter().filter_map(|m| handle_rpc(&hub, m)).collect();
                         if rs.is_empty() {
                             None

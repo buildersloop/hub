@@ -65,6 +65,12 @@ fn main() {
     // データの置き場：版ごと（buildersloop-hub-v9）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
     let custom = std::env::var_os("BL_HUB_USERDATA").map(PathBuf::from);
     let data_dir = custom.clone().unwrap_or_else(|| app_data().join(format!("buildersloop-hub-{}", HUB_VERSION.to_lowercase())));
+    // 同じデータを、2 つの Hub が同時に使わない（版が違う Hub は、同時に動かせる）。前の版のデータのコピーより先に取る。
+    let lock_key = format!("{:x}", fxhash(&data_dir.to_string_lossy().to_lowercase()));
+    if !platform::single_instance(&lock_key) {
+        platform::message_box(&title, &format!("{title} は、すでに動いています。\n同じデータを使うため、同じ版は2つ同時には動かせません。\nタスクバーを確認するか、いったん閉じてから、開き直してください。"));
+        return;
+    }
     let hub_json = data_dir.join("hub.json");
     let mut first_run = false;
     let mut inherited_from = String::new();
@@ -78,12 +84,6 @@ fn main() {
                 Err(e) => inherit_error = format!("{from} からの引き継ぎに失敗しました：{e}"),
             }
         }
-    }
-    // 同じデータを、2 つの Hub が同時に使わない（版が違う Hub は、同時に動かせる）
-    let lock_key = format!("{:x}", fxhash(&data_dir.to_string_lossy().to_lowercase()));
-    if !platform::single_instance(&lock_key) {
-        platform::message_box(&title, &format!("{title} は、すでに動いています。\n同じデータを使うため、同じ版は2つ同時には動かせません。\nタスクバーを確認するか、いったん閉じてから、開き直してください。"));
-        return;
     }
     let (store, open_info) = match store::Store::open(hub_json, None) {
         Ok(x) => x,
@@ -180,7 +180,10 @@ fn main() {
                 .background_color(tauri::window::Color(0x1e, 0x1e, 0x1e, 0xff))
                 .data_directory(webview_dir.clone())
                 // 画面は、アプリの中のページだけ（外のページへ移らない）
-                .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+                .on_navigation(|url| {
+                    url.scheme() == "tauri"
+                        || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost") && url.port().is_none())
+                })
                 // 新しい窓は開かない（http／https のリンクは、外のブラウザで開く）
                 .on_new_window(|url, _features| {
                     platform::open_external(url.as_str());

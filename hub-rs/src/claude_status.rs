@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -151,14 +151,20 @@ impl ClaudeStatus {
         let rd = std::fs::read_dir(&self.dir).ok()?;
         let mut m = HashMap::new();
         let (mut files, mut with_status) = (0, 0);
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            files += 1;
-            let Ok(s) = std::fs::read_to_string(&p) else { continue };
-            let Ok(v) = serde_json::from_str::<Value>(&s) else { continue };
+        let mut retry: Vec<PathBuf> = Vec::new();
+        let mut ingest = |p: &Path, retry_list: Option<&mut Vec<PathBuf>>| {
+            let Ok(s) = std::fs::read_to_string(p) else {
+                if let Some(r) = retry_list {
+                    r.push(p.to_path_buf());
+                }
+                return;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&s) else {
+                if let Some(r) = retry_list {
+                    r.push(p.to_path_buf());
+                }
+                return;
+            };
             if v.get("status").is_some() {
                 with_status += 1;
             }
@@ -167,10 +173,25 @@ impl ClaudeStatus {
                 let start = v.get("procStart").and_then(|x| x.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| x.as_u64()));
                 match pid {
                     Some(pid) if process_matches(pid, start) => {}
-                    _ => continue, // 書いたプロセスが、もう動いていない（残ったファイル）
+                    _ => return, // 書いたプロセスが、もう動いていない（残ったファイル）
                 }
             }
             add_entry(&mut m, &v);
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            files += 1;
+            ingest(&p, Some(&mut retry));
+        }
+        // 書き込みの途中で読んだ可能性があるファイルは、20ms 置いて 1 回だけ読み直す
+        if !retry.is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+            for p in retry {
+                ingest(&p, None);
+            }
         }
         if files == 0 || with_status > 0 {
             Some(m)
@@ -197,6 +218,7 @@ impl ClaudeStatus {
             cmd.creation_flags(0x0800_0000);
         }
         let mut child = cmd.spawn().ok()?;
+        let pid = child.id();
         let mut out = child.stdout.take()?;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -204,7 +226,21 @@ impl ClaudeStatus {
             let ok = out.by_ref().take(2_000_000).read_to_string(&mut s).is_ok();
             let _ = tx.send(if ok { Some(s) } else { None });
         });
-        let r = rx.recv_timeout(self.timeout).ok().flatten();
+        let r = match rx.recv_timeout(self.timeout) {
+            Ok(v) => v,
+            Err(_) => {
+                // 時間切れのときは、子のプロセスごと止める（cmd 経由で起動した claude が残らないように）
+                let mut tk = Command::new(crate::pty::sys_tool("taskkill.exe"));
+                tk.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    tk.creation_flags(0x0800_0000);
+                }
+                let _ = tk.status();
+                None
+            }
+        };
         let _ = child.kill();
         let _ = child.wait();
         r
@@ -226,8 +262,8 @@ impl ClaudeStatus {
     }
 
     /// 一覧を取り直す。force：いまの情報を必ず取り直す（Enter の直前の見直し用）。
-    /// expected：Hub が動かしている claude の会話（ID と pid）。ファイルに見つからないものがあれば、`claude agents --json` も使う。
-    pub fn refresh(&self, force: bool, expected: &[(String, Option<u32>)]) {
+    /// expected：Hub が動かしている claude の会話（ID と、自身・子孫の pid の一覧）。ファイルに見つからないものがあれば、`claude agents --json` も使う。
+    pub fn refresh(&self, force: bool, expected: &[(String, Vec<u32>)]) {
         let _g = self.busy.lock();
         {
             let st = self.state.lock();
@@ -241,7 +277,11 @@ impl ClaudeStatus {
         }
         let files = self.read_files();
         let missing_ids = |m: &HashMap<String, Entry>| -> Vec<String> {
-            expected.iter().filter(|(id, pid)| !m.contains_key(id) && !pid.map(|p| m.values().any(|e| e.pid == Some(p))).unwrap_or(false)).map(|(id, _)| id.clone()).collect()
+            expected
+                .iter()
+                .filter(|(id, pids)| !m.contains_key(id) && !pids.iter().any(|p| m.values().any(|e| e.pid == Some(*p))))
+                .map(|(id, _)| id.clone())
+                .collect()
         };
         let m = match files {
             // ファイルに見つからない会話がある：これまでの方法でも聞き、合わせる（どちらかが「待っている」なら、待っている）。
@@ -268,8 +308,8 @@ impl ClaudeStatus {
     }
 
     /// true：Claude Code が「この会話は、人の答えを待っている」と知らせている（新しい情報のときだけ）。
-    /// 会話の ID で探し、無ければ pid で探す（/clear などで、会話の ID が変わったとき）。
-    pub fn waiting(&self, session_id: &str, pid: Option<u32>) -> bool {
+    /// 会話の ID で探し、無ければ pid（自身と子孫）で探す（/clear などで、会話の ID が変わったとき）。
+    pub fn waiting(&self, session_id: &str, pids: &[u32]) -> bool {
         let st = self.state.lock();
         let (Some(map), Some(at)) = (&st.map, st.at) else { return false };
         if at.elapsed() > self.max_age {
@@ -277,18 +317,24 @@ impl ClaudeStatus {
         }
         // 会話の ID と pid の、どちらかで「待っている」なら、待っている（安全な側）
         let by_id = map.get(session_id).map(|e| e.status == "waiting").unwrap_or(false);
-        let by_pid = pid.map(|p| map.values().any(|e| e.pid == Some(p) && e.status == "waiting")).unwrap_or(false);
+        let by_pid = !pids.is_empty() && map.values().any(|e| e.pid.map(|p| pids.contains(&p)).unwrap_or(false) && e.status == "waiting");
         by_id || by_pid
     }
 
     /// true：Claude Code が「この会話は何もしていない（idle）」と知らせている（新しい情報のときだけ。分からなければ false）
-    pub fn idle(&self, session_id: &str, pid: Option<u32>) -> bool {
+    pub fn idle(&self, session_id: &str, pids: &[u32]) -> bool {
         let st = self.state.lock();
         let (Some(map), Some(at)) = (&st.map, st.at) else { return false };
         if at.elapsed() > self.max_age {
             return false;
         }
-        let e = map.get(session_id).or_else(|| pid.and_then(|p| map.values().find(|e| e.pid == Some(p))));
+        let e = map.get(session_id).or_else(|| {
+            if pids.is_empty() {
+                None
+            } else {
+                map.values().find(|e| e.pid.map(|p| pids.contains(&p)).unwrap_or(false))
+            }
+        });
         e.map(|e| e.status == "idle").unwrap_or(false)
     }
 
@@ -330,12 +376,12 @@ mod tests {
         std::fs::write(d.join("1.key"), "x").unwrap();
         let cs = ClaudeStatus::with_runner(Some(d), || None);
         cs.refresh(true, &[]);
-        assert!(cs.waiting("s1", None));
-        assert!(!cs.waiting("s2", None));
-        assert!(!cs.waiting("nope", None));
+        assert!(cs.waiting("s1", &[]));
+        assert!(!cs.waiting("s2", &[]));
+        assert!(!cs.waiting("nope", &[]));
         assert_eq!(cs.status_of("s2"), "busy");
-        // 会話の ID が変わっても（/clear など）、pid で見つける
-        assert!(cs.waiting("changed-id", Some(1)));
+        // 会話の ID が変わっても（/clear など）、自身・子孫の pid で見つける
+        assert!(cs.waiting("changed-id", &[99, 1]));
     }
 
     #[test]
@@ -347,8 +393,8 @@ mod tests {
         std::fs::write(d.join("2.json"), format!(r#"{{"pid":{},"sessionId":"me","status":"waiting","procStart":"12345"}}"#, std::process::id())).unwrap();
         let cs = ClaudeStatus::with_dir(d);
         cs.refresh(true, &[]);
-        assert!(!cs.waiting("old", None));
-        assert!(!cs.waiting("me", None));
+        assert!(!cs.waiting("old", &[]));
+        assert!(!cs.waiting("me", &[]));
     }
 
     #[test]
@@ -356,18 +402,18 @@ mod tests {
         let d = tmp();
         std::fs::write(d.join("1.json"), r#"{"pid":1,"sessionId":"other","status":"idle"}"#).unwrap();
         let cs = ClaudeStatus::with_runner(Some(d), || Some(r#"[{"sessionId":"mine","status":"waiting"}]"#.into()));
-        cs.refresh(true, &[("mine".into(), None)]);
-        assert!(cs.waiting("mine", None), "ファイルに無い会話は、これまでの方法で聞く");
-        assert!(!cs.waiting("other", None));
+        cs.refresh(true, &[("mine".into(), vec![])]);
+        assert!(cs.waiting("mine", &[]), "ファイルに無い会話は、これまでの方法で聞く");
+        assert!(!cs.waiting("other", &[]));
     }
 
     #[test]
     fn falls_back_to_agents_command() {
         let cs = ClaudeStatus::with_runner(None, || Some(r#"[{"sessionId":"z","status":"waiting"}]"#.into()));
         cs.refresh(true, &[]);
-        assert!(cs.waiting("z", None));
+        assert!(cs.waiting("z", &[]));
         let none = ClaudeStatus::with_runner(None, || None);
         none.refresh(true, &[]);
-        assert!(!none.waiting("z", None));
+        assert!(!none.waiting("z", &[]));
     }
 }

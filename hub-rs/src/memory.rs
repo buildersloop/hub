@@ -88,6 +88,22 @@ fn tree(procs: &HashMap<u32, Proc>, root: u32, skip: &HashSet<u32>) -> Vec<u32> 
     out
 }
 
+/// そのプロセス自身と、その子孫の pid の一覧（cmd を通して起動した claude を見つけるため）
+pub fn process_tree(pid: u32) -> Vec<u32> {
+    let procs = processes();
+    tree(&procs, pid, &HashSet::new())
+}
+
+/// 複数のプロセスについて、それぞれ自身と子孫の pid の一覧を返す（スナップショットは 1 回だけ）
+pub fn process_trees(pids: &[Option<u32>]) -> Vec<Vec<u32>> {
+    if pids.iter().all(|p| p.is_none()) {
+        return vec![Vec::new(); pids.len()];
+    }
+    let procs = processes();
+    let empty = HashSet::new();
+    pids.iter().map(|p| p.map(|pid| tree(&procs, pid, &empty)).unwrap_or_default()).collect()
+}
+
 /// そのプロセスの子孫の数（端末の conhost は数えない）。休ませるかの判断に使う（裏で動くコマンド・サーバーがあれば増える）
 pub fn descendant_count(pid: u32) -> usize {
     let procs = processes();

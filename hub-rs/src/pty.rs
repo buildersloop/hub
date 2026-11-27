@@ -4,7 +4,7 @@
 //  - 出力の控えは、上限つき（BUF_MAX）。画面の状態は、端末の再現（vt100）でも持つ（確認の画面の検出を、2 つの方法で行う）。
 //  - claude.exe は、cmd を通さずに直接起動する（PATH に claude.cmd しか無いときだけ、cmd を通す）。セッションごとに cmd.exe が増えない。
 //  - claude と、その子のプロセスは、ジョブ（Job Object）にまとめる。止めるとき・Hub が落ちたときに、まとめて終わる。
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use parking_lot::{Mutex, RwLock};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
@@ -125,21 +125,21 @@ pub struct PtyManager {
 
 // 親の Claude Code のセッションが持つ環境変数を、子に渡さない（渡すと、子の会話の記録が保存されない）。設定用の変数（CLAUDE_CONFIG_DIR 等）は残す。
 pub fn is_session_env(k: &str) -> bool {
-    let k = k;
+    let k = k.to_ascii_uppercase();
     k.starts_with("CLAUDECODE")
         || k.starts_with("CLAUDE_PID")
         || ["CHILD", "SESSION", "MESSAGING", "ENTRYPOINT", "PARENT"].iter().any(|p| k.starts_with(&format!("CLAUDE_CODE_{p}")))
 }
 /// Hub が秘密の値を渡すための変数（BLH_…）。Hub 自身の環境にあるもの（Hub を、ほかの Hub の会話の中から起動したときなど）は、子に渡さない
 pub fn is_hub_secret_env(k: &str) -> bool {
-    k.starts_with("BLH_")
+    k.to_ascii_uppercase().starts_with("BLH_")
 }
 pub fn clean_env() -> Vec<(String, String)> {
     std::env::vars().filter(|(k, _)| !is_session_env(k) && !is_hub_secret_env(k)).collect()
 }
 /// 子のプロセスの起動は、作業フォルダの中身に左右されないようにする（コマンドは PATH から探す。PATH の相対の項目は外す）
 pub fn child_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
-    env.retain(|(k, _)| k != "NoDefaultCurrentDirectoryInExePath");
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath"));
     env.push(("NoDefaultCurrentDirectoryInExePath".into(), "1".into()));
     if let Some(pos) = env.iter().position(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
         let v = env[pos].1.clone();
@@ -215,6 +215,10 @@ pub fn resolve_npm_shim(cmd_path: &Path) -> Option<PathBuf> {
         let l = line.trim();
         let Some(rest) = l.strip_prefix("\"%dp0%\\") else { continue };
         let Some(end) = rest.find('"') else { continue };
+        // 閉じの " のあとが %* だけの行だけを使う（node.exe に別のスクリプトを渡す行などは使わない）
+        if rest[end + 1..].trim() != "%*" {
+            continue;
+        }
         let rel = &rest[..end];
         // claude.cmd のフォルダの中だけ（..・絶対パス・ドライブ・変数は使わない）
         let abs = rel.contains(':') || rel.starts_with('\\') || rel.starts_with('/');
@@ -282,6 +286,7 @@ fn terminal_replies(tail: &mut Vec<u8>, chunk: &[u8], row: u16, col: u16) -> Str
     let tl = buf.len();
     buf.extend_from_slice(chunk);
     let mut out = String::new();
+    let mut count = 0usize;
     let mut i = 0;
     while i < buf.len() {
         if buf[i] == 0x1b && buf.get(i + 1) == Some(&b'[') {
@@ -295,10 +300,11 @@ fn terminal_replies(tail: &mut Vec<u8>, chunk: &[u8], row: u16, col: u16) -> Str
             } else {
                 (1, None)
             };
-            // 新しく読んだ分で終わる問い合わせだけに答える（前の読み取りで答えたものに、二度答えない）
+            // 新しく読んだ分で終わる問い合わせだけに答える（前の読み取りで答えたものに、二度答えない）。1 回の読み取りで返す答えは 8 個まで
             if let Some(r) = reply {
-                if i + len > tl {
+                if i + len > tl && count < 8 {
                     out.push_str(&r);
+                    count += 1;
                 }
             }
             i += len;
@@ -409,17 +415,20 @@ impl PtyManager {
         if self.is_running(&sess.id) {
             return Ok(());
         }
+        let cwd = PathBuf::from(&sess.cwd);
+        if sess.cwd.is_empty() || !cwd.is_dir() {
+            bail!("作業フォルダには、フォルダを指定してください：{}", if sess.cwd.is_empty() { "（なし）" } else { &sess.cwd });
+        }
         let mut env = child_env(clean_env());
-        env.retain(|(k, _)| !["TERM", "COLORTERM", "BL_HUB_SESSION"].contains(&k.as_str()));
+        env.retain(|(k, _)| !["TERM", "COLORTERM", "BL_HUB_SESSION"].iter().any(|x| k.eq_ignore_ascii_case(x)));
         env.push(("TERM".into(), "xterm-256color".into()));
         env.push(("COLORTERM".into(), "truecolor".into()));
         for (k, v) in opts.extra_env {
-            env.retain(|(x, _)| x != &k);
+            env.retain(|(x, _)| !x.eq_ignore_ascii_case(&k));
             env.push((k, v));
         }
         env.push(("BL_HUB_SESSION".into(), sess.id.clone()));
         let (prog, args) = Self::command_for(sess, &opts.claude_args, &env)?;
-        let cwd = if Path::new(&sess.cwd).is_dir() { PathBuf::from(&sess.cwd) } else { crate::util::home_dir() };
 
         let (cols, rows) = (opts.cols.max(2), opts.rows.max(2));
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })?;
@@ -720,9 +729,20 @@ mod tests {
         for k in ["CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_PARENT_X"] {
             assert!(is_session_env(k), "{k}");
         }
-        for k in ["CLAUDE_CONFIG_DIR", "PATH", "CLAUDE_CODE_USE_BEDROCK"] {
+        // 大文字・小文字を区別せずに除く（Windows の決まり）
+        for k in ["claudecode", "Claude_Pid", "claude_code_session_id", "CLAUDE_CODE_child_session"] {
+            assert!(is_session_env(k), "{k}");
+        }
+        for k in ["BLH_TOKEN", "blh_token", "Blh_Secret"] {
+            assert!(is_hub_secret_env(k), "{k}");
+        }
+        for k in ["CLAUDE_CONFIG_DIR", "claude_config_dir", "PATH", "CLAUDE_CODE_USE_BEDROCK"] {
             assert!(!is_session_env(k), "{k}");
         }
+        let env = child_env(vec![("nodefaultcurrentdirectoryinexepath".into(), "0".into())]);
+        let hits: Vec<_> = env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath")).collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "1");
     }
 
     #[test]
@@ -788,6 +808,10 @@ mod tests {
         assert_eq!(terminal_replies(&mut tail, b"x\x1b[", 0, 0), "");
         assert_eq!(terminal_replies(&mut tail, b"6n", 4, 9), "\x1b[5;10R");
         assert_eq!(terminal_replies(&mut tail, b"\x1b[c\x1b[0c\x1b[31m", 0, 0), "\x1b[?1;2c\x1b[?1;2c");
+        // 1 回の読み取りで返す答えは 8 個まで
+        let mut tail2 = Vec::new();
+        let many = "\x1b[6n".repeat(12);
+        assert_eq!(terminal_replies(&mut tail2, many.as_bytes(), 0, 0), "\x1b[1;1R".repeat(8));
     }
 
     #[test]
@@ -801,6 +825,29 @@ mod tests {
         // フォルダの外を指すものは使わない
         std::fs::write(d.join("evil.cmd"), "\"%dp0%\\..\\x.exe\" %*\r\n").unwrap();
         assert_eq!(resolve_npm_shim(&d.join("evil.cmd")), None);
+        // node.exe に別のスクリプトを渡す行は使わない（閉じの " のあとが %* だけの行だけ）
+        std::fs::write(d.join("node.exe"), b"").unwrap();
+        std::fs::write(d.join("node-shim.cmd"), "\"%dp0%\\node.exe\" \"%dp0%\\cli.js\" %*\r\n").unwrap();
+        assert_eq!(resolve_npm_shim(&d.join("node-shim.cmd")), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn start_rejects_file_as_cwd() {
+        let d = std::env::temp_dir().join(format!("blh-pty-cwd-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("file.txt");
+        std::fs::write(&f, "x").unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let m = PtyManager::new(tx);
+        let sess: Session = serde_json::from_value(serde_json::json!({
+            "id": "11111111-2222-4333-8444-555555555555",
+            "kind": "shell",
+            "cwd": f.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(m.start(&sess, StartOpts { cols: 80, rows: 24, claude_args: vec![], extra_env: vec![] }).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
