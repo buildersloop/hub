@@ -165,7 +165,11 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "business:claudeList" => hub.claude_md_list(&s(a, 0)?)?,
         "business:claudeGet" => hub.claude_md_get(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
-        "business:claudeSet" => hub.claude_md_set(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()), &opt_s(a, 2))?,
+        "business:claudeSet" => {
+            // 中身が無い（届いていない）ときは、空で上書きしない（JS 版と同じく断る）
+            let content = a.get(2).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("content が必要です"))?;
+            hub.claude_md_set(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()), content)?
+        }
         "business:claudeTemplate" => json!(hub.claude_md_template(&s(a, 0)?)?),
         "business:claudeBackups" => hub.claude_md_backups(&s(a, 0)?),
         "business:pendingGet" => hub.claude_pending_get(&s(a, 0)?)?,

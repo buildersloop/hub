@@ -116,7 +116,9 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body))?;
             if r.get("queued") == Some(&json!(true)) {
                 let n = r["count"].as_u64().unwrap_or(0);
-                if r["why"] == json!("stopped") {
+                if r["woke"] == json!(true) {
+                    text(format!("「{}」は休止中でした。起こしています。送信を預かりました（{n} 件目）。起きて、入力を受けられるようになったら、自動で渡します。", to.name))
+                } else if r["why"] == json!("stopped") {
                     text(format!("「{}」は停止中です。送信を預かりました（{n} 件目）。相手が起動したときに、自動で渡します。急ぐときは、人に「{}」の再開を頼んでください。", to.name, to.name))
                 } else {
                     text(format!("「{}」は起動の途中です（または、先に預かった送信があります）。送信を預かりました（{n} 件目）。入力を受けられるようになったら、順に渡します。", to.name))

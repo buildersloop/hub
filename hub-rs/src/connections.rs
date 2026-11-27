@@ -134,6 +134,10 @@ impl Hub {
             bail!("type は http か stdio");
         }
         let id = i.get("id").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // 接続の id は UUID の形だけ（秘密の値を渡す変数の名前に使うため。ほかの変数と重ならないように）
+        if uuid::Uuid::parse_str(&id).is_err() {
+            bail!("接続の id が正しくありません");
+        }
         let mut c = json!({ "id": id, "name": name, "catalogId": i.get("catalogId").and_then(|v| v.as_str()).map(|s| s.chars().take(40).collect::<String>()), "type": ty, "secretNames": [], "plainEnv": {} });
         if self.conns().iter().any(|x| x["name"] == json!(name) && x["id"] != json!(id)) {
             bail!("「{name}」は、すでにあります");
@@ -374,6 +378,58 @@ mod tests {
         assert_eq!(decrypt(&e).as_deref(), Some("秘密の値 123"));
         assert_eq!(decrypt("dpapi1:AAAA"), None);
         assert_eq!(decrypt("v10-electron-value"), None);
+    }
+
+    fn test_hub() -> std::sync::Arc<Hub> {
+        let d = std::env::temp_dir().join(format!("blh-conn-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let (store, _) = crate::store::Store::open(d.join("hub.json"), Some(d.clone())).unwrap();
+        let (hub, _rx) = Hub::new(store, Box::new(|_, _| {}));
+        hub
+    }
+
+    #[test]
+    fn secrets_never_leave_except_as_env_of_the_session() {
+        if !can_encrypt() {
+            return;
+        }
+        let hub = test_hub();
+        let secret = "ghp_THIS-IS-A-TEST-SECRET-123";
+        let mut i = Map::new();
+        i.insert("name".into(), json!("github"));
+        i.insert("type".into(), json!("stdio"));
+        i.insert("command".into(), json!("cmd"));
+        i.insert("args".into(), json!(["/c", "npx", "-y", "x"]));
+        i.insert("secretNames".into(), json!(["GITHUB_TOKEN"]));
+        i.insert("secrets".into(), json!({ "GITHUB_TOKEN": secret }));
+        let c = hub.conn_upsert(&i).unwrap();
+        // 画面に返す形・一覧・保存したデータに、値は出ない（暗号化した形だけ）
+        assert!(!c.to_string().contains(secret));
+        assert!(!hub.conn_list().to_string().contains(secret));
+        assert_eq!(c["secretSet"], json!(["GITHUB_TOKEN"]));
+        hub.store.save_now().unwrap();
+        assert!(!std::fs::read_to_string(&hub.store.file).unwrap().contains(secret));
+        // 起動用：設定ファイルに書く中身には ${変数名} だけ、値は環境変数だけ
+        let sid = hub.store.data.lock().sessions.first().map(|s| s.id.clone());
+        if let Some(sid) = sid {
+            hub.conn_set_session(&sid, &[c["id"].as_str().unwrap().to_string()]).unwrap();
+            let b = hub.conn_build(&sid);
+            assert!(!Value::Object(b.servers.clone()).to_string().contains(secret));
+            assert!(b.env.iter().any(|(_, v)| v == secret));
+        }
+        // 名前の決まり：Hub 自身の名前は使えない
+        let mut bad = i.clone();
+        bad.insert("name".into(), json!("buildersloop-hub"));
+        assert!(hub.conn_upsert(&bad).is_err());
+    }
+
+    #[test]
+    fn mcp_never_touches_connections() {
+        // 不変条件 8：MCP のツールから、接続の読み取りも変更もさせない
+        let src = include_str!("mcp.rs");
+        let code: String = src.split("#[cfg(test)]").next().unwrap_or(src).to_string();
+        assert!(!code.contains("conn_"), "mcp.rs から接続の関数を呼ばない");
+        assert!(!code.contains("mcpSecrets") && !code.contains("mcpConnections"));
     }
 
     #[test]

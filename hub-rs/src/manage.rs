@@ -137,7 +137,9 @@ impl Hub {
         if meta.len() > 200 * 1024 {
             bail!("CLAUDE.md が大きすぎます（200KB 超）");
         }
-        Ok(json!({ "file": f.to_string_lossy(), "exists": true, "content": std::fs::read_to_string(&f).unwrap_or_default() }))
+        // UTF-8 でない字があっても、空として返さない（気づかずに空で上書きしないように）
+        let bytes = std::fs::read(&f)?;
+        Ok(json!({ "file": f.to_string_lossy(), "exists": true, "content": String::from_utf8_lossy(&bytes) }))
     }
     fn backup_dir(&self) -> PathBuf {
         let d = self.store.dir().join("claudemd-backups");

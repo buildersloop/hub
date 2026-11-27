@@ -357,7 +357,8 @@ async function openLight() {
   modal([el('h3', { textContent: '軽さ：メモリの使い方と、軽くする設定' }),
     el('p', { textContent: `Hub 自身（画面を含む）：${MEM.hub} MB ／ 全体：${MEM.total} MB。claude は、1 つで 500MB ほど使います（会話が長いほど大きい）。動いていない会話を休ませるのが、いちばん効きます。` }),
     el('table', { style: 'width:100%;border-collapse:collapse;font-size:13px' }, el('tr', {}, el('th', { textContent: 'セッション', style: 'text-align:left' }), el('th', { textContent: 'メモリ' }), el('th', { textContent: 'MCP' }), el('th', {})), ...rows),
-    el('label', {}, '休ませる：', mins, ' 分、動きが無い会話を止める（0＝しない。画面に開いている会話・確認の画面が出ている会話・作業中の会話は止めない。仲間から連絡が来たら起こす）'),
+    el('label', {}, '休ませる：', mins, ' 分、動きが無い会話を止める（0＝しない。画面に開いている会話・確認の画面が出ている会話・作業中の会話・裏でコマンドやサーバーを動かしている会話は止めない。仲間から連絡が来たら起こす。Hub を開き直したあとは起こさない）'),
+    el('p', { textContent: '※ 裏のサブエージェントや、待ち合わせ（あとで起きる約束）は見分けられません。そうした使い方をする会話があるときは、分数を長めにするか、0（しない）にしてください。', style: 'color:#d7ba7d;font-size:12px' }),
     el('label', {}, low, ' 省メモリの設定（使い終わったメモリを、すぐ返す。少しだけ効く。次の起動から）'),
     el('div', { className: 'btns' }, el('button', { textContent: '閉じる', onclick: closeModal }),
       el('button', { className: 'on', textContent: '保存', onclick: async () => { const v = await api('settings:light', { sleepIdleMin: Number(mins.value) || 0, lowMemory: low.checked }); S.settings = { ...S.settings, ...v }; closeModal(); toast('保存しました'); } }))]);

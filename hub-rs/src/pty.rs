@@ -130,8 +130,12 @@ pub fn is_session_env(k: &str) -> bool {
         || k.starts_with("CLAUDE_PID")
         || ["CHILD", "SESSION", "MESSAGING", "ENTRYPOINT", "PARENT"].iter().any(|p| k.starts_with(&format!("CLAUDE_CODE_{p}")))
 }
+/// Hub が秘密の値を渡すための変数（BLH_…）。Hub 自身の環境にあるもの（Hub を、ほかの Hub の会話の中から起動したときなど）は、子に渡さない
+pub fn is_hub_secret_env(k: &str) -> bool {
+    k.starts_with("BLH_")
+}
 pub fn clean_env() -> Vec<(String, String)> {
-    std::env::vars().filter(|(k, _)| !is_session_env(k)).collect()
+    std::env::vars().filter(|(k, _)| !is_session_env(k) && !is_hub_secret_env(k)).collect()
 }
 /// 子のプロセスの起動は、作業フォルダの中身に左右されないようにする（コマンドは PATH から探す。PATH の相対の項目は外す）
 pub fn child_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {

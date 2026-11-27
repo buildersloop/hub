@@ -19,13 +19,17 @@ const txt = (r) => (r.content || []).filter((c) => c.type === 'text').map((c) =>
 // 試験用のウェブページ
 const page = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  if (req.url.startsWith('/popguard-child')) {   // ポップアップの中でも、守りが効くか：権限の要求・http／https 以外への移動・さらに開く窓
+  if (req.url.startsWith('/popguard-open')) {   // ポップアップの中から、さらに窓を開く（窓にせず、タブか元のタブで開くこと）
+    return res.end('<!doctype html><title>子2</title><body><script>setTimeout(() => window.open("/next?from=popup"), 300);</script>子2</body>');
+  }
+  if (req.url.startsWith('/popguard-child')) {   // ポップアップの中でも、守りが効くか：権限の要求・http／https 以外への移動
     return res.end('<!doctype html><title>子</title><body><script>const say = (m) => window.opener.postMessage(m, "*");' +
       'Notification.requestPermission().then((p) => { say("PERM:" + p); try { location.href = "file:///C:/Windows/win.ini"; } catch (e) {}' +
-      ' setTimeout(() => { say("PROTO:" + location.protocol); window.open("/next?from=popup"); }, 800); });</script>子</body>');
+      ' setTimeout(() => { say("PROTO:" + location.protocol); }, 800); });</script>子</body>');
   }
   if (req.url.startsWith('/popguard')) {
-    return res.end('<!doctype html><title>ポップアップの守り</title><body><button id="open" onclick="window.open(\'/popguard-child\',\'g\',\'width=500,height=600\')">子を開く</button><div id="out"></div>' +
+    return res.end('<!doctype html><title>ポップアップの守り</title><body><button id="open" onclick="window.open(\'/popguard-child\',\'g\',\'width=500,height=600\')">子を開く</button>' +
+      '<button id="open2" onclick="window.open(\'/popguard-open\',\'g2\',\'width=500,height=600\')">子から窓を開く</button><div id="out"></div>' +
       '<script>window.addEventListener("message", (e) => { document.getElementById("out").textContent += String(e.data) + " "; });</script></body>');
   }
   if (req.url.startsWith('/popup')) {   // 認証のポップアップ：元のページへ結果を返して、閉じる（「Google でログイン」の流れの再現）
@@ -220,6 +224,9 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
   for (let i = 0; i < 30 && !gText.includes('PROTO:'); i++) { await sleep(300); gText = txt(await call('browser_eval', { code: "document.getElementById('out').textContent", tab: gTab })); }
   check('ポップアップの中の権限の要求も、断られる', /PERM:denied/.test(gText), gText);
   check('ポップアップの中から、http／https 以外へは移れない', /PROTO:http:/.test(gText), gText);
+  // 2 つ目の子：さらに開く窓（V8 は元のタブを移し、V9 は新しいタブで開く。どちらも、窓は増えない）
+  const gref2 = Number((txt(await call('browser_snapshot', { tab: gTab })).match(/\[(\d+)\] button.*子から窓を開く/) || [])[1]);
+  await call('browser_click', { ref: gref2, tab: gTab });
   let popTabs = '';
   for (let i = 0; i < 15 && !popTabs.includes('from=popup'); i++) { await sleep(300); popTabs = txt(await call('browser_tabs')); }
   check('ポップアップの中から開く窓は、窓にせず、タブで開く', popTabs.includes('from=popup'), popTabs.slice(0, 200));

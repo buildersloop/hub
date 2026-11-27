@@ -421,7 +421,8 @@ impl Browser {
 
     pub fn open_tab(self: &Arc<Self>, url: &str, business: &str) -> Result<String> {
         let url = if url.is_empty() { "about:blank" } else { url };
-        if !is_allowed_url(url) {
+        // 空のタブ（画面の「＋」）は開ける。それ以外は http／https だけ
+        if !is_allowed_url(url) && url != "about:blank" {
             bail!("http／https の URL のみ開けます");
         }
         let id = uuid::Uuid::new_v4().to_string();

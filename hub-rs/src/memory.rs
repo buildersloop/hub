@@ -88,6 +88,16 @@ fn tree(procs: &HashMap<u32, Proc>, root: u32, skip: &HashSet<u32>) -> Vec<u32> 
     out
 }
 
+/// そのプロセスの子孫の数（端末の conhost は数えない）。休ませるかの判断に使う（裏で動くコマンド・サーバーがあれば増える）
+pub fn descendant_count(pid: u32) -> usize {
+    let procs = processes();
+    tree(&procs, pid, &HashSet::new())
+        .into_iter()
+        .filter(|p| *p != pid)
+        .filter(|p| procs.get(p).map(|x| !x.name.eq_ignore_ascii_case("conhost.exe") && !x.name.eq_ignore_ascii_case("OpenConsole.exe")).unwrap_or(false))
+        .count()
+}
+
 const MB: f64 = 1024.0 * 1024.0;
 
 pub fn report(hub: &Hub) -> Value {

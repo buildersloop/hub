@@ -64,6 +64,10 @@ pub struct Hub {
     sleep_req: Mutex<HashSet<String>>,
     /// 人が最後に打鍵した時刻（休ませるかの判断に使う）
     last_input: Mutex<HashMap<String, i64>>,
+    /// いまの Hub の起動の中で休ませたセッション（連絡で起こしてよいのは、ここにあるものだけ）
+    slept_now: Mutex<HashSet<String>>,
+    /// 準備ができた時点の、子のプロセスの数（休ませるかの判断に使う）
+    baseline_kids: Mutex<HashMap<String, usize>>,
     quitting: AtomicBool,
     /// 画面が描いているセッション（出力を画面へ送るのは、ここにあるものだけ）と、その頼みの番号
     attached: RwLock<HashMap<String, u64>>,
@@ -118,6 +122,8 @@ impl Hub {
             stop_req: Mutex::new(HashSet::new()),
             sleep_req: Mutex::new(HashSet::new()),
             last_input: Mutex::new(HashMap::new()),
+            slept_now: Mutex::new(HashSet::new()),
+            baseline_kids: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
             attached: RwLock::new(HashMap::new()),
             emit,
@@ -337,6 +343,13 @@ impl Hub {
         let xb = x.as_bytes();
         if xb.len() <= 3 && xb.len() >= 2 && xb[1] == b':' {
             bail!("ドライブの直下は登録できません");
+        }
+        // ネットワークドライブ（Z:\ など）は、実際の場所が \\server\share になる。共有の直下も、ドライブの直下と同じく断る
+        if Self::is_unc_or_device(&real) {
+            let parts = real.trim_start_matches(['\\', '/']).split(['\\', '/']).filter(|p| !p.is_empty()).count();
+            if parts <= 2 {
+                bail!("ドライブの直下は登録できません");
+            }
         }
         let home = Self::key(&home_dir().to_string_lossy());
         if in_or_eq(&home, &x) {
@@ -560,7 +573,9 @@ impl Hub {
         let mut extra_env: Vec<(String, String)> = Vec::new();
         if s.kind == "claude" {
             let mut servers = Map::new();
-            if mcp_override && self.mcp_running.load(Ordering::SeqCst) {
+            // 「Hub の MCP だけ」で起動するときは、Hub 自身の MCP を必ず渡す（MCP が何も無い会話にしない）
+            let hub_only = s.extra.get("mcpMode").and_then(|v| v.as_str()) == Some("hub-only");
+            if (mcp_override || hub_only) && self.mcp_running.load(Ordering::SeqCst) {
                 extra_env.push(("BLH_HUB_TOKEN".into(), token));
                 servers.insert(
                     "buildersloop-hub".into(),
@@ -590,9 +605,15 @@ impl Hub {
                             id_args.extend(["--mcp-config".to_string(), fs]);
                         } else {
                             warn("MCP の設定");
+                            extra_env.retain(|(k, _)| !k.starts_with("BLH_")); // 設定を渡せないなら、秘密の値も渡さない
                         }
                     }
-                    Err(e) => self.audit("Hub", "mcp-config", &format!("接続の設定を渡せませんでした：{e}")),
+                    Err(e) => {
+                        let m = format!("「{}」に MCP の設定を渡せませんでした（設定のファイルを書けません：{e}）", clean_label(&s.name, 80));
+                        self.audit("Hub", "mcp-config", &m);
+                        (self.emit)("ui:notice", json!([m]));
+                        extra_env.retain(|(k, _)| !k.starts_with("BLH_"));
+                    }
                 }
             }
             // 軽くする（人が画面で選んだときだけ）：
@@ -684,6 +705,15 @@ impl Hub {
     fn mark_ready(self: &Arc<Self>, id: &str) {
         if !self.ready.lock().insert(id.to_string()) {
             return;
+        }
+        // 準備ができた時点の子のプロセスの数（MCP のサーバーなど）。これより増えていたら、裏で何か動いているので、休ませない
+        if let Some(pid) = self.ptys.pid(id) {
+            let hub = self.clone();
+            let id2 = id.to_string();
+            std::thread::spawn(move || {
+                let n = crate::memory::descendant_count(pid);
+                hub.baseline_kids.lock().insert(id2, n);
+            });
         }
         let has = self.session(id).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
         if has {
@@ -1268,14 +1298,16 @@ impl Hub {
             if !enter {
                 bail!("「{}」は、{}です。enter:false（打つだけ）の送信は、預かれません", clean_label(&s.name, 80), if running { "起動の途中" } else { "停止中" });
             }
-            let r = self.queue(id, text, if running { "starting" } else { "stopped" })?;
+            let mut r = self.queue(id, text, if running { "starting" } else { "stopped" })?;
             if running {
                 self.deliver_inbox(id);
-            } else if Self::was_slept(&s) {
-                // Hub が休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）
+            } else if self.slept_in_this_run(&s) {
+                // いまの Hub の起動の中で休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）。
+                // Hub を開き直す前に休ませた会話は、起こさない（起動時に前回のセッションを自動で動かさない：不変条件 4）
                 self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
-                if let Err(e) = self.start_session(id, By::System) {
-                    self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80)));
+                match self.start_session(id, By::System) {
+                    Ok(_) => r["woke"] = json!(true),
+                    Err(e) => self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80))),
                 }
             }
             return Ok(r);
@@ -1435,6 +1467,10 @@ impl Hub {
     pub fn was_slept(s: &Session) -> bool {
         s.last_exit.as_ref().and_then(|e| e.get("reason")).and_then(|r| r.as_str()) == Some("slept")
     }
+    /// いまの Hub の起動の中で、Hub が休ませた会話か（連絡で起こしてよいのは、これだけ）
+    pub fn slept_in_this_run(&self, s: &Session) -> bool {
+        Self::was_slept(s) && self.slept_now.lock().contains(&s.id)
+    }
     /// 休ませてよいか：claude の会話で、入力を受けられる状態・Claude Code 自身が「idle（何もしていない）」・画面に開いていない・
     /// 預かりが無い・渡している最中でない・出力も人の打鍵も idle_ms より前。どれか分からなければ、休ませない（安全な側）。
     fn can_sleep(&self, s: &Session, idle_ms: i64) -> bool {
@@ -1455,10 +1491,21 @@ impl Hub {
         if self.prompt_visible(id) {
             return false;
         }
-        self.status.idle(id, self.ptys.pid(id))
+        // 裏で動くもの（run_in_background のコマンド・開発用のサーバーなど）が増えていれば、休ませない。
+        // 準備のときの数が分からなければ、休ませない（安全な側）。裏のサブエージェント・待ち合わせ（プロセスが増えないもの）は見分けられない
+        let Some(pid) = self.ptys.pid(id) else { return false };
+        let Some(base) = self.baseline_kids.lock().get(id).copied() else { return false };
+        if crate::memory::descendant_count(pid) > base {
+            return false;
+        }
+        self.status.idle(id, Some(pid))
     }
     /// 1 つの会話を休ませる（止める。終わりの理由は「休止」。連絡が来たら起こす）
     pub fn sleep_session(&self, id: &str, why: &str) {
+        if !self.ptys.is_running(id) {
+            return; // 止まっているものは、何もしない（次の終わりを「休止」と記録しないように）
+        }
+        self.slept_now.lock().insert(id.to_string());
         let name = self.session(id).map(|s| clean_label(&s.name, 80)).unwrap_or_default();
         self.sleep_req.lock().insert(id.to_string());
         self.stop_req.lock().insert(id.to_string());
