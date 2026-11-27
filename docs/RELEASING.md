@@ -21,6 +21,14 @@
 5. **リリース**：GitHub のタグ（`v9.0.0`）とリリースを作り、CHANGELOG の該当の節を本文にする。**リリースの作成・公開は、持ち主の名指しの承認のあと。**
 6. **入れ替え**：持ち主が行う。動いているセッションが終わってから、新しい版を起動する。
 
+## Rust 版（V9 以降）のビルド
+V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/main.rs` の `HUB_VERSION`・`VER_N`、版の番号は `hub-rs/Cargo.toml` と `hub-rs/tauri.conf.json` の `version`。
+1. リポジトリの直下で `npm install`（画面の xterm を `node_modules` から写すため）。
+2. `cd hub-rs` → `cargo test`（単体）→ `cargo build --release`。できるのは `hub-rs\target\release\buildersloop-hub-v9.exe`（exe 1 つ。WebView2 は Windows のものを使う）。
+   - **配る exe は、`--features test-hooks` を付けずに作る**（付けると、試験用のしかけ〔画面で JavaScript を動かす〕が入る。付けた版は、計測などの手元の試験だけに使う）。
+3. 通しの試験：`E2E_EXE=<exe のパス> node test/e2e.js`（V8 と同じ試験を、Rust の exe に流す）。
+4. 版ごとのフォルダ（例：`<出力先>\V9\`）に exe を写す。起動中の exe は上書きできない。
+
 ## 入れ替えのしくみ
 - 新しい版を初めて起動すると、直前の版（無ければ、それより前の版・版のない旧版）の `hub.json` をコピーする。元のデータは変えない。
 - 合言葉（トークン）とポートは、新しい版のものに作り直す。新しい版で起動・再開したセッションには、新しい版の MCP が渡る。

@@ -61,6 +61,16 @@ npm start
 
 exe にまとめる方法は [docs/RELEASING.md](docs/RELEASING.md)。
 
+### Rust 版（V9）
+V9 は、Hub を Rust（Tauri 2）で作り直した版です（`hub-rs/`）。画面・MCP のツール・データの形は V8 と同じで、軽く、多くのセッションを同時に動かしても重くなりにくくしました。上の「軽さ」で、メモリの表示と、軽くする設定（動きの無い会話を休ませる・Hub の MCP だけで起動する・省メモリ）を選べます。設計と測った結果は [docs/rust-v9.md](docs/rust-v9.md)。
+```
+npm install            # 画面の部品（xterm）を、ここから写す
+cd hub-rs
+cargo test
+cargo build --release  # target\release\buildersloop-hub-v9.exe
+```
+必要なもの：上に加えて [Rust](https://www.rust-lang.org/)（stable・MSVC）と、WebView2 ランタイム（Windows 10・11 には入っています）。
+
 ## いまの限界
 - **Windows のユーザー名に、日本語や空白が入っている PC** では、Hub のデータのパスを、Claude Code に引数で渡せません。このとき、各セッションに自己紹介（名簿・組織のルール）と Hub の MCP が渡らず、画面にその旨を出します（セットアップ担当は、役割を最初の指示に入れて起動しますが、Hub の MCP のツールは使えません）。
   - 回避策：画面の「MCP」→「コマンドをコピー」で `claude mcp add`（利用者の設定）に登録すると、すべてのセッションで Hub の MCP が使えます。

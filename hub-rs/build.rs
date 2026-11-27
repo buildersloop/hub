@@ -15,5 +15,6 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
     }
     println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=../CHANGELOG.md");
     tauri_build::build();
 }

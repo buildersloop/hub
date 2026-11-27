@@ -5,6 +5,7 @@
 mod activity;
 mod admin;
 mod browser;
+mod changelog;
 mod claude_status;
 mod connections;
 mod guard;
@@ -114,6 +115,13 @@ fn main() {
         }
         if !reset.is_empty() {
             notices.push(format!("MCP の接続の秘密の値は、この版では読めないため、消しました。「接続」で入れ直してください：{}", reset.join("、")));
+        }
+        // 前の版から入れ替えたときだけ、この版の主な変更（同梱の CHANGELOG.md）を 1 行で知らせる
+        if !inherited_from.is_empty() && !open_info.fresh {
+            let m = changelog::version_notice(changelog::CHANGELOG, HUB_VERSION, 3);
+            if !m.is_empty() {
+                notices.push(m);
+            }
         }
     }
 
