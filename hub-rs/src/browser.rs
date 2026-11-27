@@ -57,6 +57,200 @@ thread_local! {
     /// 画面の糸だけが触る：タブの webview と、プロファイルの文脈
     static TABS: RefCell<Vec<Tab>> = const { RefCell::new(Vec::new()) };
     static CONTEXTS: RefCell<HashMap<String, WebContext>> = RefCell::new(HashMap::new());
+    /// ログインのポップアップ（Hub が作った子ウィンドウ）：窓のハンドル → webview
+    static POPUPS: RefCell<HashMap<isize, WebView>> = RefCell::new(HashMap::new());
+}
+
+// ---- ログインのポップアップ（大きさ・位置つきの window.open）
+// WebView2 に任せて子ウィンドウを作らせると、タブに付けた守り（移動は http／https だけ・権限は断る・新しい窓の扱い）が付かない。
+// そこで、Hub が窓（Windows の窓）を作り、開いたページと同じ環境・同じプロファイルの webview を置いて、同じ守りを付けて渡す
+// （NewWindowResponse::Create。window.opener は保たれるので、ログインの結果は元のページへ返る）。
+#[cfg(windows)]
+mod popup_window {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, PostMessageW, RegisterClassW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    const CLASS: &str = "BuildersLoopHubPopup";
+
+    unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        match msg {
+            WM_SIZE => {
+                let (w, h) = client_size(hwnd);
+                super::POPUPS.with(|p| {
+                    if let Ok(p) = p.try_borrow() {
+                        if let Some(v) = p.get(&(hwnd as isize)) {
+                            let _ = v.set_bounds(wry::Rect { position: dpi::PhysicalPosition::new(0, 0).into(), size: dpi::PhysicalSize::new(w, h).into() });
+                        }
+                    }
+                });
+                0
+            }
+            WM_CLOSE => {
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                // webview は、窓が消えたあとで手放す（この中で手放すと、WebView2 の後始末と重なるため）
+                let key = hwnd as isize;
+                std::thread::spawn(move || {
+                    if let Some(app) = crate::APP.get() {
+                        let _ = app.run_on_main_thread(move || {
+                            super::POPUPS.with(|p| {
+                                p.borrow_mut().remove(&key);
+                            })
+                        });
+                    }
+                });
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+    pub fn client_size(hwnd: HWND) -> (u32, u32) {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe {
+            GetClientRect(hwnd, &mut r);
+        }
+        ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
+    }
+    /// 窓を作る（owner：Hub の窓。visible：試験のときは出さない）
+    pub fn create(owner: isize, w: i32, h: i32, visible: bool) -> Option<HWND> {
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let class = wide(CLASS);
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(proc_),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class.as_ptr(),
+            };
+            RegisterClassW(&wc); // 2 回目からは失敗するが、登録済みなのでよい
+            let style = WS_OVERLAPPEDWINDOW | if visible { WS_VISIBLE } else { 0 };
+            let title = wide("ログイン");
+            let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, w, h, owner as HWND, std::ptr::null_mut(), hinst, std::ptr::null());
+            if hwnd.is_null() {
+                None
+            } else {
+                Some(hwnd)
+            }
+        }
+    }
+    pub fn close(hwnd: isize) {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+/// タブとポップアップに共通の守り（wry の外の、WebView2 の知らせ）：
+///  - 外部のアプリを開く（mailto: 以外のアプリの呼び出し・iframe の中のものも）→ 断る
+///  - 画面の共有（getDisplayMedia）を始める → 断る（権限の要求とは別の知らせで来るため）
+/// 古い WebView2 で、その知らせが無いときは、付けない（WebView2 の既定の確認が出る）
+#[cfg(windows)]
+fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_18, ICoreWebView2_27};
+    use windows_core::Interface;
+    unsafe {
+        let mut token = 0i64;
+        if let Ok(w) = core.cast::<ICoreWebView2_18>() {
+            let _ = w.add_LaunchingExternalUriScheme(
+                &webview2_com::LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        let _ = a.SetCancel(true);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+        if let Ok(w) = core.cast::<ICoreWebView2_27>() {
+            let _ = w.add_ScreenCaptureStarting(
+                &webview2_com::ScreenCaptureStartingEventHandler::create(Box::new(|_, args| {
+                    if let Some(a) = args {
+                        let _ = a.SetCancel(true);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            );
+        }
+    }
+}
+
+/// ダウンロードは断り、画面に知らせる（確かめずに保存しない。エージェントのクリックで .exe などが置かれないように）
+fn deny_download(emit: &Emit, url: &str) -> bool {
+    let short: String = url.chars().take(120).collect();
+    (emit)("ui:notice", json!([format!("アプリ内ブラウザのダウンロードは断りました：{short}（要るときは、ふつうのブラウザで開いてください）")]));
+    false
+}
+
+/// ポップアップの webview を作る（タブと同じ守りを付ける）。作れなければ None（そのときは、開かない）
+#[cfg(windows)]
+fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment, profile: String, business: String, features: &wry::NewWindowFeatures) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
+    use wry::WebViewBuilderExtWindows;
+    // ポップアップは 5 つまで（窓を重ねて増やされないように）
+    if POPUPS.with(|p| p.borrow().len()) >= 5 {
+        return None;
+    }
+    let (w, h) = features.size.map(|s| (s.width.clamp(300.0, 1600.0) as i32, s.height.clamp(300.0, 1200.0) as i32)).unwrap_or((540, 760));
+    let emit = me.emit.clone();
+    let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
+    let hwnd = popup_window::create(owner, w, h, visible)?;
+    let (cw, ch) = popup_window::client_size(hwnd);
+    let built = WebViewBuilder::new()
+        .with_environment(env)
+        .with_profile_name(profile)
+        .with_bounds(Rect { position: dpi::PhysicalPosition::new(0, 0).into(), size: dpi::PhysicalSize::new(cw, ch).into() })
+        // タブと同じ守り：移動は http／https だけ・権限の要求は断る・ダウンロードは断る・さらに開く窓はタブにする（窓は開かない）
+        .with_navigation_handler(|u| is_allowed_url(&u) || u == "about:blank")
+        .with_permission_handler(|_kind| PermissionResponse::Deny)
+        .with_download_started_handler(move |u, _p| deny_download(&emit, &u))
+        .with_new_window_req_handler(move |u, _f| {
+            if is_allowed_url(&u) && u != "about:blank" {
+                let (m, b) = (me.clone(), business.clone());
+                std::thread::spawn(move || {
+                    let _ = m.open_tab(&u, &b);
+                });
+            }
+            NewWindowResponse::Deny
+        })
+        .build_as_child(&Parent(hwnd as isize));
+    let view = match built {
+        Ok(v) => v,
+        Err(_) => {
+            popup_window::close(hwnd as isize);
+            return None;
+        }
+    };
+    let core = view.webview();
+    harden(&core);
+    // ページが window.close() を呼んだら、窓を閉じる
+    unsafe {
+        let key = hwnd as isize;
+        let mut token = 0i64;
+        let _ = core.add_WindowCloseRequested(
+            &webview2_com::WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                popup_window::close(key);
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+    POPUPS.with(|p| p.borrow_mut().insert(hwnd as isize, view));
+    Some(core)
 }
 
 type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -248,25 +442,34 @@ impl Browser {
                 let (i1, i2, i3) = (i1.clone(), i2.clone(), i3.clone());
                 let (info1, info2) = (info1.clone(), info2.clone());
                 let (m1, m2, m3) = (m1.clone(), m2.clone(), m3.clone());
+                let emit_dl = me.emit.clone();
                 WebViewBuilder::new_with_web_context(ctx)
                     .with_url(&url2)
                     .with_autoplay(true)
                     .with_profile_name(profile.clone())
                     .with_bounds(Rect { position: dpi::LogicalPosition::new(0.0, 0.0).into(), size: dpi::LogicalSize::new(1.0, 1.0).into() })
                     .with_visible(false)
-                    // ページの中の移動も、http／https だけ
-                    .with_navigation_handler(|u| is_allowed_url(&u))
+                    // ページの中の移動も、http／https だけ（空のページは可）
+                    .with_navigation_handler(|u| is_allowed_url(&u) || u == "about:blank")
                     // 権限の要求は、すべて断る
                     .with_permission_handler(|_kind| PermissionResponse::Deny)
+                    // ダウンロードは、断って知らせる
+                    .with_download_started_handler(move |u, _p| deny_download(&emit_dl, &u))
                     .with_new_window_req_handler(move |u, features| {
-                        let ok = is_allowed_url(&u) || u.is_empty();
+                        // 空のページで開いてから移すログインの方式（MSAL など）も、ポップアップとして受ける（V8 と同じ）
+                        let ok = is_allowed_url(&u) || u.is_empty() || u == "about:blank";
                         let popup = features.size.is_some() || features.position.is_some();
+                        let b = m3.info.lock().iter().find(|t| t.id == i3).map(|t| t.business_id.clone()).unwrap_or_default();
                         if popup && ok {
-                            return NewWindowResponse::Allow; // ログインのポップアップ：同じプロファイルの子ウィンドウ
+                            // ログインのポップアップ：Hub が作る子ウィンドウ（同じ環境・同じプロファイル・タブと同じ守り）
+                            let prof: String = format!("biz-{b}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+                            return match create_popup(m3.clone(), hwnd, features.opener.environment.clone(), prof, b, &features) {
+                                Some(webview) => NewWindowResponse::Create { webview },
+                                None => NewWindowResponse::Deny,
+                            };
                         }
                         if is_allowed_url(&u) && u != "about:blank" {
                             let m = m3.clone();
-                            let b = m.info.lock().iter().find(|t| t.id == i3).map(|t| t.business_id.clone()).unwrap_or_default();
                             std::thread::spawn(move || {
                                 let _ = m.open_tab(&u, &b);
                             });
@@ -304,6 +507,7 @@ impl Browser {
                 }
             })
             .map_err(|e| anyhow!("ブラウザを開けません：{e}"))?;
+            harden(&view.webview());
             TABS.with(|t| t.borrow_mut().push(Tab { id: id2.clone(), view }));
             info.lock().push(TabInfo { id: id2.clone(), business_id: biz, title: "(読み込み中)".into(), url: url2, active: true, loading: true, can_go_back: false, can_go_forward: false });
             let _ = emit;
@@ -343,6 +547,10 @@ impl Browser {
         }
         let tab = self.tab_id(id)?;
         let (t2, u2) = (tab.clone(), url.to_string());
+        // 読み込みの始まりの知らせが来る前に戻らないよう、先に「読み込み中」にする
+        if let Some(t) = self.info.lock().iter_mut().find(|t| t.id == tab) {
+            t.loading = true;
+        }
         on_main(&self.app, move || with_tab(&t2, |v| v.load_url(&u2).map_err(|e| anyhow!("{e}"))))???;
         // 読み込みの終わりを、少し待つ
         for _ in 0..60 {
@@ -380,19 +588,13 @@ impl Browser {
 
     /// ページで JavaScript を動かし、結果（JSON）を返す
     pub fn evaluate(self: &Arc<Self>, code: &str, id: Option<&str>) -> Result<Value> {
+        // CDP の Runtime.evaluate で動かす（Promise の答えも待つ。JS 版の executeJavaScript と同じ）
         let tab = self.tab_id(id)?;
-        let (tx, rx) = mpsc::channel::<String>();
-        let js = code.to_string();
-        on_main(&self.app, move || {
-            with_tab(&tab, |v| {
-                v.evaluate_script_with_callback(&js, move |r| {
-                    let _ = tx.send(r);
-                })
-                .map_err(|e| anyhow!("{e}"))
-            })
-        })???;
-        let s = rx.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("ページが応えません"))?;
-        Ok(serde_json::from_str(&s).unwrap_or(Value::String(s)))
+        let r = self.cdp(&tab, "Runtime.evaluate", json!({ "expression": code, "awaitPromise": true, "returnByValue": true, "userGesture": true }))?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            bail!("ページの JavaScript のエラー：{}", ex["exception"]["description"].as_str().or(ex["text"].as_str()).unwrap_or(""));
+        }
+        Ok(r["result"]["value"].clone())
     }
 
     /// 開発者ツールのプロトコル（CDP）を呼ぶ

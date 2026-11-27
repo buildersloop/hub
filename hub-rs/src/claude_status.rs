@@ -275,13 +275,10 @@ impl ClaudeStatus {
         if at.elapsed() > self.max_age {
             return false;
         }
-        if let Some(e) = map.get(session_id) {
-            return e.status == "waiting";
-        }
-        match pid {
-            Some(p) => map.values().any(|e| e.pid == Some(p) && e.status == "waiting"),
-            None => false,
-        }
+        // 会話の ID と pid の、どちらかで「待っている」なら、待っている（安全な側）
+        let by_id = map.get(session_id).map(|e| e.status == "waiting").unwrap_or(false);
+        let by_pid = pid.map(|p| map.values().any(|e| e.pid == Some(p) && e.status == "waiting")).unwrap_or(false);
+        by_id || by_pid
     }
 
     /// true：Claude Code が「この会話は何もしていない（idle）」と知らせている（新しい情報のときだけ。分からなければ false）
