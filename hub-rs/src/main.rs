@@ -147,8 +147,12 @@ fn main() {
         let d = store.data.lock();
         (d.settings.mcp_port, d.settings.token.clone())
     };
-    if let Err(e) = mcp::start(hub.clone(), port, token) {
-        hub.audit("Hub", "mcp", &e.to_string());
+    match mcp::start(hub.clone(), port, token) {
+        Ok(()) => println!("[hub] MCP: http://127.0.0.1:{port}/mcp"),
+        Err(e) => {
+            eprintln!("[hub] MCP を起動できません：{e}");
+            hub.audit("Hub", "mcp", &e.to_string());
+        }
     }
 
     let hub_for_exit = hub.clone();
@@ -186,6 +190,11 @@ fn main() {
                 }
             });
             browser::init(app.handle().clone(), browser_dir.clone(), dock, browser_emit);
+            if test {
+                use std::io::Write;
+                println!("[hub] ready"); // 通しの試験が待つ合図（JS 版と同じ）
+                let _ = std::io::stdout().flush();
+            }
             // 試験専用（開発用のビルドだけ）：画面で JavaScript を実行する（JS 版の BL_HUB_SHOT_JS と同じ。配る exe では効かない）
             if (cfg!(debug_assertions) || cfg!(feature = "test-hooks")) && test {
                 if let Ok(js_path) = std::env::var("BL_HUB_SHOT_JS") {

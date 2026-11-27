@@ -172,7 +172,11 @@ function renderPanes() {
 // 古い起動の出力は捨て、描き直しの控えにもう入っている分（end が、書いた所まで以下）も捨てる。
 function feed(t, d, end, gen) {
   if (gen < t.gen) return;
-  if (gen > t.gen) { t.gen = gen; t.end = 0; }
+  if (gen > t.gen) {
+    // 再開した（新しい起動）：新しい端末は、空の画面として行 1 から描くので、古い出力を、さかのぼりへ押し出してから書く（重ならないように）
+    if (t.gen) t.term.write('\r\n'.repeat(t.term.rows) + '\x1b[H');
+    t.gen = gen; t.end = 0;
+  }
   if (end <= t.end) return;
   t.end = end; t.term.write(d);
 }
@@ -246,6 +250,7 @@ function makePane(s) {
   // （Rust 版）控えを頼むと、そのセッションの出力を受け取り始める。控えの通しのバイト数より前の出力は、控えに入っているので書かない
   window.hub.invoke('pty:snapshot', s.id, ++attachSeq).then((r) => {
     const v = (r.ok && r.value) || { text: '', end: 0, gen: 0 };
+    try { fit.fit(); } catch { /* 非表示中 */ }   // 控えを書く前に、区画の大きさに合わせる（違う大きさで描き直さないように）
     t.replaying = true;
     term.write(v.text || '', () => { t.replaying = false; });
     t.end = v.end || 0; t.gen = v.gen || 0;
