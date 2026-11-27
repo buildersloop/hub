@@ -100,6 +100,8 @@ pub struct PtyRec {
     started_at: i64,
     exited: AtomicBool,
     pid: Option<u32>,
+    /// Claude Code のセッションか（打鍵のたびに、データの鍵を取らずに分かるように）
+    claude: bool,
     /// 起動ごとの番号
     gen: u64,
     /// 打鍵を、届いた順に書く列（セッションごとに 1 本の糸）
@@ -440,6 +442,7 @@ impl PtyManager {
             started_at: now_ms(),
             exited: AtomicBool::new(false),
             pid,
+            claude: sess.kind == "claude",
             gen,
             input: Mutex::new(None),
             #[cfg(windows)]
@@ -503,6 +506,8 @@ impl PtyManager {
         std::thread::Builder::new().name(format!("pty-wait-{}", &id[..id.len().min(8)])).spawn(move || {
             let code = child.wait().map(|s| s.exit_code() as i64).unwrap_or(-1);
             r3.exited.store(true, Ordering::SeqCst);
+            // 打鍵の列を閉じる（列の糸が終わり、この記録を手放す。持ち合ったまま残らないように）
+            r3.input.lock().take();
             // 疑似端末を閉じる（読む糸に、終わりを知らせる）
             r3.master.lock().take();
             let ms = now_ms() - r3.started_at;
@@ -556,7 +561,7 @@ impl PtyManager {
     }
 
     /// 端末の出力の控え（画面を開き直したときに描き直す）。末尾 BUF_MAX バイトと、通しのバイト数と、起動の番号。
-    /// 控えの頭に、いまの入力のモード（貼り付けの囲み・マウスの報告など）を付ける（控えが切れて、起動時の設定が入っていないことがあるため）。
+    /// 控えの末尾に、いまの入力のモード（貼り付けの囲み・マウスの報告など）を付ける（控えが切れて、起動時の設定が入っていないことがあるため。末尾なので、控えの中の古い指定に勝つ）。
     pub fn snapshot(&self, id: &str) -> (String, u64, u64) {
         let Some(r) = self.get(id) else { return (String::new(), 0, 0) };
         let b = r.buf.lock();
@@ -572,6 +577,11 @@ impl PtyManager {
             }
         }
         (format!("{}{modes}", &b.0[start..]), b.1, r.gen)
+    }
+
+    /// Claude Code のセッションとして起動したか
+    pub fn is_claude(&self, id: &str) -> bool {
+        self.get(id).map(|r| r.claude).unwrap_or(false)
     }
 
     /// いま動いている（または最後に動いた）起動の番号

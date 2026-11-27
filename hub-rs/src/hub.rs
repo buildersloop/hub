@@ -208,6 +208,10 @@ impl Hub {
             (self.emit)("session:update", json!([v]));
         }
     }
+    /// 画面へ知らせる（ほかの部分から使う）
+    pub fn emit_raw(&self, ch: &str, v: Value) {
+        (self.emit)(ch, v)
+    }
     pub fn emit_ui(&self) {
         let ov = self.overview(true);
         (self.emit)("ui:update", json!([ov]));
@@ -519,6 +523,8 @@ impl Hub {
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 }
+                // 止める頼みは果たした（古い起動の終わりの知らせは、起動の番号で捨てられるので、ここで消す）
+                hub.stop_req.lock().remove(&id2);
                 let _ = hub.start_session(&id2, by);
             });
             return Ok(self.session_public(id).unwrap_or(Value::Null));
@@ -556,9 +562,17 @@ impl Hub {
                     json!({ "type": "http", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": { "Authorization": "Bearer ${BLH_HUB_TOKEN}" } }),
                 );
             }
-            let conns = s.extra.get("mcp").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-            if conns > 0 {
-                self.audit("Hub", "mcp-config", &format!("「{}」の MCP の接続（{conns} 件）は、Rust 版では、まだ渡せません", clean_label(&s.name, 80)));
+            // このセッションで有効にした「接続」（GitHub など）。秘密の値は、設定ファイルに書かず、環境変数で渡す。
+            // 接続の組み立てに失敗しても、Hub 自身の MCP は渡す（別々に扱う）
+            let built = self.conn_build(&s.id);
+            for (k, v) in built.servers {
+                servers.entry(k).or_insert(v);
+            }
+            extra_env.extend(built.env);
+            for (name, secret) in built.errors {
+                let m = format!("接続「{name}」の秘密の値を読めませんでした（{secret}）。「接続」で入れ直してください。");
+                self.audit("Hub", "mcp-config", &m);
+                (self.emit)("ui:notice", json!([m]));
             }
             if !servers.is_empty() {
                 let dir = data_dir.join("mcp");
@@ -899,7 +913,7 @@ impl Hub {
     pub fn write_ordered(self: &Arc<Self>, id: &str, data: String) -> bool {
         if has_typed_input(&data) {
             self.last_input.lock().insert(id.to_string(), now_ms());
-            let is_claude = self.store.data.lock().sessions.iter().any(|s| s.id == id && s.kind == "claude");
+            let is_claude = self.ptys.is_claude(id); // 打鍵のたびに、データの鍵を取らない
             if is_claude && self.ptys.is_running(id) {
                 self.mark_ready(id);
             }

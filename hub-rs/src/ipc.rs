@@ -222,7 +222,25 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.set_ui(p);
             Value::Null
         }
-        "mcp:catalog" | "mcp:conns" => json!([]),
+        // ---- MCP の接続（人が画面で行う IPC だけ。MCP のツールには足さない。秘密の値は画面に返さない：不変条件 8）
+        "mcp:catalog" => hub.conn_catalog(),
+        "mcp:conns" => hub.conn_list(),
+        "mcp:connUpsert" => hub.conn_upsert(&obj(a, 0))?,
+        "mcp:connDelete" => {
+            hub.conn_remove(&s(a, 0)?)?;
+            json!(true)
+        }
+        "session:mcpGet" => {
+            let id = s(a, 0)?;
+            if hub.session_public(&id).is_none() {
+                bail!("セッションがありません");
+            }
+            json!({ "ids": hub.conn_session_ids(&id), "conns": hub.conn_list() })
+        }
+        "session:mcpSet" => {
+            let ids: Vec<String> = a.get(1).and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            hub.conn_set_session(&s(a, 0)?, &ids)?
+        }
         _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
     })
 }

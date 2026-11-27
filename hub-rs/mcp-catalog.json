@@ -1,0 +1,99 @@
+[
+ {
+  "id": "github",
+  "label": "GitHub",
+  "note": "リポジトリ・Issue・PR を扱う。トークン（Personal access token）が要る。",
+  "type": "stdio",
+  "command": "cmd",
+  "args": [
+   "/c",
+   "npx",
+   "-y",
+   "@modelcontextprotocol/server-github"
+  ],
+  "secretNames": [
+   "GITHUB_PERSONAL_ACCESS_TOKEN"
+  ]
+ },
+ {
+  "id": "slack",
+  "label": "Slack",
+  "note": "チャンネルの読み書き。Bot トークンとチームの ID が要る。",
+  "type": "stdio",
+  "command": "cmd",
+  "args": [
+   "/c",
+   "npx",
+   "-y",
+   "@modelcontextprotocol/server-slack"
+  ],
+  "secretNames": [
+   "SLACK_BOT_TOKEN"
+  ],
+  "plainEnvNames": [
+   "SLACK_TEAM_ID"
+  ]
+ },
+ {
+  "id": "notion",
+  "label": "Notion",
+  "note": "ページ・データベース。インテグレーションのトークンが要る。",
+  "type": "stdio",
+  "command": "cmd",
+  "args": [
+   "/c",
+   "npx",
+   "-y",
+   "@notionhq/notion-mcp-server"
+  ],
+  "secretNames": [
+   "NOTION_TOKEN"
+  ]
+ },
+ {
+  "id": "filesystem",
+  "label": "ファイル（フォルダ限定）",
+  "note": "指定したフォルダだけを読み書きする。引数の末尾に、許可するフォルダを入れる。",
+  "type": "stdio",
+  "command": "cmd",
+  "args": [
+   "/c",
+   "npx",
+   "-y",
+   "@modelcontextprotocol/server-filesystem",
+   "C:\\許可するフォルダ"
+  ],
+  "secretNames": []
+ },
+ {
+  "id": "playwright",
+  "label": "ブラウザ操作（Playwright）",
+  "note": "ブラウザを操作する。外部サイトへのログインは、人が行う。",
+  "type": "stdio",
+  "command": "cmd",
+  "args": [
+   "/c",
+   "npx",
+   "-y",
+   "@playwright/mcp@latest"
+  ],
+  "secretNames": []
+ },
+ {
+  "id": "fetch-http",
+  "label": "URL で追加（http）",
+  "note": "MCP の URL をそのまま追加する。認証が要るなら、ヘッダー名（例：Authorization）を秘密の値に入れる。",
+  "type": "http",
+  "url": "https://",
+  "secretNames": []
+ },
+ {
+  "id": "custom-stdio",
+  "label": "コマンドで追加（自分で）",
+  "note": "コマンドと引数を自分で書く。信頼できるものだけ。",
+  "type": "stdio",
+  "command": "",
+  "args": [],
+  "secretNames": []
+ }
+]

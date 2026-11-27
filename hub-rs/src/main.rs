@@ -5,6 +5,7 @@
 mod activity;
 mod admin;
 mod claude_status;
+mod connections;
 mod guard;
 mod hub;
 mod ipc;

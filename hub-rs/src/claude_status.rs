@@ -117,8 +117,12 @@ struct State {
     map: Option<HashMap<String, Entry>>,
     at: Option<Instant>,
     agents: Option<(Instant, Option<HashMap<String, Entry>>)>,
+    /// ファイルにも `claude agents` にも見つからなかった会話（しばらく聞き直さない。claude を何度も起動しないため）
+    agents_miss: Option<(Instant, Vec<String>)>,
     warned: bool,
 }
+/// ファイルにも `claude agents` にも無かった会話を、聞き直さない間
+const MISS_QUIET: Duration = Duration::from_secs(30);
 
 impl ClaudeStatus {
     pub fn new() -> Self {
@@ -131,7 +135,7 @@ impl ClaudeStatus {
             max_age: Duration::from_secs(15),
             timeout: Duration::from_secs(4),
             agents_every: Duration::from_secs(2),
-            state: Mutex::new(State { map: None, at: None, agents: None, warned: false }),
+            state: Mutex::new(State { map: None, at: None, agents: None, agents_miss: None, warned: false }),
             busy: Mutex::new(()),
             run: None,
             check_process: true,
@@ -240,15 +244,27 @@ impl ClaudeStatus {
             }
         }
         let files = self.read_files();
-        let missing = |m: &HashMap<String, Entry>| expected.iter().any(|(id, pid)| !m.contains_key(id) && !pid.map(|p| m.values().any(|e| e.pid == Some(p))).unwrap_or(false));
+        let missing_ids = |m: &HashMap<String, Entry>| -> Vec<String> {
+            expected.iter().filter(|(id, pid)| !m.contains_key(id) && !pid.map(|p| m.values().any(|e| e.pid == Some(p))).unwrap_or(false)).map(|(id, _)| id.clone()).collect()
+        };
         let m = match files {
-            Some(mut m) if !expected.is_empty() && missing(&m) => {
-                // ファイルに見つからない会話がある：これまでの方法でも聞き、合わせる（どちらかが「待っている」なら、待っている）
-                if let Some(a) = self.agents() {
-                    for (id, e) in a {
-                        let v = serde_json::json!({ "sessionId": id, "status": e.status, "waitingFor": e.waiting_for, "updatedAt": e.updated_at, "pid": e.pid });
-                        add_entry(&mut m, &v);
+            Some(mut m) if !expected.is_empty() && !missing_ids(&m).is_empty() => {
+                let miss = missing_ids(&m);
+                // 前に聞いても見つからなかった会話だけなら、しばらく聞き直さない（画面の文字では、いつも見ている）
+                let quiet = {
+                    let st = self.state.lock();
+                    st.agents_miss.as_ref().map(|(at, ids)| at.elapsed() < MISS_QUIET && miss.iter().all(|x| ids.contains(x))).unwrap_or(false)
+                };
+                if !quiet {
+                    // ファイルに見つからない会話がある：これまでの方法でも聞き、合わせる（どちらかが「待っている」なら、待っている）
+                    if let Some(a) = self.agents() {
+                        for (id, e) in a {
+                            let v = serde_json::json!({ "sessionId": id, "status": e.status, "waitingFor": e.waiting_for, "updatedAt": e.updated_at, "pid": e.pid });
+                            add_entry(&mut m, &v);
+                        }
                     }
+                    let still = missing_ids(&m);
+                    self.state.lock().agents_miss = if still.is_empty() { None } else { Some((Instant::now(), still)) };
                 }
                 Some(m)
             }
