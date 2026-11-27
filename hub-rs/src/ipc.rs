@@ -41,6 +41,8 @@ pub fn ui_settings(hub: &Hub, info: &UiInfo) -> Value {
         "mcpPort": d.settings.mcp_port,
         "cdp": d.settings.cdp,
         "orgRules": d.settings.org_rules,
+        "sleepIdleMin": d.settings.sleep_idle_min.unwrap_or(0),
+        "lowMemory": d.settings.low_memory.unwrap_or(false),
         "version": info.version,
         "inheritedFrom": d.settings.inherited_from.clone().unwrap_or_default(),
         "notices": info.notices,
@@ -157,6 +159,21 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "ui:paste" => json!(platform::get_clipboard()),
         "ui:memory" => crate::memory::report(hub),
+        // 軽くする設定（人だけが変える。MCP には足さない）
+        "settings:light" => {
+            let o = obj(a, 0);
+            let mins = o.get("sleepIdleMin").and_then(|v| v.as_f64()).map(|f| f.clamp(0.0, 1440.0) as u32);
+            hub.set_light(mins, o.get("lowMemory").and_then(|v| v.as_bool()));
+            ui_settings(hub, info)
+        }
+        "session:mcpMode" => {
+            hub.set_mcp_mode(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:sleep" => {
+            hub.sleep_session(&s(a, 0)?, "人が画面で休ませました");
+            Value::Null
+        }
         "mcp:info" => {
             let (port, cmd) = mcp_command(hub);
             json!({ "port": port, "cmd": cmd })

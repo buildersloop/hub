@@ -113,6 +113,12 @@ pub struct Settings {
     /// false のときだけ、エージェントからのキー入力を止める
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub agent_keys: Option<bool>,
+    /// 休ませる：この分数、動きの無い claude の会話を止める（0・無し＝しない）。人が画面で決める
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub sleep_idle_min: Option<u32>,
+    /// 省メモリの設定（claude のメモリの返し方）を、Hub が起動する claude に渡す。人が画面で決める
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub low_memory: Option<bool>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

@@ -162,6 +162,7 @@ function renderPanes() {
     $('.ovt', t.over).textContent = s.status === 'running' ? '' : !le ? '停止中'
       : le.reason === 'app-quit' ? '停止中（アプリを閉じたため止まりました。続きから再開できます）'
         : le.reason === 'stopped' ? '停止中（停止しました。続きから再開できます）'
+          : le.reason === 'slept' ? '休止中（動きが無かったので、休ませました。仲間から連絡が来ると起きます。続きから再開もできます）'
           : `停止中（セッションが終了しました。終了コード ${le.code}）`;
     if (grid.children[vis.indexOf(id)] !== t.pane) grid.insertBefore(t.pane, grid.children[vis.indexOf(id)] || null);   // 順序が違うときだけ動かす
   }
@@ -322,6 +323,39 @@ async function openMcp() {
     el('code', { textContent: info.cmd.replace(/Bearer [0-9a-f]+/, 'Bearer ●●●●●●（コピーすると、本物が入ります）') }),
     el('p', { textContent: '※ 承認・確認だけの入力（y・はい・Enter のみ等）は、MCP から送れません。Claude Code の権限の承認は、人が、この画面で行います。' }),
     el('div', { className: 'btns' }, el('button', { textContent: 'コマンドをコピー', onclick: async () => { await api('mcp:copyCommand'); toast('コピーしました'); } }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))]);
+}
+
+// ---------------------------------------------------------------- 軽さ（Rust 版）：メモリの使い方と、軽くする設定（人だけが変える）
+const MEM = { at: 0, byId: {}, hub: 0, total: 0 };
+async function refreshMemory() {
+  const r = await window.hub.invoke('ui:memory');
+  if (!r.ok) return;
+  MEM.at = Date.now(); MEM.hub = r.value.hub.mb; MEM.total = r.value.totalMb;
+  MEM.byId = Object.fromEntries(r.value.sessions.map((x) => [x.id, x]));
+  const b = $('#btnLight');
+  if (b) b.textContent = `軽さ ${MEM.total}MB`;
+}
+async function openLight() {
+  await refreshMemory();
+  const mins = el('input', { type: 'number', min: 0, max: 1440, value: S.settings.sleepIdleMin || 0, style: 'width:80px' });
+  const low = el('input', { type: 'checkbox', checked: !!S.settings.lowMemory });
+  const rows = S.sessions.filter((s) => s.kind === 'claude').map((s) => {
+    const m = MEM.byId[s.id];
+    const mode = el('input', { type: 'checkbox', checked: s.mcpMode === 'hub-only', title: 'Hub が渡す MCP（Hub 自身・接続）だけで起動する。Playwright など、ユーザー設定の MCP を、このセッションでは起動しない（次の起動から）' });
+    mode.onchange = () => api('session:mcpMode', s.id, mode.checked ? 'hub-only' : 'all');
+    return el('tr', {},
+      el('td', { textContent: s.name }),
+      el('td', { textContent: s.status === 'running' ? `${m ? m.mb : '…'} MB` : (s.lastExit && s.lastExit.reason === 'slept' ? '休止中' : '停止中'), style: 'text-align:right' }),
+      el('td', {}, el('label', {}, mode, ' Hub の MCP だけ')),
+      el('td', {}, s.status === 'running' ? el('button', { textContent: '休ませる', title: '止める（会話は残る。連絡が来たら起こす・▶ で続きから再開）', onclick: async () => { await api('session:sleep', s.id); closeModal(); } }) : ''));
+  });
+  modal([el('h3', { textContent: '軽さ：メモリの使い方と、軽くする設定' }),
+    el('p', { textContent: `Hub 自身（画面を含む）：${MEM.hub} MB ／ 全体：${MEM.total} MB。claude は、1 つで 500MB ほど使います（会話が長いほど大きい）。動いていない会話を休ませるのが、いちばん効きます。` }),
+    el('table', { style: 'width:100%;border-collapse:collapse;font-size:13px' }, el('tr', {}, el('th', { textContent: 'セッション', style: 'text-align:left' }), el('th', { textContent: 'メモリ' }), el('th', { textContent: 'MCP' }), el('th', {})), ...rows),
+    el('label', {}, '休ませる：', mins, ' 分、動きが無い会話を止める（0＝しない。画面に開いている会話・確認の画面が出ている会話・作業中の会話は止めない。仲間から連絡が来たら起こす）'),
+    el('label', {}, low, ' 省メモリの設定（使い終わったメモリを、すぐ返す。少しだけ効く。次の起動から）'),
+    el('div', { className: 'btns' }, el('button', { textContent: '閉じる', onclick: closeModal }),
+      el('button', { className: 'on', textContent: '保存', onclick: async () => { const v = await api('settings:light', { sleepIdleMin: Number(mins.value) || 0, lowMemory: low.checked }); S.settings = { ...S.settings, ...v }; closeModal(); toast('保存しました'); } }))]);
 }
 
 // ---------------------------------------------------------------- 組織のルール（人だけが変える。全セッションの自己紹介・セットアップ担当・CLAUDE.md の雛形に入る）
@@ -599,6 +633,8 @@ async function init() {
   document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => api('ui:set', { view: b.dataset.view }));
   document.querySelectorAll('[data-dock]').forEach((b) => b.onclick = () => api('browser:mode', b.dataset.dock));
   $('#btnMcp').onclick = openMcp;
+  $('#btnLight').onclick = openLight;
+  refreshMemory(); setInterval(refreshMemory, 15000);
   $('#btnConn').onclick = openConnManager;
   $('#btnBoard').onclick = openBoard;
   setInterval(refreshBoard, 5000);

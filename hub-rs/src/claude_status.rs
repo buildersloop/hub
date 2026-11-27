@@ -281,6 +281,17 @@ impl ClaudeStatus {
         }
     }
 
+    /// true：Claude Code が「この会話は何もしていない（idle）」と知らせている（新しい情報のときだけ。分からなければ false）
+    pub fn idle(&self, session_id: &str, pid: Option<u32>) -> bool {
+        let st = self.state.lock();
+        let (Some(map), Some(at)) = (&st.map, st.at) else { return false };
+        if at.elapsed() > self.max_age {
+            return false;
+        }
+        let e = map.get(session_id).or_else(|| pid.and_then(|p| map.values().find(|e| e.pid == Some(p))));
+        e.map(|e| e.status == "idle").unwrap_or(false)
+    }
+
     /// その会話の状態（idle・busy・waiting など。分からなければ空）
     #[allow(dead_code)]
     pub fn status_of(&self, session_id: &str) -> String {

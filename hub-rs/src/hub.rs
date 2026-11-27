@@ -60,6 +60,10 @@ pub struct Hub {
     /// 渡せなかったことを、もう知らせたセッション
     inbox_noticed: Mutex<HashSet<String>>,
     stop_req: Mutex<HashSet<String>>,
+    /// Hub が休ませようとして止めたセッション（終わりの理由を「休止」にする）
+    sleep_req: Mutex<HashSet<String>>,
+    /// 人が最後に打鍵した時刻（休ませるかの判断に使う）
+    last_input: Mutex<HashMap<String, i64>>,
     quitting: AtomicBool,
     /// 画面が描いているセッション（出力を画面へ送るのは、ここにあるものだけ）と、その頼みの番号
     attached: RwLock<HashMap<String, u64>>,
@@ -112,6 +116,8 @@ impl Hub {
             delivering: Mutex::new(HashSet::new()),
             inbox_noticed: Mutex::new(HashSet::new()),
             stop_req: Mutex::new(HashSet::new()),
+            sleep_req: Mutex::new(HashSet::new()),
+            last_input: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
             attached: RwLock::new(HashMap::new()),
             emit,
@@ -570,6 +576,16 @@ impl Hub {
                     Err(e) => self.audit("Hub", "mcp-config", &format!("接続の設定を渡せませんでした：{e}")),
                 }
             }
+            // 軽くする（人が画面で選んだときだけ）：
+            //  - このセッションは、Hub が渡す MCP（Hub 自身・接続）だけで起動する（Playwright など、ユーザー設定の MCP をセッションごとに起動しない）
+            //  - 省メモリの設定：使い終わったメモリを、すぐ OS に返す（claude 本体のメモリの持ち方）
+            if s.extra.get("mcpMode").and_then(|v| v.as_str()) == Some("hub-only") {
+                id_args.push("--strict-mcp-config".into());
+            }
+            if self.store.data.lock().settings.low_memory == Some(true) {
+                extra_env.push(("MIMALLOC_PURGE_DELAY".into(), "0".into()));
+                extra_env.push(("MIMALLOC_PURGE_DECOMMITS".into(), "1".into()));
+            }
         }
         self.ready.lock().remove(id); // 起動のたびに、入力を受けられるようになるまで、エージェントの入力を止める
         let mut all_args = claude_args;
@@ -854,8 +870,12 @@ impl Hub {
 
     fn on_exit(&self, id: &str, code: i64, ms: i64) {
         self.ready.lock().remove(id);
+        let slept = self.sleep_req.lock().remove(id);
         let reason = if self.quitting.load(Ordering::SeqCst) {
             "app-quit"
+        } else if slept {
+            self.stop_req.lock().remove(id);
+            "slept"
         } else if self.stop_req.lock().remove(id) {
             "stopped"
         } else {
@@ -878,6 +898,7 @@ impl Hub {
     /// 人が文字を打ったら（端末の自動の応答・マウスの報告は除く）、そのセッションは「準備済み」とみなす。
     pub fn write_ordered(self: &Arc<Self>, id: &str, data: String) -> bool {
         if has_typed_input(&data) {
+            self.last_input.lock().insert(id.to_string(), now_ms());
             let is_claude = self.store.data.lock().sessions.iter().any(|s| s.id == id && s.kind == "claude");
             if is_claude && self.ptys.is_running(id) {
                 self.mark_ready(id);
@@ -1227,6 +1248,12 @@ impl Hub {
             let r = self.queue(id, text, if running { "starting" } else { "stopped" })?;
             if running {
                 self.deliver_inbox(id);
+            } else if Self::was_slept(&s) {
+                // Hub が休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）
+                self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
+                if let Err(e) = self.start_session(id, By::System) {
+                    self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80)));
+                }
             }
             return Ok(r);
         }
@@ -1378,6 +1405,93 @@ impl Hub {
             bail!("セッションが動いていません");
         }
         Ok(self.ptys.write(id, if how == "ctrl-c" { "\x03" } else { "\x1b" }))
+    }
+
+    // ---- 休ませる（軽くする）
+    /// Hub が休ませた会話か（最後の終わりの理由が「休止」）
+    pub fn was_slept(s: &Session) -> bool {
+        s.last_exit.as_ref().and_then(|e| e.get("reason")).and_then(|r| r.as_str()) == Some("slept")
+    }
+    /// 休ませてよいか：claude の会話で、入力を受けられる状態・Claude Code 自身が「idle（何もしていない）」・画面に開いていない・
+    /// 預かりが無い・渡している最中でない・出力も人の打鍵も idle_ms より前。どれか分からなければ、休ませない（安全な側）。
+    fn can_sleep(&self, s: &Session, idle_ms: i64) -> bool {
+        let id = s.id.as_str();
+        if s.kind != "claude" || !self.ptys.is_running(id) || !self.is_ready(id) {
+            return false;
+        }
+        if self.attached.read().contains_key(id) || self.delivering.lock().contains(id) {
+            return false;
+        }
+        if s.inbox.as_ref().map(|x| !x.is_empty()).unwrap_or(false) {
+            return false;
+        }
+        let now = now_ms();
+        if now - self.ptys.last_output_at(id) < idle_ms || now - self.last_input.lock().get(id).copied().unwrap_or(0) < idle_ms {
+            return false;
+        }
+        if self.prompt_visible(id) {
+            return false;
+        }
+        self.status.idle(id, self.ptys.pid(id))
+    }
+    /// 1 つの会話を休ませる（止める。終わりの理由は「休止」。連絡が来たら起こす）
+    pub fn sleep_session(&self, id: &str, why: &str) {
+        let name = self.session(id).map(|s| clean_label(&s.name, 80)).unwrap_or_default();
+        self.sleep_req.lock().insert(id.to_string());
+        self.stop_req.lock().insert(id.to_string());
+        self.ptys.stop(id);
+        self.audit("Hub", "sleep", &format!("「{name}」を休ませました（{why}）。連絡が来るか、▶ で続きから再開します"));
+    }
+    /// 休ませる見回り（30 秒ごと）。設定の分数（sleepIdleMin）が 0・無しなら、何もしない
+    pub fn run_sleeper(self: &Arc<Self>) {
+        let hub = self.clone();
+        std::thread::Builder::new()
+            .name("sleeper".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let min = hub.store.data.lock().settings.sleep_idle_min.unwrap_or(0);
+                if min == 0 {
+                    continue;
+                }
+                let idle_ms = min as i64 * 60_000;
+                let cands: Vec<Session> = hub.store.data.lock().sessions.iter().filter(|s| s.kind == "claude" && !s.archived).cloned().collect();
+                if cands.iter().all(|s| !hub.ptys.is_running(&s.id)) {
+                    continue;
+                }
+                hub.refresh_status(true);
+                for s in cands {
+                    if hub.can_sleep(&s, idle_ms) {
+                        hub.sleep_session(&s.id, &format!("{min} 分、動きがありませんでした"));
+                    }
+                }
+            })
+            .expect("糸を作れません");
+    }
+    /// 軽くする設定（人が画面で変える。MCP からは変えない）
+    pub fn set_light(&self, sleep_idle_min: Option<u32>, low_memory: Option<bool>) {
+        {
+            let mut d = self.store.data.lock();
+            if let Some(m) = sleep_idle_min {
+                d.settings.sleep_idle_min = Some(m.min(24 * 60));
+            }
+            if let Some(l) = low_memory {
+                d.settings.low_memory = Some(l);
+            }
+        }
+        self.store.save();
+        self.audit("人", "light", "軽くする設定を変更しました");
+    }
+    /// セッションの MCP の使い方（"all"：いつもどおり／"hub-only"：Hub が渡す MCP だけ）。人が画面で変える。次の起動から効く
+    pub fn set_mcp_mode(&self, id: &str, mode: &str) -> Result<()> {
+        if !["all", "hub-only"].contains(&mode) {
+            bail!("mode は all／hub-only");
+        }
+        self.with_session(id, |s| {
+            s.extra.insert("mcpMode".into(), json!(mode));
+        })?;
+        self.store.save();
+        self.emit_session(id);
+        Ok(())
     }
 
     /// 終わるとき：すべて止めて、保存する

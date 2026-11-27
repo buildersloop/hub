@@ -130,6 +130,7 @@ fn main() {
         hub.audit("Hub", "version", m);
     }
     hub.run_events(rx);
+    hub.run_sleeper();
     // 最後に操作した時刻を、まとめて保存する（打鍵のたびに保存しない）
     {
         let h = hub.clone();
