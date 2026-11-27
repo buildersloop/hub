@@ -65,14 +65,19 @@ fn private_bytes(_pid: u32) -> u64 {
     0
 }
 
-/// root とその子孫（skip の木は除く）
-fn tree(procs: &HashMap<u32, Proc>, root: u32, skip: &HashSet<u32>) -> Vec<u32> {
+/// 親 pid → 子 pid の一覧の表を作る
+fn build_kids(procs: &HashMap<u32, Proc>) -> HashMap<u32, Vec<u32>> {
     let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
     for (pid, p) in procs {
         if *pid != p.parent {
             kids.entry(p.parent).or_default().push(*pid);
         }
     }
+    kids
+}
+
+/// root とその子孫（skip の木は除く）。親子の表を受け取る形
+fn tree_with_kids(kids: &HashMap<u32, Vec<u32>>, root: u32, skip: &HashSet<u32>) -> Vec<u32> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     let mut seen = HashSet::new();
@@ -88,20 +93,27 @@ fn tree(procs: &HashMap<u32, Proc>, root: u32, skip: &HashSet<u32>) -> Vec<u32> 
     out
 }
 
+/// root とその子孫（skip の木は除く）
+fn tree(procs: &HashMap<u32, Proc>, root: u32, skip: &HashSet<u32>) -> Vec<u32> {
+    let kids = build_kids(procs);
+    tree_with_kids(&kids, root, skip)
+}
+
 /// そのプロセス自身と、その子孫の pid の一覧（cmd を通して起動した claude を見つけるため）
 pub fn process_tree(pid: u32) -> Vec<u32> {
     let procs = processes();
     tree(&procs, pid, &HashSet::new())
 }
 
-/// 複数のプロセスについて、それぞれ自身と子孫の pid の一覧を返す（スナップショットは 1 回だけ）
+/// 複数のプロセスについて、それぞれ自身と子孫の pid の一覧を返す（スナップショットと親子の表は 1 回だけ）
 pub fn process_trees(pids: &[Option<u32>]) -> Vec<Vec<u32>> {
     if pids.iter().all(|p| p.is_none()) {
         return vec![Vec::new(); pids.len()];
     }
     let procs = processes();
+    let kids = build_kids(&procs);
     let empty = HashSet::new();
-    pids.iter().map(|p| p.map(|pid| tree(&procs, pid, &empty)).unwrap_or_default()).collect()
+    pids.iter().map(|p| p.map(|pid| tree_with_kids(&kids, pid, &empty)).unwrap_or_default()).collect()
 }
 
 /// そのプロセスの子孫の数（端末の conhost は数えない）。休ませるかの判断に使う（裏で動くコマンド・サーバーがあれば増える）

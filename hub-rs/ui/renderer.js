@@ -311,14 +311,19 @@ function openNewSession() {
   const kind = el('select', {}, el('option', { value: 'claude', textContent: 'Claude Code（会話を保存・再開できる）' }), el('option', { value: 'shell', textContent: 'シェル（PowerShell）' }));
   const preset = el('select', {}, el('option', { value: '', textContent: '（なし）' }));
   const prompt = el('textarea', { placeholder: '最初の指示（任意）。外部への送信・公開は、指示の中でも、人の承認が要ります。' });
+  let chosen = null;
   const refill = () => { const b = bizOf(biz.value); preset.replaceChildren(el('option', { value: '', textContent: '（なし）' }), ...(b.presets || []).map((p, i) => el('option', { value: i, textContent: (p.by === 'agent' ? '🤖 ' : '') + p.name }))); };
   refill();
-  biz.onchange = refill;
-  preset.onchange = () => { const p = (bizOf(biz.value).presets || [])[preset.value]; if (p) { prompt.value = p.prompt; if (!name.value) name.value = p.name; } };
+  biz.onchange = () => { refill(); if (chosen) { prompt.value = ''; chosen = null; } };
+  preset.onchange = () => {
+    const p = preset.value !== '' ? (bizOf(biz.value).presets || [])[preset.value] : null;
+    if (p) { prompt.value = p.prompt; chosen = p; if (!name.value) name.value = p.name; }
+    else if (chosen) { prompt.value = ''; chosen = null; }
+  };
   modal([el('h3', { textContent: '新規セッション' }), el('label', { textContent: '事業' }), biz, el('label', { textContent: '名前' }), name, el('label', { textContent: '種類' }), kind,
     el('label', { textContent: 'プリセット' }), preset, el('label', { textContent: '最初の指示' }), prompt,
     el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: closeModal }),
-      el('button', { className: 'on', textContent: '作成して起動', onclick: async () => { const picked = preset.value !== '' ? (bizOf(biz.value).presets || [])[preset.value] : null; closeModal(); await api('session:create', { businessId: biz.value, name: name.value || undefined, kind: kind.value, prompt: prompt.value || undefined, preset: picked ? picked.name : undefined }); } }))]);
+      el('button', { className: 'on', textContent: '作成して起動', onclick: async () => { closeModal(); await api('session:create', { businessId: biz.value, name: name.value || undefined, kind: kind.value, prompt: prompt.value || undefined, preset: chosen ? chosen.name : undefined }); } }))]);
   name.focus();
 }
 async function openMcp() {
@@ -655,7 +660,9 @@ async function openChatLog() {
   };
   const statusLabel = (st) => st === 'queued' ? '[預かり]' : st === 'delivered' ? '[配達]' : '[送信]';
 
+  let seq = 0;
   const load = async () => {
+    const my = ++seq;
     const day = daySel.value;
     if (!day) {
       stat.textContent = '記録はまだありません。';
@@ -663,6 +670,7 @@ async function openChatLog() {
       return;
     }
     const rows = await api('chatlog:read', { day, business: bizSel.value || undefined, session: sessSel.value || undefined, q: qInp.value.trim() || undefined, limit: 2000 });
+    if (my !== seq) return;
     stat.textContent = `${day}：${rows.length} 件を表示（新しい順・最大 2000 件）`;
     if (!rows.length) {
       listBox.replaceChildren(el('div', { style: 'color:#8a8a8a;padding:12px;text-align:center', textContent: '条件に合う記録はありません。' }));

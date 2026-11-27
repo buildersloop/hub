@@ -69,9 +69,15 @@ impl Hub {
         if !Hub::in_dirs(&b, &root) {
             bail!("登録されたフォルダの外です：{root}（dir_upsert で、先に登録する）");
         }
+        // 会話の記録のフォルダ（とその中）は見せない
+        let log_key = Hub::key(&self.chatlog.dir().to_string_lossy());
+        let root_key = Hub::key(&root);
+        if root_key == log_key || root_key.starts_with(&format!("{log_key}\\")) {
+            bail!("Hub の会話の記録のフォルダは、見られません");
+        }
         const SKIP: &[&str] = &["node_modules", ".git", ".playwright-mcp", "dist", "__pycache__", ".venv"];
         let mut lines: Vec<String> = Vec::new();
-        fn walk(d: &Path, lvl: usize, depth: usize, max: usize, lines: &mut Vec<String>) {
+        fn walk(d: &Path, lvl: usize, depth: usize, max: usize, skip_key: &str, lines: &mut Vec<String>) {
             if lines.len() >= max {
                 return;
             }
@@ -86,13 +92,18 @@ impl Hub {
                 if SKIP.contains(&name.as_str()) {
                     continue;
                 }
+                let child = d.join(&name);
+                let ck = Hub::key(&child.to_string_lossy());
+                if ck == skip_key || ck.starts_with(&format!("{skip_key}\\")) {
+                    continue;
+                }
                 lines.push(format!("{}{}", "  ".repeat(lvl), if is_dir { format!("{name}/") } else { name.clone() }));
                 if is_dir && lvl < depth {
-                    walk(&d.join(&name), lvl + 1, depth, max, lines);
+                    walk(&child, lvl + 1, depth, max, skip_key, lines);
                 }
             }
         }
-        walk(Path::new(&root), 0, depth.min(4), max, &mut lines);
+        walk(Path::new(&root), 0, depth.min(4), max, &log_key, &mut lines);
         Ok(format!("{root}\n{}", lines.join("\n")))
     }
 

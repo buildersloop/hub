@@ -320,12 +320,37 @@ impl Hub {
         }
         abs
     }
-    fn key(p: &str) -> String {
+    pub(crate) fn key(p: &str) -> String {
         Self::norm(&Self::real(p))
     }
     fn is_unc_or_device(p: &str) -> bool {
         let t = p.trim().as_bytes();
         t.len() >= 2 && (t[0] == b'\\' || t[0] == b'/') && (t[1] == b'\\' || t[1] == b'/')
+    }
+    fn is_drive_root(p: &str) -> bool {
+        let t = p.trim().trim_end_matches(['\\', '/']);
+        let b = t.as_bytes();
+        b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    }
+    fn is_device_path(p: &str) -> bool {
+        let head: String = p.trim().chars().take(4).map(|c| if c == '/' { '\\' } else { c }).collect();
+        head == r"\\.\" || head == r"\\?\"
+    }
+    /// ネットワークドライブの実体（UNC）の検査：デバイスのパスは断り、割り当て先（drive_root_real）の中だけを通す（同じ場所は不可）
+    fn check_remote_unc(real: &str, drive_root_real: &str) -> Result<()> {
+        if Self::is_device_path(real) || Self::is_device_path(drive_root_real) {
+            bail!("ネットワークの共有・デバイスのパス（\\\\ で始まるもの）は登録できません");
+        }
+        let x = Self::norm(real);
+        let base = Self::norm(drive_root_real);
+        if base.is_empty() || !x.starts_with(&format!("{base}\\")) {
+            bail!("ネットワークの共有・デバイスのパス（\\\\ で始まるもの）は登録できません");
+        }
+        let parts = x.trim_start_matches(['\\', '/']).split(['\\', '/']).filter(|p| !p.is_empty()).count();
+        if parts <= 2 {
+            bail!("ドライブの直下は登録できません");
+        }
+        Ok(())
     }
     pub fn in_dirs(b: &Business, p: &str) -> bool {
         if Self::is_unc_or_device(p) {
@@ -356,22 +381,21 @@ impl Hub {
         let real = Self::real(raw);
         let x = Self::norm(&real);
         let in_or_eq = |a: &str, base: &str| a == base || a.starts_with(&format!("{base}\\"));
-        // ドライブの直下
-        let xb = x.as_bytes();
-        if xb.len() <= 3 && xb.len() >= 2 && xb[1] == b':' {
+        // ドライブの直下（入力のパスと、実際の場所の両方で見る。共有の中を指すネットワークドライブの Z:\ も断る）
+        let raw_norm = Self::norm(&resolve(raw));
+        if Self::is_drive_root(raw) || Self::is_drive_root(&raw_norm) || Self::is_drive_root(&x) {
             bail!("ドライブの直下は登録できません");
         }
         // 実際の場所が UNC（\\server\share\…）になる場合：
-        // ローカルのドライブからジャンクション等で UNC を指しているなら断る。ネットワークドライブ（Z:\ など）なら共有の直下だけ断る。
+        // ローカルのドライブからジャンクション等で UNC を指しているなら断る。ネットワークドライブなら、そのドライブの直下の実体の中だけを通す。
         if Self::is_unc_or_device(&real) {
             let abs = resolve(raw);
             if !is_remote_drive(&abs) {
                 bail!("ネットワークの共有・デバイスのパス（\\\\ で始まるもの）は登録できません");
             }
-            let parts = real.trim_start_matches(['\\', '/']).split(['\\', '/']).filter(|p| !p.is_empty()).count();
-            if parts <= 2 {
-                bail!("ドライブの直下は登録できません");
-            }
+            let drive_root = format!("{}:\\", abs.as_bytes()[0] as char);
+            let root_real = Self::real(&drive_root);
+            Self::check_remote_unc(&real, &root_real)?;
         }
         let home = Self::key(&home_dir().to_string_lossy());
         if in_or_eq(&home, &x) {
@@ -587,6 +611,10 @@ impl Hub {
         if self.ptys.is_running(id) {
             return Ok(self.session_public(id).unwrap_or(Value::Null));
         }
+        // 休ませた直後に人が ▶ で再開すると、古い起動の終わりの知らせは捨てられるため、印が残り、次の終わりを「休止」と記録してしまう
+        self.sleep_req.lock().remove(id);
+        self.slept_now.lock().remove(id);
+        self.baseline_kids.lock().remove(id);
         let mut id_args: Vec<String> = Vec::new();
         let data_dir = self.store.dir();
         let warn = |what: &str| {
@@ -967,6 +995,7 @@ impl Hub {
 
     fn on_exit(&self, id: &str, code: i64, ms: i64) {
         self.ready.lock().remove(id);
+        self.baseline_kids.lock().remove(id);
         let slept = self.sleep_req.lock().remove(id);
         let reason = if self.quitting.load(Ordering::SeqCst) {
             "app-quit"
@@ -1698,6 +1727,12 @@ impl Hub {
     }
     /// 全 Claude Code セッション（停止中も含む）の会話の記録（.jsonl）の増えた分を写す
     pub fn sync_chatlog(&self) {
+        if self.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        self.sync_chatlog_inner();
+    }
+    fn sync_chatlog_inner(&self) {
         if !self.chatlog_enabled() {
             return;
         }
@@ -1762,6 +1797,9 @@ impl Hub {
             .name("chatlog".into())
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(5));
+                if hub.quitting.load(Ordering::SeqCst) {
+                    break;
+                }
                 hub.sync_chatlog();
             })
             .expect("糸を作れません");
@@ -1778,7 +1816,8 @@ impl Hub {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(200)); // 終わりの知らせ（on_exit）が、記録を書く間
-        self.sync_chatlog();
+        self.sync_chatlog_inner();
+        self.chatlog.close();
         let _ = self.store.save_now();
     }
 }
@@ -1856,6 +1895,22 @@ mod tests {
         assert!(Hub::is_unc_or_device("\\\\?\\C:\\x"));
         assert!(Hub::is_unc_or_device("//server/share"));
         assert!(!Hub::is_unc_or_device("C:\\x"));
+    }
+
+    #[test]
+    fn drive_root_and_remote_unc_checks() {
+        let (hub, d) = test_hub();
+        // ドライブの直下は、入力の形でも断る
+        assert!(hub.assert_safe_folder("C:").unwrap_err().to_string().contains("ドライブの直下"));
+        assert!(hub.assert_safe_folder("C:\\").unwrap_err().to_string().contains("ドライブの直下"));
+        // ネットワークドライブの実体（UNC）の判定
+        assert!(Hub::check_remote_unc(r"\\.\x", r"\\server\share\sub").is_err());
+        assert!(Hub::check_remote_unc(r"\\?\x", r"\\server\share\sub").is_err());
+        assert!(Hub::check_remote_unc(r"\\server\share\sub\a", r"\\server\share\sub").is_ok());
+        assert!(Hub::check_remote_unc(r"\\server\share\sub", r"\\server\share\sub").is_err());
+        assert!(Hub::check_remote_unc(r"\\server\share\sub2\a", r"\\server\share\sub").is_err());
+        assert!(Hub::check_remote_unc(r"\\server\other\a", r"\\server\share\sub").is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

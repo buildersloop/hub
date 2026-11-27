@@ -9,7 +9,7 @@
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, OnceLock};
@@ -59,6 +59,8 @@ thread_local! {
     static CONTEXTS: RefCell<HashMap<String, WebContext>> = RefCell::new(HashMap::new());
     /// ログインのポップアップ（Hub が作った子ウィンドウ）：窓のハンドル → webview
     static POPUPS: RefCell<HashMap<isize, WebView>> = RefCell::new(HashMap::new());
+    /// 作成中のポップアップの数（上限の判定に含める）
+    static POPUPS_BUILDING: Cell<usize> = const { Cell::new(0) };
 }
 
 // ---- ログインのポップアップ（大きさ・位置つきの window.open）
@@ -70,7 +72,7 @@ mod popup_window {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, PostMessageW, RegisterClassW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
@@ -102,9 +104,8 @@ mod popup_window {
                 std::thread::spawn(move || {
                     if let Some(app) = crate::APP.get() {
                         let _ = app.run_on_main_thread(move || {
-                            super::POPUPS.with(|p| {
-                                p.borrow_mut().remove(&key);
-                            })
+                            let v = super::POPUPS.with(|p| p.borrow_mut().remove(&key));
+                            drop(v);
                         });
                     }
                 });
@@ -147,6 +148,9 @@ mod popup_window {
                 Some(hwnd)
             }
         }
+    }
+    pub fn is_alive(hwnd: HWND) -> bool {
+        unsafe { IsWindow(hwnd) != 0 }
     }
     pub fn close(hwnd: isize) {
         unsafe {
@@ -201,10 +205,23 @@ fn deny_download(emit: &Emit, url: &str) -> bool {
 #[cfg(windows)]
 fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment, profile: String, business: String, features: &wry::NewWindowFeatures) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
     use wry::WebViewBuilderExtWindows;
-    // ポップアップは 5 つまで（窓を重ねて増やされないように）
-    if POPUPS.with(|p| p.borrow().len()) >= 5 {
+    struct BuildingGuard;
+    impl BuildingGuard {
+        fn new() -> Self {
+            POPUPS_BUILDING.with(|c| c.set(c.get() + 1));
+            Self
+        }
+    }
+    impl Drop for BuildingGuard {
+        fn drop(&mut self) {
+            POPUPS_BUILDING.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+    // ポップアップは 5 つまで（作っている途中も数え、窓を重ねて増やされないように）
+    if POPUPS.with(|p| p.borrow().len()) + POPUPS_BUILDING.with(|c| c.get()) >= 5 {
         return None;
     }
+    let _building = BuildingGuard::new();
     let (w, h) = features.size.map(|s| (s.width.clamp(300.0, 1600.0) as i32, s.height.clamp(300.0, 1200.0) as i32)).unwrap_or((540, 760));
     let emit = me.emit.clone();
     let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
@@ -235,6 +252,11 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
             return None;
         }
     };
+    // 作っている間に窓が閉じられていたら、登録せずに手放す
+    if !popup_window::is_alive(hwnd) {
+        drop(view);
+        return None;
+    }
     let core = view.webview();
     harden(&core);
     // ページが window.close() を呼んだら、窓を閉じる
@@ -552,7 +574,15 @@ impl Browser {
         if let Some(t) = self.info.lock().iter_mut().find(|t| t.id == tab) {
             t.loading = true;
         }
-        on_main(&self.app, move || with_tab(&t2, |v| v.load_url(&u2).map_err(|e| anyhow!("{e}"))))???;
+        let loaded = on_main(&self.app, move || with_tab(&t2, |v| v.load_url(&u2).map_err(|e| anyhow!("{e}"))))
+            .and_then(|r| r)
+            .and_then(|r| r);
+        if let Err(e) = loaded {
+            if let Some(t) = self.info.lock().iter_mut().find(|t| t.id == tab) {
+                t.loading = false;
+            }
+            return Err(e);
+        }
         // 読み込みの終わりを、少し待つ
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(250));

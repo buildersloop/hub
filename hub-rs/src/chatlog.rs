@@ -4,7 +4,7 @@
 //
 // 安全：
 //  - MCP のツールからは読めないようにする（全事業の会話・貼り付けた秘密の値が入りうるため）。mcp.rs は、このファイルに触れない。
-//  - log フォルダ（とその親・中）は、作業フォルダ・登録フォルダにできない（hub.rs の assert_safe_folder）。
+//  - log フォルダ（とその中）は、作業フォルダ・登録フォルダにできない（親は可。MCP の dir_tree も、log フォルダは見せない）。
 //  - 残すのは、文字の会話・ツールの名前・連絡だけ。ツールの引数・結果・thinking・要約の本文・Hub の合言葉・接続の秘密の値は残さない。
 use anyhow::{bail, Result};
 use parking_lot::Mutex;
@@ -12,6 +12,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::activity::{flag, human_text, is_compact_summary, parse_iso, text_of};
 use crate::store::fix_lone_surrogates;
@@ -256,6 +257,8 @@ pub struct ChatLog {
     offsets: Mutex<HashMap<String, u64>>,
     /// /clear などで見つけた、Hub のセッション ID とは別の会話の ID
     extra_convs: Mutex<HashMap<String, HashSet<String>>>,
+    /// アプリ終了で閉じたあとは、書き込みも写しもしない
+    closed: AtomicBool,
 }
 
 impl ChatLog {
@@ -273,7 +276,15 @@ impl ChatLog {
             sync_lock: Mutex::new(()),
             offsets: Mutex::new(offsets),
             extra_convs: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
         }
+    }
+
+    /// 終了時に閉じる（いま書いている最中の分が終わるのを待ってから、以降の書き込みを止める）
+    pub fn close(&self) {
+        let _sg = self.sync_lock.lock();
+        let _wg = self.write_lock.lock();
+        self.closed.store(true, Ordering::SeqCst);
     }
 
     pub fn dir(&self) -> &Path {
@@ -304,6 +315,9 @@ impl ChatLog {
     /// sync_file と同じ。（写した行数, 読み進めたバイト数）を返す（1 回の見回りで読む量の上限に使う）
     pub fn sync_file_counted(&self, file: &Path, meta: &SessionMeta) -> Result<(usize, u64)> {
         let _sg = self.sync_lock.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok((0, 0));
+        }
         self.sync_file_inner(file, meta, MAX_CHUNK)
     }
 
@@ -316,8 +330,11 @@ impl ChatLog {
             return Ok((0, 0));
         }
         if size < offset {
-            // ファイルが小さくなった（書き直された）：最初から読み直す
+            // ファイルが小さくなった（書き直された）：最初から読み直す（改行が無いまま戻っても古い位置が残らないよう、先に 0 を保存）
             offset = 0;
+            let _wg = self.write_lock.lock();
+            self.offsets.lock().insert(key.clone(), 0);
+            self.save_offsets_locked()?;
         }
         let to_read = (size - offset).min(max_chunk);
         let mut f = std::fs::File::open(file)?;
@@ -375,6 +392,9 @@ impl ChatLog {
         }
         let line = serde_json::to_string(&val)?;
         let _wg = self.write_lock.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.dir)?;
         self.append_lines_locked(&day, &[line])
     }
@@ -861,6 +881,113 @@ mod tests {
         let _ = hub.send_from_agent(to_id, "2通目", true, Some("2通目"), Some("unknown-sender")).unwrap();
         let rows2 = hub.chatlog.read_day(&day, None, None, None, 10).unwrap();
         assert_eq!(rows2.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn close_stops_record_send_and_sync_file() {
+        let d = tmpdir("closed");
+        let log_dir = d.join("log");
+        let tr = d.join("conv.jsonl");
+        std::fs::write(&tr, format!("{}\n", r#"{"type":"user","timestamp":"2026-11-27T07:00:00.000Z","message":{"content":"書いた"}}"#)).unwrap();
+        let cl = ChatLog::with_dir(log_dir.clone(), DirSource::UserData);
+        cl.close();
+
+        let sm = SendMeta {
+            business: "hub".into(),
+            business_name: "Hub".into(),
+            from: "A".into(),
+            from_id: "s1".into(),
+            to: "B".into(),
+            to_id: "s2".into(),
+            to_role: "B".into(),
+            status: "sent",
+            text: "連絡".into(),
+        };
+        assert!(cl.record_send(&sm).is_ok());
+        assert_eq!(cl.sync_file(&tr, &sample_meta()).unwrap(), 0);
+        assert!(cl.list_days().is_empty());
+        assert!(!log_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn truncated_without_newline_resets_saved_offset() {
+        let d = tmpdir("trunc-nonl");
+        let log_dir = d.join("log");
+        let tr = d.join("conv.jsonl");
+        let cl = ChatLog::with_dir(log_dir.clone(), DirSource::UserData);
+        let meta = sample_meta();
+
+        // 1. 大きなファイルを写して、読んだ位置を進める
+        let big = format!(
+            "{}\n{}\n",
+            r#"{"type":"user","timestamp":"2026-11-27T07:00:00.000Z","message":{"content":"元の長い1行目ああああああああああああああああ"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-27T07:01:00.000Z","message":{"content":"元の長い2行目いいいいいいいいいいいいいいいい"}}"#,
+        );
+        std::fs::write(&tr, &big).unwrap();
+        assert_eq!(cl.sync_file(&tr, &meta).unwrap(), 2);
+
+        // 2. 書き直して小さくする（改行なし）→ 読んだ位置が 0 に戻る
+        let head = r#"{"type":"user","timestamp":"2026-11-27T07:02:00.000Z","message":{"content":"書き直し1"#;
+        std::fs::write(&tr, head).unwrap();
+        assert_eq!(cl.sync_file(&tr, &meta).unwrap(), 0);
+
+        // 3. 改行のある行を書き足して元の大きさ以上にしても、最初の行から写される
+        let tail_and_more = format!(
+            "{}\n{}\n{}\n",
+            r#"行目"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-27T07:03:00.000Z","message":{"content":"書き直し2行目うううううううううううううううう"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-27T07:04:00.000Z","message":{"content":"書き直し3行目ええええええええええええええええ"}}"#,
+        );
+        {
+            let mut h = std::fs::OpenOptions::new().append(true).open(&tr).unwrap();
+            write!(h, "{tail_and_more}").unwrap();
+        }
+        assert!(std::fs::metadata(&tr).unwrap().len() >= big.len() as u64);
+        let cl2 = ChatLog::with_dir(log_dir.clone(), DirSource::UserData);
+        assert_eq!(cl2.sync_file(&tr, &meta).unwrap(), 3);
+        let day = cl2.list_days()[0].clone();
+        let rows = cl2.read_day(&day, None, None, None, 100).unwrap();
+        let texts: Vec<&str> = rows.iter().filter_map(|r| r["text"].as_str()).collect();
+        assert!(texts.contains(&"書き直し1行目"), "最初の行から写されること：{texts:?}");
+        assert!(texts.contains(&"書き直し2行目うううううううううううううううう"));
+        assert!(texts.contains(&"書き直し3行目ええええええええええええええええ"));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dir_tree_hides_and_rejects_chatlog_dir() {
+        let d = tmpdir("dirtree");
+        let data_dir = d.join("data");
+        let parent_dir = d.join("app");
+        let log_dir = parent_dir.join("log");
+        let sub_log = log_dir.join("sub");
+        let ok_dir = parent_dir.join("visible");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&sub_log).unwrap();
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::write(log_dir.join("2026-11-27.jsonl"), "secret").unwrap();
+        std::fs::write(ok_dir.join("hello.txt"), "hi").unwrap();
+
+        let (store, _) = crate::store::Store::open(data_dir.join("hub.json"), Some(d.clone())).unwrap();
+        store.data.lock().businesses[0].cwd = parent_dir.to_string_lossy().to_string();
+        let (hub, _rx) = crate::hub::Hub::new_with_chatlog(store, Box::new(|_, _| {}), ChatLog::with_dir(log_dir.clone(), DirSource::Exe));
+        let biz = hub.store.data.lock().businesses[0].id.clone();
+
+        // 親フォルダをたどるとき、log フォルダは飛ばす
+        let tree = hub.dir_tree(&biz, None, 3, 100).unwrap();
+        assert!(tree.contains("visible/"), "{tree}");
+        assert!(tree.contains("hello.txt"), "{tree}");
+        assert!(!tree.contains("log/"), "{tree}");
+        assert!(!tree.contains("2026-11-27.jsonl"), "{tree}");
+
+        // log フォルダ自身・その中を指定したら断る
+        assert!(hub.dir_tree(&biz, Some(&log_dir.to_string_lossy()), 2, 100).unwrap_err().to_string().contains("会話の記録のフォルダ"));
+        assert!(hub.dir_tree(&biz, Some(&sub_log.to_string_lossy()), 2, 100).unwrap_err().to_string().contains("会話の記録のフォルダ"));
 
         let _ = std::fs::remove_dir_all(&d);
     }

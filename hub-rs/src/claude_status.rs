@@ -328,14 +328,21 @@ impl ClaudeStatus {
         if at.elapsed() > self.max_age {
             return false;
         }
-        let e = map.get(session_id).or_else(|| {
-            if pids.is_empty() {
-                None
-            } else {
-                map.values().find(|e| e.pid.map(|p| pids.contains(&p)).unwrap_or(false))
+        if let Some(e) = map.get(session_id) {
+            return e.status == "idle";
+        }
+        if pids.is_empty() {
+            return false;
+        }
+        // pid で探すときは、一致するものが 1 つ以上あり、かつすべて idle のときだけ true（安全な側）
+        let mut found = false;
+        for e in map.values().filter(|e| e.pid.map(|p| pids.contains(&p)).unwrap_or(false)) {
+            found = true;
+            if e.status != "idle" {
+                return false;
             }
-        });
-        e.map(|e| e.status == "idle").unwrap_or(false)
+        }
+        found
     }
 
     /// その会話の状態（idle・busy・waiting など。分からなければ空）
@@ -444,5 +451,24 @@ mod tests {
         let none = ClaudeStatus::with_runner(None, || None);
         none.refresh(true, &[]);
         assert!(!none.waiting("z", &[]));
+    }
+
+    #[test]
+    fn idle_by_pid_requires_all_matching_entries_idle() {
+        let d = tmp();
+        std::fs::write(d.join("1.json"), r#"{"pid":10,"sessionId":"s1","status":"idle"}"#).unwrap();
+        std::fs::write(d.join("2.json"), r#"{"pid":11,"sessionId":"s2","status":"busy"}"#).unwrap();
+        std::fs::write(d.join("3.json"), r#"{"pid":12,"sessionId":"s3","status":"idle"}"#).unwrap();
+        let cs = ClaudeStatus::with_runner(Some(d.clone()), || None);
+        cs.refresh(true, &[]);
+        // ID で見つかればその状態
+        assert!(cs.idle("s1", &[11]));
+        assert!(!cs.idle("s2", &[10]));
+        // pid で探すとき：合う 2 つのうち 1 つが busy なら false、すべて idle なら true、該当なしは false
+        assert!(!cs.idle("unknown", &[10, 11]));
+        assert!(cs.idle("unknown", &[10, 12]));
+        assert!(!cs.idle("unknown", &[99]));
+        assert!(!cs.idle("unknown", &[]));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

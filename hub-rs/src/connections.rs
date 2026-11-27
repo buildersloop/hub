@@ -133,11 +133,12 @@ impl Hub {
         if !["http", "stdio"].contains(&ty) {
             bail!("type は http か stdio");
         }
-        let id = i.get("id").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        // 接続の id は UUID の形だけ（秘密の値を渡す変数の名前に使うため。ほかの変数と重ならないように）
-        if uuid::Uuid::parse_str(&id).is_err() {
-            bail!("接続の id が正しくありません");
-        }
+        let raw_id = i.get("id").and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        // 接続の id は UUID の形だけ（小文字・ハイフンつきにそろえる。秘密の値を渡す変数の名前に {…} 等が入らないように）
+        let id = uuid::Uuid::parse_str(&raw_id)
+            .map_err(|_| anyhow!("接続の id が正しくありません"))?
+            .hyphenated()
+            .to_string();
         let mut c = json!({ "id": id, "name": name, "catalogId": i.get("catalogId").and_then(|v| v.as_str()).map(|s| s.chars().take(40).collect::<String>()), "type": ty, "secretNames": [], "plainEnv": {} });
         if self.conns().iter().any(|x| x["name"] == json!(name) && x["id"] != json!(id)) {
             bail!("「{name}」は、すでにあります");
@@ -394,7 +395,7 @@ mod tests {
             return;
         }
         let hub = test_hub();
-        let secret = "ghp_THIS-IS-A-TEST-SECRET-123";
+        let secret = "test-secret-NOT-REAL-123";
         let mut i = Map::new();
         i.insert("name".into(), json!("github"));
         i.insert("type".into(), json!("stdio"));
@@ -436,5 +437,18 @@ mod tests {
     fn catalog_is_valid() {
         let v: Value = serde_json::from_str(CATALOG).unwrap();
         assert_eq!(v.as_array().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn conn_id_is_normalized_to_hyphenated_uuid() {
+        let hub = test_hub();
+        let mut i = Map::new();
+        i.insert("id".into(), json!("{12345678-1234-1234-1234-123456789ABC}"));
+        i.insert("name".into(), json!("sample"));
+        i.insert("type".into(), json!("http"));
+        i.insert("url".into(), json!("https://example.com/mcp"));
+        let c = hub.conn_upsert(&i).unwrap();
+        assert_eq!(c["id"], json!("12345678-1234-1234-1234-123456789abc"));
+        assert_eq!(hub.conn_list()[0]["id"], json!("12345678-1234-1234-1234-123456789abc"));
     }
 }
