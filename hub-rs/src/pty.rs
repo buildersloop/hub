@@ -565,6 +565,13 @@ impl PtyManager {
         while !b.0.is_char_boundary(start) {
             start += 1;
         }
+        // 控えが切れているときは、次の行の頭から描き直す（行や色の制御の途中から始めない）
+        if start > 0 {
+            if let Some(i) = b.0[start..].find('
+') {
+                start += i + 1;
+            }
+        }
         (format!("{}{modes}", &b.0[start..]), b.1, r.gen)
     }
 
@@ -581,9 +588,16 @@ impl PtyManager {
     /// 画面の文字（制御を除く）。JS 版の readText と同じ作り：最後に画面を消したあとの出力を、文字に直す。
     pub fn read_text(&self, id: &str, max_chars: usize) -> String {
         let Some(r) = self.get(id) else { return String::new() };
-        let b = r.buf.lock();
-        let t = strip_ansi(after_last_clear(&b.0));
-        drop(b);
+        // 鍵を持つのは、末尾を写すあいだだけ（出力を読む糸を止めない）。確認の検出に使うのは、末尾の数千字なので、末尾 128KB で足りる
+        let tail = {
+            let b = r.buf.lock();
+            let mut start = b.0.len().saturating_sub(128 * 1024);
+            while !b.0.is_char_boundary(start) {
+                start += 1;
+            }
+            b.0[start..].to_string()
+        };
+        let t = strip_ansi(after_last_clear(&tail));
         let joined = t.split('\n').map(|l| l.trim_end()).collect::<Vec<_>>().join("\n");
         let mut squeezed = String::with_capacity(joined.len());
         let mut nl = 0;

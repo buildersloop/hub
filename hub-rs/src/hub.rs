@@ -596,6 +596,19 @@ impl Hub {
         Ok(self.session_public(id).unwrap_or(Value::Null))
     }
 
+    /// Claude Code の会話の状態を取り直す（Hub が動かしている claude の会話を渡し、状態のファイルに無ければ、これまでの方法でも聞く）
+    pub fn refresh_status(&self, force: bool) {
+        let expected: Vec<(String, Option<u32>)> = {
+            let d = self.store.data.lock();
+            d.sessions.iter().filter(|s| s.kind == "claude" && self.ptys.is_running(&s.id)).map(|s| (s.id.clone(), self.ptys.pid(&s.id))).collect()
+        };
+        self.status.refresh(force, &expected);
+    }
+    /// Claude Code が「この会話は、人の答えを待っている」と知らせているか
+    pub fn is_waiting(&self, id: &str) -> bool {
+        self.status.waiting(id, self.ptys.pid(id))
+    }
+
     /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」（安全な側）
     pub fn prompt_visible(&self, id: &str) -> bool {
         looks_like_permission_prompt(&self.ptys.read_text(id, 2500)) || looks_like_permission_prompt(&self.ptys.screen_text(id))
@@ -619,12 +632,12 @@ impl Hub {
                 let quiet = now_ms() - hub.ptys.last_output_at(&id);
                 let drawn = hub.ptys.snapshot_len(&id) > 200;
                 if drawn && quiet > 1800 && t0.elapsed() > Duration::from_millis(3500) && !hub.prompt_visible(&id) {
-                    hub.status.refresh(false);
+                    hub.refresh_status(false);
                     if !hub.ptys.is_running(&id) || hub.is_ready(&id) {
                         return;
                     }
                     let still_quiet = now_ms() - hub.ptys.last_output_at(&id) > 1800;
-                    if still_quiet && !hub.status.waiting(&id) && !hub.prompt_visible(&id) {
+                    if still_quiet && !hub.is_waiting(&id) && !hub.prompt_visible(&id) {
                         hub.mark_ready(&id);
                         return;
                     }
@@ -924,14 +937,14 @@ impl Hub {
                     // 画面に確認が見えているあいだは、Claude Code に聞かずに待つ
                     let mut blocked = hub.prompt_visible(&id);
                     if !blocked {
-                        hub.status.refresh(false);
+                        hub.refresh_status(false);
                         if !hub.ptys.is_running(&id) {
                             if let Some(f) = on_give_up {
                                 f("stopped");
                             }
                             return;
                         }
-                        blocked = hub.prompt_visible(&id) || hub.status.waiting(&id);
+                        blocked = hub.prompt_visible(&id) || hub.is_waiting(&id);
                     }
                     if blocked {
                         if !time_up {
@@ -973,7 +986,7 @@ impl Hub {
         std::thread::spawn(move || {
             // 文字を打った「あと」に、Claude Code 自身にも聞き始める（間の 600ms と重ねる）
             let h2 = hub.clone();
-            let fresh = std::thread::spawn(move || h2.status.refresh(true));
+            let fresh = std::thread::spawn(move || h2.refresh_status(true));
             std::thread::sleep(Duration::from_millis(600));
             let _ = fresh.join();
             if !hub.ptys.is_running(&id) {
@@ -982,7 +995,7 @@ impl Hub {
                 }
                 return;
             }
-            if hub.prompt_visible(&id) || hub.status.waiting(&id) {
+            if hub.prompt_visible(&id) || hub.is_waiting(&id) {
                 let name = hub.session(&id).map(|s| clean_label(&s.name, 80)).unwrap_or_else(|| id.clone());
                 hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面か、入力した文の中に、確認の画面に使われる語（「Do you want to proceed」など）があったか、Claude Code が確認の答えを待っていたためです。画面を確かめて、問題がなければ Enter を押してください。"));
                 if let Some(f) = done {
@@ -1162,7 +1175,7 @@ impl Hub {
         Ok(())
     }
     fn assert_not_waiting(&self, id: &str) -> Result<()> {
-        if self.status.waiting(id) {
+        if self.is_waiting(id) {
             bail!("Claude Code が、権限の確認などの答えを待っています（画面の文字では見つからない確認も含む）。エージェントからは、Enter・文字・キーを送れません。人がアプリの画面で答えてください");
         }
         Ok(())
