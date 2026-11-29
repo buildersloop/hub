@@ -267,6 +267,17 @@ check('活動の読み取り：コマンドも、編集・読んだファイル�
   assert.strictEqual(a.edited.length, 0, '2 日前の編集も出さない（これまでどおり）');
   assert.deepStrictEqual(activity.readActivity(f, { sinceMs: 3 * 24 * 3600 * 1000 }).commands.map((c) => c.command), ['npm test', 'npm run notime', 'npm run old'], '範囲を広げれば出る');
 });
+check('活動の読み取り：Windows の PowerShell の道具で動かしたコマンドも、Bash と同じく「実行：」に出す', () => {
+  const f = mkTranscript([
+    asst(6, [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }]),
+    asst(4, [{ type: 'tool_use', name: 'PowerShell', input: { command: 'Get-ChildItem src' } }]),
+    asst(3, [{ type: 'tool_use', name: 'PowerShell', input: {} }]),   // コマンドの無い呼び出しは拾わない
+    asst(2, [{ type: 'tool_use', name: 'Monitor', input: { command: 'tail -f log' } }]),   // シェルの道具でないものは、これまでどおり拾わない
+  ]);
+  const a = activity.readActivity(f);
+  assert.deepStrictEqual(a.commands.map((c) => c.command), ['Get-ChildItem src', 'git status'], '新しい順');
+  assert.strictEqual(a.tools, 4, '道具の数は、これまでどおり全部数える');
+});
 check('活動の読み取り：記録がなければ、空（落ちない）', () => {
   assert.strictEqual(activity.readActivity('C:\\no\\such.jsonl').exists, false);
 });
