@@ -256,6 +256,17 @@ check('session_read の会話：記録の時刻が無い・壊れている行は
   assert.ok(/^\[--:--\] 人：壊れた時刻\n\[--:--\] 人：時刻なし\n\[--:--\] Claude：はい\n\[\d\d:\d\d\] 人：ふつう$/.test(conv), conv);
   assert.strictEqual(activity.readActivity(f).lastUserPrompt, 'ふつう', '活動の読み取りも落ちない');
 });
+check('活動の読み取り：コマンドも、編集・読んだファイルと同じく、最近のものだけ（古いコマンドを「実行：」に出さない）', () => {
+  const f = mkTranscript([
+    asst(2 * 24 * 60, [{ type: 'tool_use', name: 'Bash', input: { command: 'npm run old' } }, { type: 'tool_use', name: 'Edit', input: { file_path: 'G:\\x\\old.js' } }]),
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm run notime' } }] } },
+    asst(5, [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }]),
+  ]);
+  const a = activity.readActivity(f);
+  assert.deepStrictEqual(a.commands.map((c) => c.command), ['npm test', 'npm run notime'], '2 日前のコマンドは出さない・時刻の無い行は残す・新しい順');
+  assert.strictEqual(a.edited.length, 0, '2 日前の編集も出さない（これまでどおり）');
+  assert.deepStrictEqual(activity.readActivity(f, { sinceMs: 3 * 24 * 3600 * 1000 }).commands.map((c) => c.command), ['npm test', 'npm run notime', 'npm run old'], '範囲を広げれば出る');
+});
 check('活動の読み取り：記録がなければ、空（落ちない）', () => {
   assert.strictEqual(activity.readActivity('C:\\no\\such.jsonl').exists, false);
 });

@@ -66,10 +66,12 @@ function readActivity(file, { sinceMs = 6 * 3600 * 1000 } = {}) {
       }
     }
   }
-  const recent = (m) => [...m.values()].filter((x) => !x.at || now - x.at < sinceMs).sort((a, b) => b.at - a.at);
+  const isRecent = (x) => !x.at || now - x.at < sinceMs;   // 時刻の無い行は、残す
+  const recent = (m) => [...m.values()].filter(isRecent).sort((a, b) => b.at - a.at);
   out.edited = recent(edited).slice(0, 30);
   out.read = recent(read).slice(0, 10);
-  out.commands = out.commands.slice(-6).reverse();
+  // コマンドも、編集・読んだファイルと同じく、最近のものだけ（昨日の会話を再開したとき、昨日のコマンドを「実行：」に出さない）。並びは、記録の順の新しい順。
+  out.commands = out.commands.filter(isRecent).slice(-6).reverse();
   return out;
 }
 
