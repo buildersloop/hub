@@ -1013,6 +1013,30 @@ check('保存：「無い」以外の読み込みの失敗では、新しく始�
   assert.throws(() => new Store(f, def, { workRoot: path.join(d, 'w') }), /読めませんでした/);
   assert.ok(fs.statSync(f).isDirectory(), '元のものは、そのまま');
 });
+check('保存：JSON として読めても、中身がオブジェクトでない（null・配列・数・文字）なら、壊れたファイルとして残し、既定で起動する', () => {
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  for (const raw of ['null', '[]', '[{"a":1}]', '123', '"x"', 'true']) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubnonobj-'));
+    const f = path.join(d, 'hub.json');
+    fs.writeFileSync(f, raw);
+    const s = new Store(f, def, { workRoot: path.join(d, 'w') });
+    assert.ok(s.data.businesses.length > 0 && s.data.settings.token, `${raw}：既定で起動する`);
+    const broken = fs.readdirSync(d).filter((x) => x.startsWith('hub.json.broken-'));
+    assert.strictEqual(broken.length, 1, `${raw}：元のファイルを残す`);
+    assert.strictEqual(fs.readFileSync(path.join(d, broken[0]), 'utf8'), raw);
+    const token = s.data.settings.token;
+    const again = new Store(f, def, { workRoot: path.join(d, 'w') });   // 配列のまま保存すると、設定が消え、合言葉が毎回変わる
+    assert.strictEqual(again.data.settings.token, token, `${raw}：直したあとは、設定（合言葉）が保たれる`);
+  }
+});
+check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
+  const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
+  const mk = (name, body) => { fs.mkdirSync(path.join(ad, name), { recursive: true }); fs.writeFileSync(path.join(ad, name, 'hub.json'), body); };
+  mk('buildersloop-hub-v6', '{}'); mk('buildersloop-hub-v7', 'null');
+  assert.strictEqual(findInheritSource(ad, 'V8').from, 'V6');
+  mk('buildersloop-hub-v7', '[]');
+  assert.strictEqual(findInheritSource(ad, 'V8').from, 'V6');
+});
 check('版の主な変更：CHANGELOG の節から、太字の項目を取り出して 1 行にする', () => {
   const { versionSection, versionHighlights, versionNotice } = require('../src/changelog');
   const md = [
