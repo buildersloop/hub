@@ -6,6 +6,8 @@ const crypto = require('crypto');
 
 // 見本の事業の作業フォルダを置く場所（ホームフォルダそのものは、作業フォルダにしない：エージェントが読める範囲が広がりすぎるため）
 const defaultWorkRoot = () => path.join(os.homedir(), 'BuildersLoopHub');
+// 保存のデータとして使えるか（ふつうのオブジェクト。null・配列は除く）
+const isDataObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
 
 class Store {
   // opts.workRoot：作業フォルダが空の事業に、作るフォルダの親（試験では、一時フォルダを渡す）
@@ -20,7 +22,12 @@ class Store {
       raw = null;
     }
     if (raw !== null) {
-      try { data = JSON.parse(raw); } catch {
+      try {
+        data = JSON.parse(raw);
+        // JSON として読めても、中身がオブジェクトでない（null・配列・数・文字）ものは、壊れたファイルと同じに扱う。
+        // 配列のまま使うと、保存のたびに設定が消え（合言葉も毎回変わる）、数・文字では起動の途中で落ちるため。
+        if (!isDataObject(data)) throw new Error('not an object');
+      } catch {
         // 読めない（手で直して書き間違えた等）：上書きする前に、元のファイルを残す
         data = null;
         try { fs.renameSync(file, `${file}.broken-${new Date().toISOString().replace(/[:.]/g, '-')}`); } catch { /* 残せなくても、起動はする */ }
@@ -57,7 +64,8 @@ class Store {
   }
 }
 
-const readableJson = (f) => { try { JSON.parse(fs.readFileSync(f, 'utf8')); return true; } catch { return false; } };
+// 引き継ぎに使えるか（読めて、中身がオブジェクト。Store が壊れたファイルと扱うものは、引き継がない）
+const readableJson = (f) => { try { return isDataObject(JSON.parse(fs.readFileSync(f, 'utf8'))); } catch { return false; } };
 
 // 版の引き継ぎ：新しい版（V<n>）を初めて起動したとき、どのデータ（hub.json）をコピーするか。
 // 直前の版から順に（V<n-1>、V<n-2>…）探し、読める hub.json がある、いちばん新しい版を使う。どれも無ければ、版のない旧版（buildersloop-hub）。
