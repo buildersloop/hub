@@ -159,7 +159,8 @@ impl State {
                         } else if name == "Read" && f.is_some() {
                             let f = f.unwrap();
                             self.read.insert(norm(f), Touch { path: f.into(), at });
-                        } else if name == "Bash" {
+                        } else if name == "Bash" || name == "PowerShell" {
+                            // コマンドを動かす道具。Windows の Claude Code は、Bash のほかに PowerShell の道具も使う（どちらも input.command）
                             if let Some(c) = inp.get("command").and_then(|x| x.as_str()) {
                                 self.commands.push((slice_utf16(c, 160), at));
                                 if self.commands.len() > 6 {
@@ -184,7 +185,8 @@ impl State {
             "exists": true,
             "edited": recent(&self.edited, 30),
             "read": recent(&self.read, 10),
-            "commands": self.commands.iter().rev().map(|(c, at)| json!({ "command": c, "at": at })).collect::<Vec<_>>(),
+            // コマンドも、編集・読んだファイルと同じく、最近のものだけ（昨日の会話を再開したとき、昨日のコマンドを「実行：」に出さない）
+            "commands": self.commands.iter().rev().filter(|(_, at)| *at == 0 || now - *at < SINCE_MS).map(|(c, at)| json!({ "command": c, "at": at })).collect::<Vec<_>>(),
             "lastUserPrompt": self.last_user_prompt,
             "lastAssistantText": self.last_assistant_text,
             "lastAt": self.last_at,
@@ -436,6 +438,20 @@ mod tests {
         assert!(conv.contains("会話が要約されました"));
         assert!(!conv.contains("ひみつの要約"), "{conv}");
         assert!(conv.contains("（ツール：Edit）"));
+    }
+
+    #[test]
+    fn commands_are_recent_and_include_powershell() {
+        let d = std::env::temp_dir().join(format!("blh-act-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("s.jsonl");
+        let old = r#"{"type":"assistant","timestamp":"2000-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"old-cmd"}}]}}"#;
+        let ps = r#"{"type":"assistant","timestamp":"2099-01-01T00:00:00Z","message":{"content":[{"type":"tool_use","name":"PowerShell","input":{"command":"Get-ChildItem"}}]}}"#;
+        std::fs::write(&f, format!("{old}\n{ps}\n")).unwrap();
+        let a = ActivityReader::default().read(&f);
+        let cmds: Vec<&str> = a["commands"].as_array().unwrap().iter().filter_map(|c| c["command"].as_str()).collect();
+        assert_eq!(cmds, vec!["Get-ChildItem"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
