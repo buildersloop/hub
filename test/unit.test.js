@@ -1029,6 +1029,36 @@ check('保存：JSON として読めても、中身がオブジェクトでな�
     assert.strictEqual(again.data.settings.token, token, `${raw}：直したあとは、設定（合言葉）が保たれる`);
   }
 });
+check('保存：settings・ui・sessions・businesses の形が違っても、起動して、使える形にそろえる', () => {
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  const bodies = [
+    { settings: ['a'], ui: 'xy', sessions: {}, businesses: 'ab' },
+    { settings: 5, ui: [1], sessions: 'x', businesses: { length: 1 } },
+    { settings: null, ui: null, sessions: null, businesses: [null, 3, 'x'] },
+  ];
+  for (const body of bodies) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+    const f = path.join(d, 'hub.json');
+    fs.writeFileSync(f, JSON.stringify(body));
+    const s = new Store(f, def, { workRoot: path.join(d, 'w') });
+    const tag = JSON.stringify(body);
+    assert.ok(!Array.isArray(s.data.settings) && !('0' in s.data.settings), `${tag}：settings はオブジェクト（文字・配列の添字を混ぜない）`);
+    assert.ok(!Array.isArray(s.data.ui) && !('0' in s.data.ui), `${tag}：ui はオブジェクト`);
+    assert.ok(Array.isArray(s.data.sessions), `${tag}：sessions は配列`);
+    assert.ok(Array.isArray(s.data.businesses) && s.data.businesses.length > 0, `${tag}：businesses は空でない配列`);
+    assert.ok(s.data.businesses.every((b) => b && typeof b === 'object' && b.cwd), `${tag}：事業はどれもオブジェクトで、作業フォルダがある`);
+    assert.ok(s.data.businesses.some((b) => b.id === s.data.ui.currentBusiness), `${tag}：今の事業がある`);
+    assert.ok(s.data.settings.token, `${tag}：合言葉がある`);
+  }
+  // 正しい事業は残し、オブジェクトでない項目だけ除く
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+  const f = path.join(d, 'hub.json');
+  fs.writeFileSync(f, JSON.stringify({ businesses: [null, { id: 'mine', name: '自分', cwd: path.join(d, 'mine') }], sessions: [null, { id: 's1' }] }));
+  const s = new Store(f, def, { workRoot: path.join(d, 'w') });
+  assert.deepStrictEqual(s.data.businesses.map((b) => b.id), ['mine']);
+  assert.deepStrictEqual(s.data.sessions.map((x) => x.id), ['s1']);
+  assert.strictEqual(s.data.ui.currentBusiness, 'mine');
+});
 check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
   const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
   const mk = (name, body) => { fs.mkdirSync(path.join(ad, name), { recursive: true }); fs.writeFileSync(path.join(ad, name, 'hub.json'), body); };
