@@ -3,6 +3,8 @@
 const fs = require('fs');
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+// コマンドを動かす道具。Windows の Claude Code は、Bash のほかに PowerShell の道具も使う（有効なときは、こちらが主なシェル）。どちらも input.command に入る。
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/g, '').toLowerCase();
 const dirOf = (p) => { const n = norm(p); const i = n.lastIndexOf('/'); return i > 0 ? n.slice(0, i) : n; };
 
@@ -62,14 +64,16 @@ function readActivity(file, { sinceMs = 6 * 3600 * 1000 } = {}) {
         const f = inp.file_path || inp.notebook_path;
         if (EDIT_TOOLS.has(it.name) && f) edited.set(norm(f), { path: String(f), at });
         else if (it.name === 'Read' && f) read.set(norm(f), { path: String(f), at });
-        else if (it.name === 'Bash' && inp.command) out.commands.push({ command: String(inp.command).slice(0, 160), at });
+        else if (SHELL_TOOLS.has(it.name) && inp.command) out.commands.push({ command: String(inp.command).slice(0, 160), at });
       }
     }
   }
-  const recent = (m) => [...m.values()].filter((x) => !x.at || now - x.at < sinceMs).sort((a, b) => b.at - a.at);
+  const isRecent = (x) => !x.at || now - x.at < sinceMs;   // 時刻の無い行は、残す
+  const recent = (m) => [...m.values()].filter(isRecent).sort((a, b) => b.at - a.at);
   out.edited = recent(edited).slice(0, 30);
   out.read = recent(read).slice(0, 10);
-  out.commands = out.commands.slice(-6).reverse();
+  // コマンドも、編集・読んだファイルと同じく、最近のものだけ（昨日の会話を再開したとき、昨日のコマンドを「実行：」に出さない）。並びは、記録の順の新しい順。
+  out.commands = out.commands.filter(isRecent).slice(-6).reverse();
   return out;
 }
 

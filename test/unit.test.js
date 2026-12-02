@@ -256,6 +256,28 @@ check('session_read の会話：記録の時刻が無い・壊れている行は
   assert.ok(/^\[--:--\] 人：壊れた時刻\n\[--:--\] 人：時刻なし\n\[--:--\] Claude：はい\n\[\d\d:\d\d\] 人：ふつう$/.test(conv), conv);
   assert.strictEqual(activity.readActivity(f).lastUserPrompt, 'ふつう', '活動の読み取りも落ちない');
 });
+check('活動の読み取り：コマンドも、編集・読んだファイルと同じく、最近のものだけ（古いコマンドを「実行：」に出さない）', () => {
+  const f = mkTranscript([
+    asst(2 * 24 * 60, [{ type: 'tool_use', name: 'Bash', input: { command: 'npm run old' } }, { type: 'tool_use', name: 'Edit', input: { file_path: 'G:\\x\\old.js' } }]),
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'npm run notime' } }] } },
+    asst(5, [{ type: 'tool_use', name: 'Bash', input: { command: 'npm test' } }]),
+  ]);
+  const a = activity.readActivity(f);
+  assert.deepStrictEqual(a.commands.map((c) => c.command), ['npm test', 'npm run notime'], '2 日前のコマンドは出さない・時刻の無い行は残す・新しい順');
+  assert.strictEqual(a.edited.length, 0, '2 日前の編集も出さない（これまでどおり）');
+  assert.deepStrictEqual(activity.readActivity(f, { sinceMs: 3 * 24 * 3600 * 1000 }).commands.map((c) => c.command), ['npm test', 'npm run notime', 'npm run old'], '範囲を広げれば出る');
+});
+check('活動の読み取り：Windows の PowerShell の道具で動かしたコマンドも、Bash と同じく「実行：」に出す', () => {
+  const f = mkTranscript([
+    asst(6, [{ type: 'tool_use', name: 'Bash', input: { command: 'git status' } }]),
+    asst(4, [{ type: 'tool_use', name: 'PowerShell', input: { command: 'Get-ChildItem src' } }]),
+    asst(3, [{ type: 'tool_use', name: 'PowerShell', input: {} }]),   // コマンドの無い呼び出しは拾わない
+    asst(2, [{ type: 'tool_use', name: 'Monitor', input: { command: 'tail -f log' } }]),   // シェルの道具でないものは、これまでどおり拾わない
+  ]);
+  const a = activity.readActivity(f);
+  assert.deepStrictEqual(a.commands.map((c) => c.command), ['Get-ChildItem src', 'git status'], '新しい順');
+  assert.strictEqual(a.tools, 4, '道具の数は、これまでどおり全部数える');
+});
 check('活動の読み取り：記録がなければ、空（落ちない）', () => {
   assert.strictEqual(activity.readActivity('C:\\no\\such.jsonl').exists, false);
 });
@@ -990,6 +1012,60 @@ check('保存：「無い」以外の読み込みの失敗では、新しく始�
   fs.mkdirSync(f);   // 読めない（フォルダ）：ロック中などの代わり
   assert.throws(() => new Store(f, def, { workRoot: path.join(d, 'w') }), /読めませんでした/);
   assert.ok(fs.statSync(f).isDirectory(), '元のものは、そのまま');
+});
+check('保存：JSON として読めても、中身がオブジェクトでない（null・配列・数・文字）なら、壊れたファイルとして残し、既定で起動する', () => {
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  for (const raw of ['null', '[]', '[{"a":1}]', '123', '"x"', 'true']) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubnonobj-'));
+    const f = path.join(d, 'hub.json');
+    fs.writeFileSync(f, raw);
+    const s = new Store(f, def, { workRoot: path.join(d, 'w') });
+    assert.ok(s.data.businesses.length > 0 && s.data.settings.token, `${raw}：既定で起動する`);
+    const broken = fs.readdirSync(d).filter((x) => x.startsWith('hub.json.broken-'));
+    assert.strictEqual(broken.length, 1, `${raw}：元のファイルを残す`);
+    assert.strictEqual(fs.readFileSync(path.join(d, broken[0]), 'utf8'), raw);
+    const token = s.data.settings.token;
+    const again = new Store(f, def, { workRoot: path.join(d, 'w') });   // 配列のまま保存すると、設定が消え、合言葉が毎回変わる
+    assert.strictEqual(again.data.settings.token, token, `${raw}：直したあとは、設定（合言葉）が保たれる`);
+  }
+});
+check('保存：settings・ui・sessions・businesses の形が違っても、起動して、使える形にそろえる', () => {
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  const bodies = [
+    { settings: ['a'], ui: 'xy', sessions: {}, businesses: 'ab' },
+    { settings: 5, ui: [1], sessions: 'x', businesses: { length: 1 } },
+    { settings: null, ui: null, sessions: null, businesses: [null, 3, 'x'] },
+  ];
+  for (const body of bodies) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+    const f = path.join(d, 'hub.json');
+    fs.writeFileSync(f, JSON.stringify(body));
+    const s = new Store(f, def, { workRoot: path.join(d, 'w') });
+    const tag = JSON.stringify(body);
+    assert.ok(!Array.isArray(s.data.settings) && !('0' in s.data.settings), `${tag}：settings はオブジェクト（文字・配列の添字を混ぜない）`);
+    assert.ok(!Array.isArray(s.data.ui) && !('0' in s.data.ui), `${tag}：ui はオブジェクト`);
+    assert.ok(Array.isArray(s.data.sessions), `${tag}：sessions は配列`);
+    assert.ok(Array.isArray(s.data.businesses) && s.data.businesses.length > 0, `${tag}：businesses は空でない配列`);
+    assert.ok(s.data.businesses.every((b) => b && typeof b === 'object' && b.cwd), `${tag}：事業はどれもオブジェクトで、作業フォルダがある`);
+    assert.ok(s.data.businesses.some((b) => b.id === s.data.ui.currentBusiness), `${tag}：今の事業がある`);
+    assert.ok(s.data.settings.token, `${tag}：合言葉がある`);
+  }
+  // 正しい事業は残し、オブジェクトでない項目だけ除く
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+  const f = path.join(d, 'hub.json');
+  fs.writeFileSync(f, JSON.stringify({ businesses: [null, { id: 'mine', name: '自分', cwd: path.join(d, 'mine') }], sessions: [null, { id: 's1' }] }));
+  const s = new Store(f, def, { workRoot: path.join(d, 'w') });
+  assert.deepStrictEqual(s.data.businesses.map((b) => b.id), ['mine']);
+  assert.deepStrictEqual(s.data.sessions.map((x) => x.id), ['s1']);
+  assert.strictEqual(s.data.ui.currentBusiness, 'mine');
+});
+check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
+  const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
+  const mk = (name, body) => { fs.mkdirSync(path.join(ad, name), { recursive: true }); fs.writeFileSync(path.join(ad, name, 'hub.json'), body); };
+  mk('buildersloop-hub-v6', '{}'); mk('buildersloop-hub-v7', 'null');
+  assert.strictEqual(findInheritSource(ad, 'V8').from, 'V6');
+  mk('buildersloop-hub-v7', '[]');
+  assert.strictEqual(findInheritSource(ad, 'V8').from, 'V6');
 });
 check('版の主な変更：CHANGELOG の節から、太字の項目を取り出して 1 行にする', () => {
   const { versionSection, versionHighlights, versionNotice } = require('../src/changelog');
