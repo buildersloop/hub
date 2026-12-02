@@ -611,7 +611,8 @@ impl Hub {
         if self.ptys.is_running(id) {
             return Ok(self.session_public(id).unwrap_or(Value::Null));
         }
-        // 休ませた直後に人が ▶ で再開すると、古い起動の終わりの知らせは捨てられるため、印が残り、次の終わりを「休止」と記録してしまう
+        // 休ませた・止めた直後に人が ▶ で再開すると、古い起動の終わりの知らせは捨てられるため、印が残り、次の終わりを「休止」「停止」と記録してしまう
+        self.stop_req.lock().remove(id);
         self.sleep_req.lock().remove(id);
         self.slept_now.lock().remove(id);
         self.baseline_kids.lock().remove(id);

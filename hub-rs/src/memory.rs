@@ -133,13 +133,14 @@ pub fn report(hub: &Hub) -> Value {
     let sessions = hub.ptys.running_pids();
     let roots: HashSet<u32> = sessions.iter().map(|(_, p)| *p).collect();
     let me = std::process::id();
-    let hub_tree = tree(&procs, me, &roots);
+    let kids = build_kids(&procs);
+    let hub_tree = tree_with_kids(&kids, me, &roots);
     let sum = |pids: &[u32]| -> u64 { pids.iter().map(|p| private_bytes(*p)).sum() };
     let hub_bytes = sum(&hub_tree);
     let mut per = Vec::new();
     let mut all = hub_bytes;
     for (id, pid) in &sessions {
-        let t = tree(&procs, *pid, &HashSet::new());
+        let t = tree_with_kids(&kids, *pid, &HashSet::new());
         let b = sum(&t);
         all += b;
         let names: Vec<String> = t.iter().filter_map(|p| procs.get(p).map(|x| x.name.clone())).collect();

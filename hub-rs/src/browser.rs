@@ -271,7 +271,8 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
             &mut token,
         );
     }
-    POPUPS.with(|p| p.borrow_mut().insert(hwnd as isize, view));
+    let old = POPUPS.with(|p| p.borrow_mut().insert(hwnd as isize, view));
+    drop(old);
     Some(core)
 }
 
