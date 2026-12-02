@@ -324,6 +324,29 @@ function mkHub(prefix = 'hubcfg-') {
   const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus });
   return { hub, store, ptys, dir: d, waitingIds };
 }
+check('保存：hub.json の claims・profiles の形が違っても、一覧・概要で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  def.businesses = JSON.parse(JSON.stringify(FIXTURE_BUSINESSES));
+  def.ui.currentBusiness = 'alpha';
+  const store = new Store(path.join(d, 'data', 'hub.json'), def, { workRoot: path.join(d, 'work') });
+  const now = Date.now();
+  store.data.claims = [null, 'x', 3, { owner: 'o1', areas: 'G:\\p', since: now }, { owner: 'o2', areas: ['G:\\q', 5], summary: 's', since: now }];
+  store.data.profiles = [null, 'x', { name: 'bad', sessions: 'x' }, { name: 'ok', by: 'human', sessions: [null, 'y', { business: 'alpha', name: 'S', kind: 'claude' }] }];
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 宣言：オブジェクトで、areas が配列のものだけ残す（areas の中は文字にそろえる）
+  assert.deepStrictEqual(store.data.claims.map((c) => c.owner), ['o2']);
+  assert.deepStrictEqual(store.data.claims[0].areas, ['G:\\q', '5']);
+  const b = hub.board();
+  assert.strictEqual(b.claims.length, 1);
+  assert.ok(hub.claim({ owner: 'o3', areas: ['G:\\q\\a.js'] }).warnings.some((w) => w.with === 'o2'));
+  // プロファイル：オブジェクトで、sessions が配列のものだけ。sessions の中も、オブジェクトだけ
+  const ov = hub.overview(true);
+  assert.deepStrictEqual(ov.profiles.map((p) => p.name), ['ok']);
+  assert.deepStrictEqual(ov.profiles[0].sessions, [{ business: 'alpha', name: 'S', kind: 'claude' }]);
+});
 check('設定：事業の追加・更新（不正な id・存在しないフォルダは拒否）', () => {
   const { hub, dir } = mkHub();
   const b = hub.businessUpsert({ id: 'newbiz', name: '新事業', cwd: fs.mkdtempSync(path.join(dir, 'nb-')), color: '#112233' }, 'agent');

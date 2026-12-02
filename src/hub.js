@@ -79,8 +79,12 @@ class Hub extends EventEmitter {
     this.getBrowser = getBrowser;
     this.getWindow = getWindow;
     this.auditLog = [];
-    if (!Array.isArray(store.data.claims)) store.data.claims = [];
-    if (!Array.isArray(store.data.profiles)) store.data.profiles = [];
+    // hub.json の宣言・プロファイルも、形が違えば（手で直した書き間違いなど）使える形にそろえる。
+    // オブジェクトでない項目や、areas・sessions が配列でない項目があると、共同作業の一覧や概要（起動の画面）で落ちるため。
+    const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+    const objs = (x) => (Array.isArray(x) ? x.filter(isObj) : []);
+    store.data.claims = objs(store.data.claims).filter((c) => Array.isArray(c.areas)).map((c) => ({ ...c, areas: c.areas.map(String) }));
+    store.data.profiles = objs(store.data.profiles).filter((p) => Array.isArray(p.sessions)).map((p) => ({ ...p, sessions: objs(p.sessions) }));
     this._actCache = new Map();
     this._ready = new Set();          // 起動してから、入力を受けられる状態を一度通ったセッション
     this._delivering = new Set();     // 預かった送信を、いま渡しているセッション
