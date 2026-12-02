@@ -35,10 +35,15 @@ class Store {
     }
     const fresh = !data;
     if (fresh) data = JSON.parse(JSON.stringify(defaults));
-    data.settings = { ...defaults.settings, ...(data.settings || {}) };
-    data.ui = { ...defaults.ui, ...(data.ui || {}) };
-    data.sessions = data.sessions || [];
-    data.businesses = data.businesses && data.businesses.length ? data.businesses : JSON.parse(JSON.stringify(defaults.businesses));
+    // 中の項目も、形が違えば（手で直した書き間違いなど）使える形にそろえる。
+    // 文字・配列を広げると添字（"0" など）が設定に混ざり、オブジェクトでない事業・セッションは起動の途中で落ちるため。
+    const objOr = (x) => (isDataObject(x) ? x : {});
+    const objects = (x) => (Array.isArray(x) ? x.filter(isDataObject) : []);
+    data.settings = { ...defaults.settings, ...objOr(data.settings) };
+    data.ui = { ...defaults.ui, ...objOr(data.ui) };
+    data.sessions = objects(data.sessions);
+    const businesses = objects(data.businesses);
+    data.businesses = businesses.length ? businesses : JSON.parse(JSON.stringify(defaults.businesses));
     // 既定の事業（config/default.json）は、新しく入れたときだけ使う。既存の環境には、足さない（使う人ごとに、事業は違うため）。
     // 作業フォルダが空の事業（既定の見本）は、専用のフォルダ（例：~\BuildersLoopHub\general）を作って使う。
     const root = opts.workRoot || defaultWorkRoot();
