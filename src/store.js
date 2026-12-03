@@ -48,6 +48,10 @@ class Store {
     // 作業フォルダが空の事業（既定の見本）は、専用のフォルダ（例：~\BuildersLoopHub\general）を作って使う。
     const root = opts.workRoot || defaultWorkRoot();
     for (const b of data.businesses) {
+      // 事業の中のリンク・プリセットも、配列で、中はオブジェクトだけにそろえる（無い・形が違うと、概要やリンク・プリセットの操作で落ちるため）。
+      // プリセットの by（エージェントが作った印）は、そのまま残す。
+      b.links = objects(b.links);
+      b.presets = objects(b.presets);
       if (b.cwd) continue;
       b.cwd = path.join(root, String(b.id || 'general').replace(/[^A-Za-z0-9_-]/g, '_'));
       try { fs.mkdirSync(b.cwd, { recursive: true }); } catch { /* 作れなくても、起動はする（画面で変えられる） */ }

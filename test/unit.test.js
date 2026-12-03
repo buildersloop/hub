@@ -1082,6 +1082,32 @@ check('保存：settings・ui・sessions・businesses の形が違っても、�
   assert.deepStrictEqual(s.data.sessions.map((x) => x.id), ['s1']);
   assert.strictEqual(s.data.ui.currentBusiness, 'mine');
 });
+check('保存：事業の links・presets が無い・形が違っても、概要とリンク・プリセットの操作で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+  const f = path.join(d, 'hub.json');
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ businesses: [
+    { id: 'none', name: '無い', cwd: path.join(d, 'a') },
+    { id: 'str', name: '文字', cwd: path.join(d, 'b'), links: 'x', presets: 'y' },
+    { id: 'mix', name: '混在', cwd: path.join(d, 'c'), links: [null, 3, { name: 'L', url: 'https://example.com/' }], presets: [null, 'p', { name: 'P', prompt: '読む', by: 'agent' }] },
+  ] }));
+  const store = new Store(f, def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 配列にそろえ、オブジェクトでない項目だけ除く（プリセットの by＝エージェントが作った印は、そのまま）
+  const ov = hub.overview(true);
+  assert.deepStrictEqual(ov.businesses.map((b) => [b.id, b.links.length, b.presets.length]), [['none', 0, 0], ['str', 0, 0], ['mix', 1, 1]]);
+  assert.strictEqual(hub.business('mix').presets[0].by, 'agent');
+  assert.deepStrictEqual(hub.overview().businesses.find((b) => b.id === 'mix').presets, ['P']);
+  // リンク・プリセットの追加と削除も動く
+  for (const id of ['none', 'str', 'mix']) {
+    hub.linkUpsert({ business: id, name: '管理', url: 'https://example.com/admin' });
+    hub.presetUpsert({ business: id, name: '朝', prompt: '確認だけ' }, 'human');
+    assert.strictEqual(hub.linkDelete({ business: id, name: '管理' }).removed, 1);
+    assert.strictEqual(hub.presetDelete({ business: id, name: '朝' }).removed, 1);
+  }
+});
 check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
   const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
   const mk = (name, body) => { fs.mkdirSync(path.join(ad, name), { recursive: true }); fs.writeFileSync(path.join(ad, name, 'hub.json'), body); };
