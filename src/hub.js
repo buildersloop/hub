@@ -843,8 +843,10 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     if (!name || !prompt) throw new Error('name と prompt が必要です');
     if (String(prompt).length > 3000) throw new Error('prompt は 3000 文字まで');
     if (by !== 'human') this._assertNoPermissionWords(prompt);   // エージェントが作るプリセット（人がボタンで送る）にも、同じ検査
-    const p = b.presets.find((x) => x.name === name);
-    if (p) { p.prompt = String(prompt); p.by = by; } else b.presets.push({ name: String(name).slice(0, 60), prompt: String(prompt), by });
+    // 探すときも、保存する名前（60 文字まで）で比べる（長い名前で登録し直すと、上書きされずに増えるため）
+    const key = String(name).slice(0, 60);
+    const p = b.presets.find((x) => x.name === key);
+    if (p) { p.prompt = String(prompt); p.by = by; } else b.presets.push({ name: key, prompt: String(prompt), by });
     this.store.save();
     this.emit('ui:update');
     return { business, presets: b.presets.map((x) => x.name) };
@@ -853,7 +855,8 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
     const n = b.presets.length;
-    b.presets = b.presets.filter((x) => x.name !== name);
+    const key = String(name).slice(0, 60);
+    b.presets = b.presets.filter((x) => x.name !== key);
     this.store.save();
     this.emit('ui:update');
     return { removed: n - b.presets.length };
@@ -862,8 +865,9 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
     if (!isAllowedUrl(url)) throw new Error('http／https の URL のみ');
-    const l = b.links.find((x) => x.name === name);
-    if (l) l.url = url; else b.links.push({ name: String(name).slice(0, 40), url });
+    const key = String(name).slice(0, 40);   // 探すときも、保存する名前（40 文字まで）で比べる
+    const l = b.links.find((x) => x.name === key);
+    if (l) l.url = url; else b.links.push({ name: key, url });
     this.store.save();
     this.emit('ui:update');
     return { business, links: b.links.map((x) => x.name) };
@@ -872,7 +876,8 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
     const n = b.links.length;
-    b.links = b.links.filter((x) => x.name !== name);
+    const key = String(name).slice(0, 40);
+    b.links = b.links.filter((x) => x.name !== key);
     this.store.save();
     this.emit('ui:update');
     return { removed: n - b.links.length };
@@ -888,15 +893,17 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
       if (!['claude', 'shell'].includes(kind)) throw new Error('profile の kind は claude／shell');
       return { business: s.business, name: cleanLabel(s.name) || cleanLabel(this.business(s.business).name, 40), kind, prompt: s.prompt ? String(s.prompt).slice(0, 3000) : undefined };
     });
-    const p = this.d.profiles.find((x) => x.name === name);
-    if (p) { p.description = description || p.description; p.sessions = items; p.by = by; } else this.d.profiles.push({ name: String(name).slice(0, 60), description: String(description || '').slice(0, 200), sessions: items, by });
+    const key = String(name).slice(0, 60);   // 探すときも、保存する名前（60 文字まで）で比べる
+    const p = this.d.profiles.find((x) => x.name === key);
+    if (p) { p.description = description || p.description; p.sessions = items; p.by = by; } else this.d.profiles.push({ name: key, description: String(description || '').slice(0, 200), sessions: items, by });
     this.store.save();
     this.emit('ui:update');
-    return this.d.profiles.find((x) => x.name === name);
+    return this.d.profiles.find((x) => x.name === key);
   }
   profileDelete({ name }) {
     const n = this.d.profiles.length;
-    this.d.profiles = this.d.profiles.filter((p) => p.name !== name);
+    const key = String(name).slice(0, 60);
+    this.d.profiles = this.d.profiles.filter((p) => p.name !== key);
     this.store.save();
     this.emit('ui:update');
     return { removed: n - this.d.profiles.length };
@@ -904,7 +911,7 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
   // 実行：既に動いている同名のセッションは、そのまま。停止中の同名は、続きから再開。なければ、新しく作る。
   // by='agent'（MCP の profile_run）のときは、シェルを開かない・シェルやコマンドのセッションを再開しない（人が画面で行う）。
   profileRun({ name }, by = 'agent') {
-    const p = this.d.profiles.find((x) => x.name === name);
+    const p = this.d.profiles.find((x) => x.name === String(name).slice(0, 60));   // 登録と同じ名前（60 文字まで）で探す
     if (!p) throw new Error(`プロファイル ${name} がありません`);
     const res = [];
     for (const it of p.sessions) {

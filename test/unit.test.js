@@ -1108,6 +1108,33 @@ check('保存：事業の links・presets が無い・形が違っても、概�
     assert.strictEqual(hub.presetDelete({ business: id, name: '朝' }).removed, 1);
   }
 });
+check('設定：長い名前のプリセット・リンク・プロファイルは、登録し直しても増えず、同じ名前で消せる', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-'));
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  const store = new Store(path.join(d, 'hub.json'), def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  const id = store.data.businesses[0].id;
+  const long = 'あ'.repeat(70);   // 保存の上限（プリセット・プロファイル 60、リンク 40 文字）より長い
+  const mine = (xs) => xs.filter((x) => long.startsWith(x.name));
+  hub.presetUpsert({ business: id, name: long, prompt: '一回目' }, 'human');
+  hub.presetUpsert({ business: id, name: long, prompt: '二回目' }, 'human');
+  assert.deepStrictEqual(mine(hub.business(id).presets).map((p) => p.prompt), ['二回目'], 'プリセットは上書きされる');
+  hub.linkUpsert({ business: id, name: long, url: 'https://example.com/1' });
+  hub.linkUpsert({ business: id, name: long, url: 'https://example.com/2' });
+  assert.deepStrictEqual(mine(hub.business(id).links).map((l) => l.url), ['https://example.com/2'], 'リンクは上書きされる');
+  const before = store.data.profiles.length;
+  hub.profileUpsert({ name: long, sessions: [{ business: id, name: 'A', kind: 'shell' }] }, 'human');
+  const p = hub.profileUpsert({ name: long, sessions: [{ business: id, name: 'B', kind: 'shell' }] }, 'human');
+  assert.strictEqual(store.data.profiles.length, before + 1, 'プロファイルは上書きされる');
+  assert.strictEqual(p && p.sessions[0].name, 'B', '上書きしたプロファイルを返す');
+  // 登録に使った長い名前のままで、消せる
+  assert.strictEqual(hub.presetDelete({ business: id, name: long }).removed, 1);
+  assert.strictEqual(hub.linkDelete({ business: id, name: long }).removed, 1);
+  hub.profileDelete({ name: long });
+  assert.strictEqual(store.data.profiles.length, before);
+});
 check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
   const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
   const mk = (name, body) => { fs.mkdirSync(path.join(ad, name), { recursive: true }); fs.writeFileSync(path.join(ad, name, 'hub.json'), body); };
