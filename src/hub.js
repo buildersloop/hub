@@ -991,6 +991,11 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
   claim({ owner, areas, summary }) {
     if (!owner) throw new Error('owner（セッション ID または名前）が必要です');
     if (!Array.isArray(areas) || !areas.length) throw new Error('areas（ファイル・フォルダ）が必要です');
+    // 相対パス（src/a.js など）は、宣言したセッションの作業フォルダから見た場所にする。編集の記録は絶対パスなので、相対のままでは
+    // 他のセッションの編集と重なっても警告されず、別のフォルダの同じ名前（別の事業の src など）とは、重なっていないのに警告されるため。
+    // 所有者がセッション一覧にない（外部のエージェントなど）・作業フォルダが無いときは、そのまま。
+    const me = this.d.sessions.find((s) => s.id === owner) || this.d.sessions.find((s) => !s.archived && s.name === owner);
+    areas = areas.map((a) => String(a)).map((a) => (me && me.cwd && a && !path.isAbsolute(a) ? path.resolve(me.cwd, a) : a));
     const b = this.board();
     const warnings = [];
     for (const area of areas) {
@@ -1001,7 +1006,7 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
         if (hit.length) warnings.push({ kind: 'editing', with: s.name, files: hit.map((h) => h.path), minutesAgo: hit[0].minutesAgo });
       }
     }
-    const rec = { id: crypto.randomUUID(), owner, areas: areas.map(String), summary: String(summary || '').slice(0, 300), since: Date.now() };
+    const rec = { id: crypto.randomUUID(), owner, areas, summary: String(summary || '').slice(0, 300), since: Date.now() };
     this.d.claims.push(rec);
     this.store.save();
     this.emit('board:update');
