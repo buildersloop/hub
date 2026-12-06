@@ -347,6 +347,23 @@ check('保存：hub.json の claims・profiles の形が違っても、一覧・
   assert.deepStrictEqual(ov.profiles.map((p) => p.name), ['ok']);
   assert.deepStrictEqual(ov.profiles[0].sessions, [{ business: 'alpha', name: 'S', kind: 'claude' }]);
 });
+check('共同作業：宣言の相対パスは、宣言したセッションの作業フォルダから見た場所にする', () => {
+  const { hub, dir } = mkHub();
+  const x = path.join(dir, 'x'), y = path.join(dir, 'y');
+  const mk = (id, name, cwd) => ({ id, businessId: 'alpha', kind: 'shell', name, cwd, command: null, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now() });
+  hub.d.sessions.push(mk('sa', 'A', x), mk('sb', 'B', x), mk('sc', 'C', y));
+  // A が相対で宣言 → 作業フォルダの中の絶対パスで残る
+  const a = hub.claim({ owner: 'sa', areas: ['src/a.js'] });
+  assert.deepStrictEqual(a.claimed.areas, [path.resolve(x, 'src/a.js')]);
+  // 同じフォルダの B が、同じ場所を（名前で・絶対パスで）宣言 → 重なりの警告
+  assert.ok(hub.claim({ owner: 'B', areas: [path.join(x, 'src')] }).warnings.some((w) => w.with === 'sa'));
+  // 別のフォルダの C の、同じ名前の相対パス → 重なっていない
+  const c = hub.claim({ owner: 'sc', areas: ['src/a.js'] });
+  assert.deepStrictEqual(c.claimed.areas, [path.resolve(y, 'src/a.js')]);
+  assert.strictEqual(c.warnings.length, 0);
+  // セッション一覧にない所有者（外部のエージェントなど）は、そのまま
+  assert.deepStrictEqual(hub.claim({ owner: 'ext', areas: ['docs'] }).claimed.areas, ['docs']);
+});
 check('設定：事業の追加・更新（不正な id・存在しないフォルダは拒否）', () => {
   const { hub, dir } = mkHub();
   const b = hub.businessUpsert({ id: 'newbiz', name: '新事業', cwd: fs.mkdtempSync(path.join(dir, 'nb-')), color: '#112233' }, 'agent');
