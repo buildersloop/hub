@@ -1125,6 +1125,29 @@ check('保存：事業の links・presets が無い・形が違っても、概�
     assert.strictEqual(hub.presetDelete({ business: id, name: '朝' }).removed, 1);
   }
 });
+check('保存：事業の登録フォルダ（dirs）が形が違っても、概要とフォルダの登録・削除で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubdirs-'));
+  const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'hubdirs-extra-'));   // データのフォルダの外に、登録するフォルダ
+  const f = path.join(d, 'hub.json');
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ businesses: [
+    { id: 'none', name: '無い', cwd: path.join(d, 'a') },
+    { id: 'obj', name: 'オブジェクト', cwd: path.join(d, 'b'), dirs: { label: 'x', path: extra } },
+    { id: 'mix', name: '混在', cwd: path.join(d, 'c'), dirs: [null, 3, 'p', { label: 'パス無し' }, { label: '空', path: ' ' }, { label: '資料', path: extra }] },
+  ] }));
+  const store = new Store(f, def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 配列にそろえ、パス（文字）を持つオブジェクトだけ残す（作業フォルダは、いつも先頭）
+  const ov = hub.overview(true);
+  assert.deepStrictEqual(ov.businesses.map((b) => [b.id, b.dirs.map((x) => x.label)]), [['none', ['作業フォルダ']], ['obj', ['作業フォルダ']], ['mix', ['作業フォルダ', '資料']]]);
+  // 登録と削除も動く
+  for (const id of ['none', 'obj', 'mix']) {
+    assert.ok(hub.dirUpsert({ business: id, label: '追加', path: extra }).some((x) => x.label === '追加'));
+    assert.ok(!hub.dirDelete({ business: id, label: '追加' }).some((x) => x.label === '追加'));
+  }
+});
 check('設定：長い名前のプリセット・リンク・プロファイルは、登録し直しても増えず、同じ名前で消せる', () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-'));
   const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
@@ -1151,6 +1174,13 @@ check('設定：長い名前のプリセット・リンク・プロファイル�
   assert.strictEqual(hub.linkDelete({ business: id, name: long }).removed, 1);
   hub.profileDelete({ name: long });
   assert.strictEqual(store.data.profiles.length, before);
+  // 登録フォルダ（名前は 40 文字まで）も、登録し直しても増えず、同じ名前で消せる
+  const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-dir-'));
+  const extra2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-dir2-'));
+  hub.dirUpsert({ business: id, label: long, path: extra });
+  const dirs = hub.dirUpsert({ business: id, label: long, path: extra2 });
+  assert.deepStrictEqual(dirs.filter((x) => long.startsWith(x.label)).map((x) => x.path), [extra2], '登録フォルダは上書きされる');
+  assert.ok(!hub.dirDelete({ business: id, label: long }).some((x) => long.startsWith(x.label)), '長い名前のままで消せる');
 });
 check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
   const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
