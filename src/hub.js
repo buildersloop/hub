@@ -637,8 +637,9 @@ class Hub extends EventEmitter {
     if (!st.isDirectory()) throw new Error('フォルダを指定してください');
     this._assertSafeFolder(p);
     b.dirs = b.dirs || [];
-    const d = b.dirs.find((x) => x.label === label);
-    if (d) d.path = p; else b.dirs.push({ label: String(label).slice(0, 40), path: p });
+    const key = String(label).slice(0, 40);   // 探すときも、保存する名前（40 文字まで）で比べる（長い名前で登録し直すと、増えるため）
+    const d = b.dirs.find((x) => x.label === key);
+    if (d) d.path = p; else b.dirs.push({ label: key, path: p });
     this.store.save();
     this.emit('ui:update');
     return this.dirsOf(b);
@@ -657,7 +658,8 @@ class Hub extends EventEmitter {
   dirDelete({ business, label }) {
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
-    b.dirs = (b.dirs || []).filter((x) => x.label !== label);
+    const key = String(label).slice(0, 40);
+    b.dirs = (b.dirs || []).filter((x) => x.label !== key);
     this.store.save();
     this.emit('ui:update');
     return this.dirsOf(b);
