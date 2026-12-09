@@ -364,6 +364,24 @@ check('共同作業：宣言の相対パスは、宣言したセッションの�
   // セッション一覧にない所有者（外部のエージェントなど）は、そのまま
   assert.deepStrictEqual(hub.claim({ owner: 'ext', areas: ['docs'] }).claimed.areas, ['docs']);
 });
+check('共同作業：同じセッションが ID と名前で宣言しても、自分と重なると警告せず、どちらでも解除できる', () => {
+  const { hub, dir } = mkHub();
+  const x = path.join(dir, 'x');
+  const mk = (id, name) => ({ id, businessId: 'alpha', kind: 'shell', name, cwd: x, command: null, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now() });
+  hub.d.sessions.push(mk('sa', 'A'), mk('sb', 'B'));
+  // A が ID で宣言 → 同じ A が名前で同じ場所を宣言しても、自分の宣言とは重ならない
+  hub.claim({ owner: 'sa', areas: ['src'] });
+  assert.strictEqual(hub.claim({ owner: 'A', areas: ['src/a.js'] }).warnings.length, 0);
+  // ほかのセッション（B）とは、いままでどおり重なる
+  assert.ok(hub.claim({ owner: 'B', areas: ['src/a.js'] }).warnings.some((w) => w.kind === 'claim' && w.with === 'sa'));
+  // A の解除は、名前でも ID で書いた宣言も解除する（B の宣言は残す）
+  assert.strictEqual(hub.release({ owner: 'A' }).released, 2);
+  assert.deepStrictEqual(hub.d.claims.map((c) => c.owner), ['B']);
+  // 一覧にない所有者は、書いた文字のとおり
+  hub.claim({ owner: 'ext', areas: ['docs'] });
+  assert.strictEqual(hub.release({ owner: 'Ext' }).released, 0);
+  assert.strictEqual(hub.release({ owner: 'ext' }).released, 1);
+});
 check('設定：事業の追加・更新（不正な id・存在しないフォルダは拒否）', () => {
   const { hub, dir } = mkHub();
   const b = hub.businessUpsert({ id: 'newbiz', name: '新事業', cwd: fs.mkdtempSync(path.join(dir, 'nb-')), color: '#112233' }, 'agent');

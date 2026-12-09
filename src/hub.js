@@ -990,18 +990,27 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     return { at: now, sessions: items.map(({ edited, ...r }) => r), claims, orphanClaims: orphan, conflicts };
   }
   // 宣言：この場所を、いまから編集する。重なる宣言・最近の編集があれば、警告を返す（拒否はしない＝判断は、人と各セッション）。
+  // 宣言の所有者（owner）が指すセッション。owner には ID も名前も書ける。一覧にない（外部のエージェントなど）ときは null。
+  _claimOwner(owner) {
+    return this.d.sessions.find((s) => s.id === owner) || this.d.sessions.find((s) => !s.archived && s.name === owner) || null;
+  }
+  // 宣言 c が、owner の宣言か。owner がセッションを指すときは、そのセッションの ID・名前のどちらで書いた宣言も、自分のものとする
+  // （1 回目は ID・2 回目は名前で宣言したとき、自分と重なると警告せず、どちらで解除しても消えるように）。
+  _ownsClaim(c, owner, me) {
+    return c.owner === owner || (!!me && (c.owner === me.id || c.owner === me.name));
+  }
   claim({ owner, areas, summary }) {
     if (!owner) throw new Error('owner（セッション ID または名前）が必要です');
     if (!Array.isArray(areas) || !areas.length) throw new Error('areas（ファイル・フォルダ）が必要です');
     // 相対パス（src/a.js など）は、宣言したセッションの作業フォルダから見た場所にする。編集の記録は絶対パスなので、相対のままでは
     // 他のセッションの編集と重なっても警告されず、別のフォルダの同じ名前（別の事業の src など）とは、重なっていないのに警告されるため。
     // 所有者がセッション一覧にない（外部のエージェントなど）・作業フォルダが無いときは、そのまま。
-    const me = this.d.sessions.find((s) => s.id === owner) || this.d.sessions.find((s) => !s.archived && s.name === owner);
+    const me = this._claimOwner(owner);
     areas = areas.map((a) => String(a)).map((a) => (me && me.cwd && a && !path.isAbsolute(a) ? path.resolve(me.cwd, a) : a));
     const b = this.board();
     const warnings = [];
     for (const area of areas) {
-      for (const c of b.claims) if (c.owner !== owner && c.areas.some((x) => activity.overlaps(x, area))) warnings.push({ kind: 'claim', with: c.owner, summary: c.summary, area, since: new Date(c.since).toISOString() });
+      for (const c of b.claims) if (!this._ownsClaim(c, owner, me) && c.areas.some((x) => activity.overlaps(x, area))) warnings.push({ kind: 'claim', with: c.owner, summary: c.summary, area, since: new Date(c.since).toISOString() });
       for (const s of b.sessions) {
         if (s.id === owner || s.name === owner) continue;
         const hit = s.editing.filter((e) => activity.overlaps(e.path, area) && (e.minutesAgo == null || e.minutesAgo < 60));
@@ -1016,7 +1025,8 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
   }
   release({ owner, claim_id }) {
     const before = this.d.claims.length;
-    this.d.claims = this.d.claims.filter((c) => !(claim_id ? c.id === claim_id : c.owner === owner));
+    const me = !claim_id && owner ? this._claimOwner(owner) : null;
+    this.d.claims = this.d.claims.filter((c) => !(claim_id ? c.id === claim_id : this._ownsClaim(c, owner, me)));
     this.store.save();
     this.emit('board:update');
     return { released: before - this.d.claims.length };
