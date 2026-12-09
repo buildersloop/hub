@@ -1148,6 +1148,28 @@ check('保存：事業の登録フォルダ（dirs）が形が違っても、概
     assert.ok(!hub.dirDelete({ business: id, label: '追加' }).some((x) => x.label === '追加'));
   }
 });
+check('保存：事業・セッションの作業フォルダ（cwd）が文字でなくても、概要・共同作業の一覧・宣言で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubcwd-'));
+  const f = path.join(d, 'hub.json');
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ businesses: [{ id: 'num', name: '数', cwd: 123 }, { id: 'obj', name: 'オブジェクト', cwd: { p: 1 } }],
+    sessions: [{ id: 's-num', businessId: 'num', name: '数', cwd: 5 }, { id: 's-obj', businessId: 'obj', name: 'オブジェクト', cwd: ['x'] }] }));
+  const store = new Store(f, def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 事業は、作業フォルダが空のときと同じく、専用のフォルダを作って使う
+  for (const b of store.data.businesses) {
+    assert.strictEqual(typeof b.cwd, 'string');
+    assert.ok(fs.existsSync(b.cwd), '専用のフォルダが作られる');
+  }
+  // セッションは、作業フォルダ無しとして扱う（再開は、いままでどおり「見つかりません」で止まる）
+  for (const s of store.data.sessions) assert.strictEqual(s.cwd, undefined);
+  hub.overview(true);
+  hub.board();
+  // 宣言の相対パスは、作業フォルダが無いので、そのまま
+  assert.deepStrictEqual(hub.claim({ owner: 's-num', areas: ['src/a.js'] }).claimed.areas, ['src/a.js']);
+});
 check('設定：長い名前のプリセット・リンク・プロファイルは、登録し直しても増えず、同じ名前で消せる', () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-'));
   const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
