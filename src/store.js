@@ -42,6 +42,8 @@ class Store {
     data.settings = { ...defaults.settings, ...objOr(data.settings) };
     data.ui = { ...defaults.ui, ...objOr(data.ui) };
     data.sessions = objects(data.sessions);
+    // 作業フォルダ（cwd）が文字でないセッションは、作業フォルダ無しとして扱う（共同作業の宣言などで落ちるため。再開は「見つかりません」で止まる）。
+    for (const s of data.sessions) if (s.cwd !== undefined && typeof s.cwd !== 'string') delete s.cwd;
     const businesses = objects(data.businesses);
     data.businesses = businesses.length ? businesses : JSON.parse(JSON.stringify(defaults.businesses));
     // 既定の事業（config/default.json）は、新しく入れたときだけ使う。既存の環境には、足さない（使う人ごとに、事業は違うため）。
@@ -54,7 +56,8 @@ class Store {
       b.presets = objects(b.presets);
       // 登録フォルダも同じ。パス（文字）の無い項目は、どこを指すか決まらないため、除く。
       b.dirs = objects(b.dirs).filter((x) => typeof x.path === 'string' && x.path.trim() !== '');
-      if (b.cwd) continue;
+      // 作業フォルダが文字でない（手で直した書き間違いなど）ときも、空のときと同じく、専用のフォルダを使う。
+      if (typeof b.cwd === 'string' && b.cwd) continue;
       b.cwd = path.join(root, String(b.id || 'general').replace(/[^A-Za-z0-9_-]/g, '_'));
       try { fs.mkdirSync(b.cwd, { recursive: true }); } catch { /* 作れなくても、起動はする（画面で変えられる） */ }
     }
