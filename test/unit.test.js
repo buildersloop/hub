@@ -1252,6 +1252,28 @@ check('版の主な変更：CHANGELOG の節から、太字の項目を取り出
   assert.strictEqual(versionNotice(md, 'V9'), '', '節が無ければ出さない');
   assert.strictEqual(versionNotice('', 'V1'), '');
 });
+check('版の主な変更：同じ版の修正版（V8.1 など）の直しも入っていることを添える', () => {
+  const { versionSection, versionNotice, patchVersions } = require('../src/changelog');
+  const md = [
+    '# 変更の記録', '',
+    '## V8.10（8.10.0）— 十番目の直し', '- 直し', '',
+    '## V8.3（8.3.0）— 直し', '**入れ替えるとき**', '- 置き換えるだけ', '',
+    '## V8.2', '- 直し', '',
+    '## V8.1（8.1.0）', '- 直し', '',
+    '## V8（8.0.0）— 本体', '- **大きな変更。**', '',
+    '## V80（80.0.0）', '- **別の版**', '',
+    '## V80.1', '- 別の版の直し', '',
+    '## V7', '- **古い**',
+  ].join('\r\n');
+  assert.deepStrictEqual(patchVersions(md, 'V8'), ['V8.1', 'V8.2', 'V8.3', 'V8.10'], '数の順に並べる・V80.1 を含めない');
+  assert.deepStrictEqual(patchVersions(md, 'V7'), []);
+  assert.deepStrictEqual(patchVersions('', 'V8'), []);
+  assert.ok(!versionSection(md, 'V8').includes('十番目'), 'V8 の節に、修正版の節を含めない');
+  assert.strictEqual(versionNotice(md, 'V8'), 'V8 の主な変更：大きな変更。修正版（V8.1〜V8.10）の直しも入っています。くわしくは CHANGELOG.md を見てください。');
+  const two = md.replace('## V8.10', '## X8.10').replace('## V8.3', '## X8.3');
+  assert.strictEqual(versionNotice(two, 'V8'), 'V8 の主な変更：大きな変更。修正版（V8.1・V8.2）の直しも入っています。くわしくは CHANGELOG.md を見てください。', '2 つまでは並べる');
+  assert.strictEqual(versionNotice(md, 'V7'), 'V7 の主な変更：古い。くわしくは CHANGELOG.md を見てください。', '修正版が無ければ、添えない');
+});
 check('同梱の CHANGELOG.md に、いまの版（hubVersion）の節と、太字の主な変更がある', () => {
   // 版を上げて、CHANGELOG の節を書き忘れると、起動時のお知らせが黙って出なくなる。それを、ここで落として気づく。
   const { versionSection, versionHighlights, versionNotice } = require('../src/changelog');
@@ -1261,6 +1283,13 @@ check('同梱の CHANGELOG.md に、いまの版（hubVersion）の節と、太�
   assert.ok(versionSection(real, ver), `CHANGELOG.md に「## ${ver}（…）」の節を書いてください（docs/RELEASING.md の「版の準備」）`);
   assert.ok(versionHighlights(real, ver).length > 0, `CHANGELOG.md の ${ver} の節に、「- **主な変更**」の形の項目を 1 つ以上書いてください（起動時のお知らせに使います）`);
   assert.ok(versionNotice(real, ver).startsWith(ver + ' の主な変更：'), '同梱の CHANGELOG.md から、お知らせが作れる');
+  // 修正版（package.json の version が 8.3.0 なら V8.3）を出したなら、その節があり、お知らせに出る。
+  const minor = Number(String(require('../package.json').version).split('.')[1]) || 0;
+  if (minor > 0) {
+    const { patchVersions } = require('../src/changelog');
+    assert.ok(patchVersions(real, ver).includes(`${ver}.${minor}`), `CHANGELOG.md に「## ${ver}.${minor}（…）」の節を書いてください`);
+    assert.ok(versionNotice(real, ver).includes(`${ver}.${minor}）の直しも入っています`), 'お知らせに、いまの修正版までが出る');
+  }
 });
 
 // ---- 子のプロセスの起動
