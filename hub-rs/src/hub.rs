@@ -1990,6 +1990,10 @@ pub fn office_talk_preview(body: &str) -> String {
     let mut count = 0usize;
     let mut prev_space = false;
     for c in body.chars() {
+        // 24 文字に達したら、残り（長い空白など）は読まない
+        if count >= LIMIT {
+            break;
+        }
         let u = c as u32;
         if is_office_invisible(u) {
             continue;
