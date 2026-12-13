@@ -825,8 +825,11 @@ function leadBtn(b) {
   const stopped = !!(b.stopped || b.globalStop);
   return el('button', { className: 'on', textContent: b.hq ? '▶ 全体・戦略部門を動かす' : '▶ 営業を開始', disabled: stopped, style: stopped ? 'opacity:.45;cursor:not-allowed' : '',
     title: stopped ? '停止中です。停止を解いてから始めます' : (b.hq ? '全体・戦略部門' : '社長') + 'を起動（いなければ作る）して、Hub が書いた「始めてください」の指示を渡します。動いていれば、前に出すだけです。',
-    onclick: async () => {
+    onclick: async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true; // 返事が来るまで、二度押しさせない
       const r = await window.hub.invoke('company:startLead', b.id);
+      btn.disabled = false;
       if (!r.ok) return toast(r.error);
       closeModal();
       toast(r.value.action === 'running' ? `「${r.value.name}」は、もう動いています` : r.value.action === 'resumed' ? `「${r.value.name}」を再開して、始めるよう頼みました` : `「${r.value.name}」を作って、始めるよう頼みました`);
@@ -837,8 +840,11 @@ function secretaryBtn(b) {
   const stopped = !!(b.stopped || b.globalStop);
   return el('button', { className: 'on', textContent: '▶ 秘書を起動', disabled: stopped, style: stopped ? 'opacity:.45;cursor:not-allowed' : '',
     title: stopped ? '停止中です。停止を解いてから起動します' : '秘書を起動します（いなければ作る・いれば続きから再開）。Hub が書いた「まとめを作ってください」の指示を渡します。動いていれば、前に出すだけです。秘書は、全事業の日報・承認待ち・計画の承認待ちを読んで、あなたが読む「まとめ」を作ります。承認・却下・停止はしません。',
-    onclick: async () => {
+    onclick: async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true; // 返事が来るまで、二度押しさせない
       const r = await window.hub.invoke('company:startSecretary', b.id);
+      btn.disabled = false;
       if (!r.ok) return toast(r.error);
       closeModal();
       toast(r.value.action === 'running' ? `「${r.value.name}」は、もう動いています` : r.value.action === 'resumed' ? `「${r.value.name}」を再開して、まとめを頼みました` : `「${r.value.name}」を作って、まとめを頼みました`);
@@ -850,7 +856,10 @@ function stopBtn(b) {
   const on = !!b.stopped;
   return el('button', { className: on ? 'on' : '', textContent: on ? '▶ 停止を解く' : '⏸ 停止', title: STOP_HELP,
     onclick: () => {
-      if (on) return coDo('company:setStop', [b.id, false, false], '再開しました');
+      if (on) {
+        if (!confirm(`「${b.name}」の停止を解きます。この事業への、AI からのセッションの起動・入力・連絡を、また受け付けます。よいですか？`)) return;
+        return coDo('company:setStop', [b.id, false, false], '再開しました');
+      }
       if (!confirm(`「${b.name}」を停止します。この事業への、AI からのセッションの起動・入力・連絡を、Hub が断ります。よいですか？`)) return;
       coDo('company:setStop', [b.id, true, askKill('この事業')], '停止しました');
     } });
@@ -858,7 +867,10 @@ function stopBtn(b) {
 function globalStopBtn(on) {
   return el('button', { className: on ? 'on' : '', textContent: on ? '▶ 全体の停止を解く' : '⏸ 全体を停止', title: STOP_HELP,
     onclick: () => {
-      if (on) return coDo('company:setGlobalStop', [false, false], '全体を再開しました');
+      if (on) {
+        if (!confirm('全体の停止を解きます。すべての事業で、AI からのセッションの起動・入力・連絡を、また受け付けます（事業ごとの停止は、そのまま）。よいですか？')) return;
+        return coDo('company:setGlobalStop', [false, false], '全体を再開しました');
+      }
       if (!confirm('全体（すべての事業）を停止します。すべての事業で、AI からのセッションの起動・入力・連絡を、Hub が断ります。よいですか？')) return;
       coDo('company:setGlobalStop', [true, askKill('すべての事業')], '全体を停止しました');
     } });

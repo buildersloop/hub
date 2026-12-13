@@ -938,13 +938,13 @@ extern "system" {
     fn NtSetInformationFile(file: *mut core::ffi::c_void, io_status: *mut [usize; 2], info: *const core::ffi::c_void, len: u32, class: i32) -> i32;
 }
 
-/// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダ（のハンドル）を基準に、目的のファイル名へ置き換える
-#[cfg(windows)]
-#[cfg(test)]
+#[cfg(all(windows, test))]
 thread_local! {
     static FAIL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダ（のハンドル）を基準に、目的のファイル名へ置き換える
+#[cfg(windows)]
 fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -1322,8 +1322,17 @@ impl Hub {
                     }
                     return Err(e);
                 }
-                f.write_all(content.as_bytes())
-                    .map_err(|e| anyhow::anyhow!("{name} を書く途中で失敗しました（中身が途中までの可能性があります）：{e}"))?;
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    // もとは無かったファイル：途中までのものは残さない
+                    #[cfg(windows)]
+                    let removed = mark_delete_on_handle(&f);
+                    #[cfg(not(windows))]
+                    let removed = {
+                        drop(f);
+                        std::fs::remove_file(&p).is_ok()
+                    };
+                    bail!("{name} を書く途中で失敗しました{}：{e}", if removed { "" } else { "（途中までのファイルが残っている可能性があります）" });
+                }
             } else {
             // 置き換えが断られた（同期のフォルダなど）：開いてから、実パスとつながりを確かめて、中身を書き直す
             let mut opts = OpenOptions::new();
@@ -3745,6 +3754,22 @@ mod tests {
         // MCP には、秘書を起動する呼び出しが無い
         let mcp_code = include_str!("mcp.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!mcp_code.contains("start_secretary") && !mcp_code.contains("startSecretary"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn human_depts_one_per_business_and_agent_cannot_start_while_hq_unset() {
+        let (hub, d) = mk_co_hub("hubco-sec4-");
+        hub.company_set_hq("beta", None).unwrap();
+        let sec = hub.create_session(CreateArgs { business_id: "beta".into(), name: Some("補佐".into()), dept: Some("secretary".into()), start: Some(false), ..Default::default() }, By::Human).unwrap();
+        let sid = sec["id"].as_str().unwrap().to_string();
+        // 1 つの事業に 1 人まで（人でも、2 人目は作れない）
+        let e = hub.create_session(CreateArgs { business_id: "beta".into(), name: Some("補佐2".into()), dept: Some("secretary".into()), start: Some(false), ..Default::default() }, By::Human).unwrap_err();
+        assert!(e.to_string().contains("もう"), "{e}");
+        // 全体・戦略の指定を外したあいだ（効いている部門は空）も、保存された部門で、AI からの起動を断る
+        hub.store.data.lock().settings.hq_business.clear();
+        let e = hub.start_session(&sid, By::Agent).unwrap_err();
+        assert!(e.to_string().contains("人が画面"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

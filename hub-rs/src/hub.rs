@@ -129,6 +129,8 @@ pub struct Hub {
     ready: Mutex<HashSet<String>>,
     /// 預かった送信を、いま渡しているセッション
     pub(crate) delivering: Mutex<HashSet<String>>,
+    /// 社長・全体・戦略部門・秘書の起動（人のボタン）を、1 本ずつにする
+    company_role_lock: Mutex<()>,
     /// 渡せなかったことを、もう知らせたセッション
     inbox_noticed: Mutex<HashSet<String>>,
     stop_req: Mutex<HashSet<String>>,
@@ -210,6 +212,7 @@ impl Hub {
             audit_log: Mutex::new(VecDeque::new()),
             ready: Mutex::new(HashSet::new()),
             delivering: Mutex::new(HashSet::new()),
+            company_role_lock: Mutex::new(()),
             inbox_noticed: Mutex::new(HashSet::new()),
             stop_req: Mutex::new(HashSet::new()),
             sleep_req: Mutex::new(HashSet::new()),
@@ -581,6 +584,10 @@ impl Hub {
             if by != By::Human && !AGENT_DEPTS.contains(&d) {
                 bail!("エージェントが付けられる部門は {} だけです（社長・全体・戦略部門・秘書は、人が画面で決めます）", AGENT_DEPTS.join("／"));
             }
+            // 社長・全体・戦略部門・秘書は、1 つの事業に 1 人まで
+            if is_human_dept(d) && self.store.data.lock().sessions.iter().any(|x| !x.archived && x.business_id == a.business_id && x.dept == d) {
+                bail!("この事業には、もう{}がいます", dept_def(d).map(|x| x.label).unwrap_or(d));
+            }
             if kind != "claude" {
                 bail!("部門を付けられるのは、Claude Code のセッションだけです");
             }
@@ -729,7 +736,8 @@ impl Hub {
         }
         if by == By::Agent {
             self.assert_session_not_stopped(&s, "起動・再開")?;
-            let ed = self.dept_of(&s);
+            // 効いている部門のほか、保存された部門も見る（全体・戦略の指定が外れているあいだに、前の秘書などを AI が起動しないように）
+            let ed = if is_human_dept(&s.dept) { s.dept.as_str() } else { self.dept_of(&s) };
             if is_human_dept(ed) {
                 bail!(
                     "「{}」は{}です。社長・全体・戦略部門・秘書の起動は、人が画面（🏛 経営の「▶ 営業を開始」「▶ 秘書を起動」）で行います",
@@ -1635,6 +1643,8 @@ impl Hub {
 
     /// 人だけが起動する部門（社長・全体・戦略部門・秘書）を、作る・再開する。want=None なら、社長（全体・戦略の事業なら、全体・戦略部門）。
     fn start_company_role(self: &Arc<Self>, business_id: &str, want: Option<&'static str>) -> Result<Value> {
+        // 二度押し・同時の押下で、同じ部門を 2 人作らない（確かめてから作るまでを、1 本ずつ）
+        let _one_at_a_time = self.company_role_lock.lock();
         let b = self
             .store
             .data
@@ -2241,7 +2251,7 @@ impl Hub {
             self.emit_office_talk(&from_id, &s.id, raw);
             if running {
                 self.deliver_inbox(id);
-            } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) && !is_human_dept(self.dept_of(&s)) {
+            } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) && !is_human_dept(self.dept_of(&s)) && !is_human_dept(&s.dept) {
                 // いまの Hub の起動の中で休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）。
                 // Hub を開き直す前に休ませた会話は、起こさない（起動時に前回のセッションを自動で動かさない：不変条件 4）
                 self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
