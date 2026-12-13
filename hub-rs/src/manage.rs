@@ -454,12 +454,12 @@ impl Hub {
         let by_s = if by == By::Human { "human" } else { "agent" };
         // 探すときも、保存する名前（60 文字まで）で比べる
         let key = slice_utf16(name, 60);
-        // 人が作ったプロファイルは、エージェントは変えられない（変えると、人のものとしての守り〔名前・見出し〕が外れるため）
-        if by != By::Human && Self::profile_is_human(&self.store.data.lock(), &key) {
-            bail!("プロファイル「{}」は、人が作ったものです。エージェントは変えられません（別の名前で作ってください）", clean_label(&key, 60));
-        }
         let out = {
             let mut d = self.store.data.lock();
+            // 人が作ったプロファイルは、エージェントは変えられない（変えると、人のものとしての守り〔名前・見出し〕が外れるため。確かめと書き込みは同じ鍵の中）
+            if by != By::Human && Self::profile_is_human(&d, &key) {
+                bail!("プロファイル「{}」は、人が作ったものです。エージェントは変えられません（別の名前で作ってください）", clean_label(&key, 60));
+            }
             match d.profiles.iter_mut().find(|p| p["name"] == json!(key)) {
                 Some(p) => {
                     if let Some(desc) = description.filter(|x| !x.is_empty()) {
