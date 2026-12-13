@@ -879,17 +879,30 @@ fn open_verified_dir(dir: &Path, expected_dir_key: &str) -> Result<File> {
     Ok(df)
 }
 
-/// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダの中で目的のファイル名へ置き換える
+// NT の名前の変え方（kernel32 の SetFileInformationByHandle は、基準のフォルダのハンドルを受け付けず〔ERROR_INVALID_PARAMETER〕、
+// 名前だけを渡すと、プロセスの作業フォルダからの場所と解釈して、ファイルを company/ の外へ移してしまう。そのため ntdll を直接使う）
+#[cfg(windows)]
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSetInformationFile(file: *mut core::ffi::c_void, io_status: *mut [usize; 2], info: *const core::ffi::c_void, len: u32, class: i32) -> i32;
+}
+
+/// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダ（のハンドル）を基準に、目的のファイル名へ置き換える
 #[cfg(windows)]
 fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO, FILE_RENAME_INFO_0};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FILE_RENAME_INFO_0};
+    const FILE_RENAME_INFORMATION_CLASS: i32 = 10; // FileRenameInformation（FILE_RENAME_INFO と同じ並び）
+    // 名前は、区切り・ドライブを含まない 1 つの名前だけ（company_path でも確かめている）
+    if name.is_empty() || name.contains(['/', '\\', ':']) {
+        bail!("ファイルの名前が不正です：{name}");
+    }
     let wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
     let header_off = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    let total = header_off + (wide.len() + 1) * 2;
+    let total = (header_off + wide.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFO>());
     let align = std::mem::align_of::<FILE_RENAME_INFO>();
-    let words = (total + align - 1) / align;
+    let words = (total + 2 + align - 1) / align;
     let mut buf = vec![0usize; words * (align / std::mem::size_of::<usize>()).max(1)];
     let ptr = buf.as_mut_ptr() as *mut u8;
     unsafe {
@@ -897,7 +910,8 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
         std::ptr::write(
             info,
             FILE_RENAME_INFO {
-                Anonymous: FILE_RENAME_INFO_0 { ReplaceIfExists: 1 },
+                // 4 バイトの共用体を、まるごと初期化する（先頭の 1 バイト＝ReplaceIfExists が 1）
+                Anonymous: FILE_RENAME_INFO_0 { Flags: 1 },
                 RootDirectory: dir_handle.as_raw_handle() as _,
                 FileNameLength: (wide.len() * 2) as u32,
                 FileName: [0],
@@ -905,10 +919,10 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
         );
         let dst = ptr.add(header_off) as *mut u16;
         std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-        *dst.add(wide.len()) = 0;
-        let ok = SetFileInformationByHandle(tf.as_raw_handle() as _, FileRenameInfo, ptr as *const _, total as u32);
-        if ok == 0 {
-            bail!("ファイルの置き換えに失敗しました：{}", std::io::Error::last_os_error());
+        let mut io = [0usize; 2];
+        let st = NtSetInformationFile(tf.as_raw_handle() as _, &mut io, ptr as *const _, total as u32, FILE_RENAME_INFORMATION_CLASS);
+        if st < 0 {
+            bail!("ファイルの置き換えに失敗しました（NTSTATUS 0x{:08x}）", st as u32);
         }
     }
     Ok(())
@@ -1019,6 +1033,11 @@ impl Hub {
     /// 経営の仕組みがあるか（company/ があるか。リンクでも「ある」とみなす＝守る側に倒す）
     pub fn company_installed(&self, b: &Business) -> bool {
         !b.cwd.is_empty() && std::fs::symlink_metadata(Path::new(&b.cwd).join(DIR)).is_ok()
+    }
+
+    /// company/ を置ける事業か：作業フォルダが空でなく、安全な場所（不変条件 6 の検査を通る）であること
+    fn company_can_have_dir(&self, b: &Business) -> bool {
+        !b.cwd.trim().is_empty() && self.assert_safe_folder(&b.cwd).is_ok()
     }
 
     fn company_dir_key(b: &Business) -> String {
@@ -1204,13 +1223,13 @@ impl Hub {
             }
         }
         if !renamed {
+            // 新しいファイルの置き換えが断られたときは、書き直さない（無かったものを、確かめきれない場所に作らない）
+            if !existed {
+                bail!("{name} を作れませんでした（置き換えが断られました）。もう一度試してください");
+            }
             // 置き換えが断られた（同期のフォルダなど）：開いてから、実パスとつながりを確かめて、中身を書き直す
             let mut opts = OpenOptions::new();
-            if existed {
-                opts.read(true).write(true);
-            } else {
-                opts.write(true).create_new(true);
-            }
+            opts.read(true).write(true);
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
@@ -1220,8 +1239,9 @@ impl Hub {
             let mut f = open_no_follow(&mut opts).open(&p)?;
             check_plain_handle(&p, &f)?;
             check_handle_in_dir(&f, &expected_dir_key, name)?;
-            f.set_len(0)?;
+            // 先に書いてから、余りを切る（書く途中で失敗しても、もとの中身が 0 バイトにならない）
             f.write_all(content.as_bytes())?;
+            f.set_len(content.len() as u64)?;
         }
         // 書いたあとも、場所を確かめる（検査と書き込みのあいだに、リンクへ差し替えられていないか）
         self.company_dir(b)?;
@@ -1235,8 +1255,10 @@ impl Hub {
     /// 停止：hub.json（人が画面で止めた）か、company/STOP（AI が自分で止めた写し）のどちらかがあれば、停止。
     /// STOP を確かめられない（company/ がリンク・権限エラーなど）ときは、止まっている側に倒す。全体の停止は、全体・戦略の指定とは別に持つ。
     pub fn company_stop_state(&self, b: &Business) -> (bool, bool) {
-        // 作業フォルダが空の事業（新しく入れたときの見本など）には、company/ がありえない：STOP のファイルは無い
-        let file = if b.cwd.trim().is_empty() {
+        // company/ を置けない事業（作業フォルダが空・危ない場所。古いデータなど）には、STOP のファイルは無い。
+        // ここを「停止」に倒すと、解けない停止になり、そのフォルダの中の、ほかの事業のセッションまで止めてしまう。
+        // hub.json の停止（人が画面で止めた）・全体の停止は、そのまま効く。
+        let file = if !self.company_can_have_dir(b) {
             false
         } else {
             match self.company_path(b, &["STOP"]) {
@@ -1913,7 +1935,8 @@ impl Hub {
                     let ts = format_local_datetime(now_ms());
                     self.company_write(&b, "STOP", &format!("停止中（{ts}、Hub の画面から）。Hub の画面で解くまで、何もしない。\n"))?;
                 }
-            } else {
+            } else if self.company_can_have_dir(&b) {
+                // company/ を置けない事業（作業フォルダが空など）には、STOP のファイルは無い
                 let p = self.company_path(&b, &["STOP"])?;
                 let expected_dir_key = Self::company_dir_key(&b);
                 remove_verified_file(&p, &expected_dir_key, "STOP")?;
@@ -3216,6 +3239,19 @@ mod tests {
         hub.company_set_global_stop(true, false);
         assert!(hub.company_is_stopped("sample"), "全体の停止は、作業フォルダが空でも効く");
         hub.company_set_global_stop(false, false);
+        // 停止して解いても、company/ が無いので、警告（note）は出ない
+        assert_eq!(hub.company_set_stop("sample", true, false).unwrap()["note"], "");
+        assert_eq!(hub.company_set_stop("sample", false, false).unwrap()["note"], "");
+        assert!(!hub.company_is_stopped("sample"));
+        // 作業フォルダが危ない場所（Hub のデータのフォルダ）の事業も、解けない停止にしない
+        {
+            let mut dd = hub.store.data.lock();
+            let mut ub = dd.businesses[0].clone();
+            ub.id = "unsafe".into();
+            ub.cwd = hub.store.dir().to_string_lossy().to_string();
+            dd.businesses.push(ub);
+        }
+        assert!(!hub.company_is_stopped("unsafe"));
 
         // files-9: 先頭 BOM 付きで保存しても直後から goalsVerified: true
         hub.company_install("alpha").unwrap();
@@ -3461,6 +3497,32 @@ mod tests {
         let sent = hub.test_sent_ready.lock().as_ref().unwrap().clone();
         assert_eq!(sent.len(), 1, "deliver_inbox と営業開始の指示が同時に走らない");
         assert!(sent[0].1.contains("company_get"));
+        // 受け渡しの途中（delivering にある）なら、重ねて起動・送信しない
+        hub.ptys.stop(&lid);
+        hub.delivering.lock().insert(lid.clone());
+        *hub.test_sent_ready.lock() = Some(Vec::new());
+        assert!(hub.start_lead("alpha").is_err());
+        assert!(hub.test_sent_ready.lock().as_ref().unwrap().is_empty());
+        hub.delivering.lock().remove(&lid);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn company_write_renames_inside_company_dir_not_process_cwd() {
+        // 置き換えは、確かめた company/ を基準にする（名前だけを渡すと、プロセスの作業フォルダへ移ってしまう落とし穴があった）
+        let (hub, d) = mk_co_hub("hubco-ren-");
+        let b = hub.company_biz("alpha").unwrap();
+        let name = format!("T{}.md", random_hex(4));
+        hub.company_write(&b, &name, "はじめの、長めの中身です").unwrap();
+        assert!(!Path::new(&name).exists(), "プロセスの作業フォルダに、ファイルができていない");
+        let inside = Path::new(&b.cwd).join(DIR).join(&name);
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "はじめの、長めの中身です");
+        // 上書きで短くしても、余りが残らない
+        hub.company_write(&b, &name, "短い").unwrap();
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "短い");
+        // 一時ファイルが残っていない
+        let left: Vec<_> = std::fs::read_dir(Path::new(&b.cwd).join(DIR)).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".hub-tmp")).collect();
+        assert!(left.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 

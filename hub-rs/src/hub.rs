@@ -128,7 +128,7 @@ pub struct Hub {
     /// 起動してから、入力を受けられる状態を一度通ったセッション
     ready: Mutex<HashSet<String>>,
     /// 預かった送信を、いま渡しているセッション
-    delivering: Mutex<HashSet<String>>,
+    pub(crate) delivering: Mutex<HashSet<String>>,
     /// 渡せなかったことを、もう知らせたセッション
     inbox_noticed: Mutex<HashSet<String>>,
     stop_req: Mutex<HashSet<String>>,
@@ -1649,6 +1649,11 @@ impl Hub {
             }
             // 起動直後に deliver_inbox と営業開始の指示が同時に走らないよう、delivering で排他する
             let claimed = self.delivering.lock().insert(ex.id.clone());
+            if !claimed {
+                // ほかの受け渡し（預かりの配達・前に押した起動）の途中：重ねて起動・送信しない
+                self.open_pane(&ex.id);
+                bail!("「{}」への受け渡しの途中です。少し待ってから、もう一度押してください", clean_label(&ex.name, 80));
+            }
             if let Err(e) = self.start_session(&ex.id, By::Human) {
                 if claimed {
                     self.delivering.lock().remove(&ex.id);
