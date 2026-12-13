@@ -8,6 +8,7 @@ mod browser;
 mod changelog;
 mod chatlog;
 mod claude_status;
+mod company;
 mod connections;
 mod guard;
 mod hub;

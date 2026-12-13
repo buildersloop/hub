@@ -18,6 +18,7 @@ pub const SETUP_TOOLS: &[&str] = &[
     "hub_overview", "work_board", "session_list", "directory", "whoami", "business_upsert", "preset_upsert", "preset_delete", "link_upsert", "link_delete",
     "profile_list", "profile_upsert", "profile_delete", "settings_get", "settings_set", "business_archive", "dir_upsert", "dir_delete", "dir_tree",
     "claudemd_list", "claudemd_get", "claudemd_template", "claudemd_propose", "claudemd_pending",
+    "company_overview", "company_get",
 ];
 
 const SETUP_ROLE: &str = "あなたは「BuildersLoop Hub」の【セットアップ担当】です。人（オーナー）の依頼を受けて、Hub の初期設定・構成の変更を、buildersloop-hub の MCP ツールで行います。
@@ -284,23 +285,53 @@ impl Hub {
                 bail!("color は #rrggbb");
             }
         }
-        let exists = self.store.data.lock().businesses.iter().any(|b| b.id == id);
-        if !exists {
+        let existing = self.store.data.lock().businesses.iter().find(|b| b.id == id).cloned();
+        if by == By::Agent {
+            if let Some(n) = name {
+                Hub::assert_not_reserved(n, "")?;
+            }
+            if let (Some(ref b), Some(c)) = (&existing, cwd.filter(|c| !c.is_empty())) {
+                if Hub::key(c) != Hub::key(&b.cwd) {
+                    self.assert_not_stopped(&b.id, "作業フォルダの変更")?;
+                    if self.company_installed(b) || b.id == self.company_hq_id() {
+                        bail!("経営の仕組みがある事業（全体・戦略を含む）の作業フォルダは、AI からは変えられません。人が画面（🗂 事業の管理）で変えてください");
+                    }
+                }
+            }
+            if let Some(c) = cwd.filter(|c| !c.is_empty()) {
+                self.assert_folder_not_stopped(c, "作業フォルダの指定", true)?;
+            }
+        }
+        if existing.is_none() {
             let name = name.map(|n| clean_label(n, 40)).filter(|n| !n.is_empty()).ok_or_else(|| anyhow!("新しい事業には、name が必要です"))?;
+            let eff_cwd = match cwd.filter(|c| !c.is_empty()) {
+                Some(c) => c.to_string(),
+                None => {
+                    let def = self.store.data.lock().businesses.first().map(|b| b.cwd.clone()).unwrap_or_default();
+                    if by == By::Agent {
+                        if def.is_empty() {
+                            bail!("作業フォルダ（cwd）を指定してください");
+                        }
+                        self.assert_safe_folder(&def)?;
+                        self.assert_folder_not_stopped(&def, "作業フォルダの指定", true)?;
+                    }
+                    def
+                }
+            };
             let mut d = self.store.data.lock();
-            let default_cwd = d.businesses.first().map(|b| b.cwd.clone()).unwrap_or_default();
             let mut extra = serde_json::Map::new();
             extra.insert("by".into(), json!(if by == By::Human { "human" } else { "agent" }));
             d.businesses.push(Business {
                 id: id.to_string(),
                 name,
                 color: color.filter(|c| !c.is_empty()).unwrap_or("#9cdcfe").to_string(),
-                cwd: cwd.filter(|c| !c.is_empty()).map(String::from).unwrap_or(default_cwd),
+                cwd: eff_cwd,
                 dirs: vec![],
                 archived: false,
                 note: note.map(|n| slice_utf16(n, 4000)).unwrap_or_default(),
                 links: vec![],
                 presets: vec![],
+                dept_launch: Default::default(),
                 extra,
             });
         } else {
@@ -334,15 +365,16 @@ impl Hub {
             Hub::assert_agent_text(prompt)?; // エージェントが作るプリセット（人がボタンで送る）にも、同じ検査
         }
         let by_s = if by == By::Human { "human" } else { "agent" };
+        let body = if by == By::Human { prompt.to_string() } else { Hub::agent_text(prompt) };
         // 探すときも、保存する名前（60 文字まで）で比べる（長い名前で登録し直すと、増えるため）
         let key = slice_utf16(name, 60);
         let names = self.with_biz(business, |b| {
             match b.presets.iter_mut().find(|p| p["name"] == json!(key)) {
                 Some(p) => {
-                    p["prompt"] = json!(prompt);
+                    p["prompt"] = json!(body);
                     p["by"] = json!(by_s);
                 }
-                None => b.presets.push(json!({ "name": key, "prompt": prompt, "by": by_s })),
+                None => b.presets.push(json!({ "name": key, "prompt": body, "by": by_s })),
             }
             b.presets.iter().map(|p| p["name"].clone()).collect::<Vec<_>>()
         })?;
@@ -400,19 +432,22 @@ impl Hub {
             let biz = s["business"].as_str().unwrap_or("");
             let b = self.biz(biz)?;
             let prompt = s["prompt"].as_str().filter(|p| !p.is_empty());
+            let nm = clean_label(s["name"].as_str().unwrap_or(""), 80);
+            let final_name = if nm.is_empty() { clean_label(&b.name, 40) } else { nm };
             if by != By::Human {
                 if let Some(p) = prompt {
                     Hub::assert_agent_text(p)?;
                 }
+                Hub::assert_not_reserved(&final_name, "")?;
             }
             let kind = s["kind"].as_str().unwrap_or("claude");
             if !["claude", "shell"].contains(&kind) {
                 bail!("profile の kind は claude／shell");
             }
-            let nm = clean_label(s["name"].as_str().unwrap_or(""), 80);
-            let mut it = json!({ "business": biz, "name": if nm.is_empty() { clean_label(&b.name, 40) } else { nm }, "kind": kind });
+            let mut it = json!({ "business": biz, "name": final_name, "kind": kind });
             if let Some(p) = prompt {
-                it["prompt"] = json!(slice_utf16(p, 3000));
+                let body = if by == By::Human { p.to_string() } else { Hub::agent_text(p) };
+                it["prompt"] = json!(slice_utf16(&body, 3000));
             }
             items.push(it);
         }
@@ -466,11 +501,31 @@ impl Hub {
                 res.push(json!({ "name": it_name, "action": "飛ばした（シェルは、人が画面で開く）" }));
                 continue;
             }
+            if by == By::Agent && self.company_is_stopped(&it_biz) {
+                res.push(json!({ "name": it_name, "action": "飛ばした（停止中の事業）" }));
+                continue;
+            }
+            if by == By::Agent {
+                if let Ok(b) = self.biz(&it_biz) {
+                    if self.stopped_folder_of(&b.cwd, false).is_some() {
+                        res.push(json!({ "name": it_name, "action": "飛ばした（停止中の事業のフォルダ）" }));
+                        continue;
+                    }
+                }
+            }
             // 名前は、掃除したもの同士で比べる
             let ex: Option<Session> = self.store.data.lock().sessions.iter().find(|s| !s.archived && s.business_id == it_biz && clean_label(&s.name, 80) == clean_label(&it_name, 80)).cloned();
             if let Some(ex) = ex {
                 if self.ptys.is_running(&ex.id) {
                     res.push(json!({ "name": it_name, "action": "動作中（そのまま）", "id": ex.id }));
+                    continue;
+                }
+                if by == By::Agent && self.stopped_for(&ex) {
+                    res.push(json!({ "name": it_name, "action": "飛ばした（停止中の事業のフォルダ）", "id": ex.id }));
+                    continue;
+                }
+                if by == By::Agent && (crate::company::is_human_dept(self.dept_of(&ex)) || crate::company::is_human_dept(&ex.dept)) {
+                    res.push(json!({ "name": it_name, "action": "飛ばした（社長・全体・戦略部門・秘書は、人が画面で起動する）", "id": ex.id }));
                     continue;
                 }
                 if by == By::Agent && ex.kind != "claude" {
@@ -489,6 +544,7 @@ impl Hub {
                     kind: Some(it_kind),
                     prompt: it["prompt"].as_str().map(String::from),
                     prompt_tag: if human_made { String::new() } else { agent_profile_tag(p["name"].as_str().unwrap_or(&key)) },
+                    agent_prompt: by == By::Agent,
                     ..Default::default()
                 },
                 By::Profile,
@@ -525,7 +581,10 @@ impl Hub {
         std::fs::write(&file, &role)?;
         let fs = file.to_string_lossy().to_string();
         let task = task.filter(|t| !t.is_empty());
-        let mut first = task.unwrap_or("まず hub_overview と profile_list で現状を確認して、いまの構成を短く説明して。そのあと、何を設定したいか、私に聞いて。").to_string();
+        let mut first = match task {
+            Some(t) => if by == By::Agent { Hub::agent_text(t) } else { t.to_string() },
+            None => "まず hub_overview と profile_list で現状を確認して、いまの構成を短く説明して。そのあと、何を設定したいか、私に聞いて。".to_string(),
+        };
         // パスに日本語・空白などがあると、引数で渡せない。そのときは、役割を最初の指示の頭に入れる
         let safe = safe_arg_path(&fs);
         if !safe {
@@ -544,6 +603,12 @@ impl Hub {
                 d.businesses.first().map(|b| b.id.clone()).unwrap_or_default()
             }
         };
+        if by == By::Agent {
+            self.assert_not_stopped(&biz, "セットアップ担当の起動")?;
+            if let Ok(b) = self.biz(&biz) {
+                self.assert_folder_not_stopped(&b.cwd, "セットアップ担当の起動", false)?;
+            }
+        }
         let mut args: Vec<String> = Vec::new();
         if safe {
             args.extend(["--append-system-prompt-file".to_string(), fs]);
@@ -551,7 +616,16 @@ impl Hub {
         args.push("--allowedTools".into());
         args.extend(SETUP_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")));
         self.create_session(
-            CreateArgs { business_id: biz, name: Some("セットアップ担当".into()), kind: Some("claude".into()), prompt: Some(first), no_preamble: true, args: Some(args), ..Default::default() },
+            CreateArgs {
+                business_id: biz,
+                name: Some("セットアップ担当".into()),
+                kind: Some("claude".into()),
+                prompt: Some(first),
+                no_preamble: true,
+                agent_prompt: by == By::Agent,
+                args: Some(args),
+                ..Default::default()
+            },
             By::System,
         )
     }
@@ -565,19 +639,37 @@ impl Hub {
         let b = self.biz(business)?;
         let dir = cwd.filter(|c| !c.is_empty()).unwrap_or(&b.cwd).to_string();
         if by == By::Agent {
+            self.assert_not_stopped(business, "会話の取り込み")?;
             self.assert_safe_folder(&dir)?;
             if !Hub::in_dirs(&b, &dir) {
                 bail!("登録されたフォルダの外です：{dir}（dir_upsert で、先に登録する）");
             }
+            self.assert_folder_not_stopped(&dir, "会話の取り込み", false)?;
+            Hub::assert_not_reserved(name.unwrap_or(""), "")?;
         }
-        let existing = self.store.data.lock().sessions.iter().any(|s| s.id == claude_session_id);
-        if existing {
-            {
+        let existing = self.store.data.lock().sessions.iter().find(|s| s.id == claude_session_id).cloned();
+        if let Some(ex) = existing {
+            if by == By::Agent {
+                self.assert_session_not_stopped(&ex, "会話の取り込み")?;
+                if ex.archived && (crate::company::is_human_dept(&ex.dept) || crate::company::is_human_dept(self.dept_of(&ex))) {
+                    bail!("片付けた社長・全体・戦略部門・秘書のセッションは、エージェントからは戻せません。人が画面で行ってください");
+                }
+            }
+            let conflict_note = {
                 let mut d = self.store.data.lock();
+                let note = if d.sessions.iter().find(|s| s.id == claude_session_id).map(|s| s.archived).unwrap_or(false) {
+                    Hub::fix_dept_conflict_locked(&mut d, claude_session_id)
+                } else {
+                    None
+                };
                 if let Some(s) = d.sessions.iter_mut().find(|s| s.id == claude_session_id) {
                     s.archived = false;
                 }
                 crate::hub::push_open_pub(&mut d.ui, claude_session_id);
+                note
+            };
+            if let Some(m) = conflict_note {
+                self.audit("Hub", "company", &m);
             }
             self.changed();
             return Ok(self.session_public(claude_session_id).unwrap_or(Value::Null));
@@ -596,6 +688,9 @@ impl Hub {
             command: None,
             args: vec![],
             role: None,
+            dept: String::new(),
+            dept_by: String::new(),
+            launch: None,
             note: slice_utf16(note.unwrap_or(""), 2000),
             archived: false,
             adopted: Some(true),

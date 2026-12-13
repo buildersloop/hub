@@ -121,10 +121,24 @@ pub struct StartOpts {
     pub extra_env: Vec<(String, String)>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MockPty {
+    pub running: std::collections::HashSet<String>,
+    pub started: Vec<(String, Vec<String>)>,
+    pub writes: Vec<(String, String)>,
+    pub snapshot_len: usize,
+    pub last_output_at: Option<i64>,
+    pub read_text: String,
+    pub has_conversation: Option<bool>,
+}
+
 pub struct PtyManager {
     map: RwLock<HashMap<String, Arc<PtyRec>>>,
     tx: Sender<PtyEvent>,
     next_gen: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) mock: Mutex<Option<MockPty>>,
 }
 
 // 親の Claude Code のセッションが持つ環境変数を、子に渡さない（渡すと、子の会話の記録が保存されない）。設定用の変数（CLAUDE_CONFIG_DIR 等）は残す。
@@ -362,7 +376,18 @@ fn trim_front(buf: &mut String, keep: usize) {
 
 impl PtyManager {
     pub fn new(tx: Sender<PtyEvent>) -> Self {
-        Self { map: RwLock::new(HashMap::new()), tx, next_gen: std::sync::atomic::AtomicU64::new(1) }
+        Self {
+            map: RwLock::new(HashMap::new()),
+            tx,
+            next_gen: std::sync::atomic::AtomicU64::new(1),
+            #[cfg(test)]
+            mock: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_mock(&self) {
+        *self.mock.lock() = Some(MockPty::default());
     }
 
     fn get(&self, id: &str) -> Option<Arc<PtyRec>> {
@@ -374,6 +399,10 @@ impl PtyManager {
     }
 
     pub fn is_running(&self, id: &str) -> bool {
+        #[cfg(test)]
+        if let Some(m) = self.mock.lock().as_ref() {
+            return m.running.contains(id);
+        }
         self.get(id).map(|r| !r.exited.load(Ordering::SeqCst)).unwrap_or(false)
     }
 
@@ -422,6 +451,28 @@ impl PtyManager {
         let cwd = PathBuf::from(&sess.cwd);
         if sess.cwd.is_empty() || !cwd.is_dir() {
             bail!("作業フォルダには、フォルダを指定してください：{}", if sess.cwd.is_empty() { "（なし）" } else { &sess.cwd });
+        }
+        #[cfg(test)]
+        {
+            let mut mg = self.mock.lock();
+            if let Some(m) = mg.as_mut() {
+                let mut flat: Vec<String> = Vec::new();
+                if sess.kind == "claude" {
+                    let has_conv = m.has_conversation.unwrap_or_else(|| Self::has_conversation(sess));
+                    if has_conv {
+                        flat.extend(["--resume".to_string(), sess.id.clone()]);
+                    } else {
+                        flat.extend(["--session-id".to_string(), sess.id.clone()]);
+                    }
+                    flat.extend(sess.args.iter().cloned());
+                    for a in &opts.claude_args {
+                        flat.extend(split_args(a));
+                    }
+                }
+                m.started.push((sess.id.clone(), flat));
+                m.running.insert(sess.id.clone());
+                return Ok(());
+            }
         }
         let mut env = child_env(clean_env());
         env.retain(|(k, _)| !["TERM", "COLORTERM", "BL_HUB_SESSION"].iter().any(|x| k.eq_ignore_ascii_case(x)));
@@ -538,6 +589,17 @@ impl PtyManager {
     }
 
     pub fn write(&self, id: &str, data: &str) -> bool {
+        #[cfg(test)]
+        {
+            let mut mg = self.mock.lock();
+            if let Some(m) = mg.as_mut() {
+                if !m.running.contains(id) {
+                    return false;
+                }
+                m.writes.push((id.to_string(), data.to_string()));
+                return true;
+            }
+        }
         let Some(r) = self.get(id) else { return false };
         if r.exited.load(Ordering::SeqCst) {
             return false;
@@ -616,6 +678,10 @@ impl PtyManager {
 
     /// 控えの大きさ（バイト）。「描画が済んだか」の目安。
     pub fn snapshot_len(&self, id: &str) -> usize {
+        #[cfg(test)]
+        if let Some(m) = self.mock.lock().as_ref() {
+            return m.snapshot_len;
+        }
         self.get(id).map(|r| r.buf.lock().0.len()).unwrap_or(0)
     }
 
@@ -654,12 +720,20 @@ impl PtyManager {
 
     /// 画面の文字（制御を除く）。JS 版の readText と同じ作り：最後に画面を消したあとの出力を、文字に直す。
     pub fn read_text(&self, id: &str, max_chars: usize) -> String {
+        #[cfg(test)]
+        if let Some(m) = self.mock.lock().as_ref() {
+            return tail_utf16(&m.read_text, max_chars).to_string();
+        }
         let Some(r) = self.get(id) else { return String::new() };
         Self::read_text_rec(&r, max_chars)
     }
 
     /// いま見えている画面（端末の再現）。確認の画面の検出に、read_text と合わせて使う。
     pub fn screen_text(&self, id: &str) -> String {
+        #[cfg(test)]
+        if let Some(m) = self.mock.lock().as_ref() {
+            return m.read_text.clone();
+        }
         let Some(r) = self.get(id) else { return String::new() };
         Self::screen_text_rec(&r)
     }
@@ -689,6 +763,10 @@ impl PtyManager {
     }
 
     pub fn last_output_at(&self, id: &str) -> i64 {
+        #[cfg(test)]
+        if let Some(m) = self.mock.lock().as_ref() {
+            return m.last_output_at.unwrap_or_else(now_ms);
+        }
         self.get(id).map(|r| r.last_output_at.load(Ordering::SeqCst)).unwrap_or(0)
     }
 
@@ -698,6 +776,14 @@ impl PtyManager {
 
     /// 止める：ジョブごと終える（claude が起こした子のプロセスも、まとめて）。念のため taskkill /T も行い、最後に、直接止める。
     pub fn stop(&self, id: &str) {
+        #[cfg(test)]
+        {
+            let mut mg = self.mock.lock();
+            if let Some(m) = mg.as_mut() {
+                m.running.remove(id);
+                return;
+            }
+        }
         let Some(r) = self.get(id) else { return };
         if r.exited.load(Ordering::SeqCst) {
             return;

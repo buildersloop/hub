@@ -13,15 +13,16 @@ pub fn now_ms() -> i64 {
 /// 自己紹介（system prompt）に入るため、エージェントが名前に偽の見出し（例：【組織のルール】）を仕込めないようにする。
 /// JS 版（hub.js の cleanLabel）と同じ規則。長さは UTF-16 の単位で数える（JS の slice と同じ）。
 pub fn clean_label(s: &str, max: usize) -> String {
-    let mut out = String::with_capacity(s.len());
+    let stripped = crate::guard::strip_invisible(s);
+    let mut out = String::with_capacity(stripped.len());
     let mut prev_space = false;
-    for c in s.chars() {
+    for c in stripped.chars() {
         let u = c as u32;
         // 制御文字・改行のたぐい → 空白
         let ctrl = u <= 0x1f || (0x7f..=0x9f).contains(&u) || u == 0x2028 || u == 0x2029;
         // 向きを変える見えない文字 → 消す
         let bidi = u == 0x200e || u == 0x200f || (0x202a..=0x202e).contains(&u) || (0x2066..=0x2069).contains(&u);
-        if bidi || c == '【' || c == '】' {
+        if bidi || matches!(c, '【' | '】' | '〖' | '〗' | '〘' | '〙') {
             continue;
         }
         let c = if ctrl { ' ' } else { c };
@@ -149,6 +150,15 @@ pub fn local_day(ms: i64) -> String {
     let secs = local.div_euclid(1000);
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
     format!("{y:04}-{mo:02}-{d:02}")
+}
+
+/// その PC の時刻での日時（YYYY/MM/DD HH:MM:SS）
+pub fn format_local_datetime(ms: i64) -> String {
+    let local = ms + local_offset_ms();
+    let secs = local.div_euclid(1000);
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!("{y:04}/{mo:02}/{d:02} {:02}:{:02}:{:02}", rem / 3600, (rem / 60) % 60, rem % 60)
 }
 
 /// その PC の時刻での ISO 8601（YYYY-MM-DDTHH:MM:SS.mmm+09:00）

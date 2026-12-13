@@ -58,7 +58,8 @@ static TRAIL_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!！。、
 
 /// 「承認だけ」の入力か（空・Enter のみ・承認の語のみ）。true なら、拒否する。
 pub fn is_approval_only(text: &str) -> bool {
-    let t = WS_RUN.replace_all(text, " ");
+    let clean = strip_invisible(text);
+    let t = WS_RUN.replace_all(&clean, " ");
     let t = t.trim().to_lowercase();
     if t.is_empty() {
         return true;
@@ -110,7 +111,8 @@ static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap()
 static ALL_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 
 fn first_hit(text: &str) -> String {
-    let t = SPACES.replace_all(text, " ");
+    let clean = strip_invisible(text);
+    let t = SPACES.replace_all(&clean, " ");
     for re in PERMISSION_PATTERNS.iter() {
         if let Some(m) = re.find(&t) {
             return if m.as_str().is_empty() { " ".into() } else { m.as_str().into() };
@@ -198,6 +200,36 @@ pub fn is_allowed_url(u: &str) -> bool {
         Ok(x) => x.scheme() == "http" || x.scheme() == "https",
         Err(_) => u == "about:blank",
     }
+}
+
+// 見えない文字：書式の制御（\p{Cf}：幅のない文字・文字の向きの制御・タグ文字など）・異体字の選択・見えない埋め字。
+// 人の画面と AI で見え方が違ってしまうので、名前（clean_label）・承認の文・AI に渡す文・計画の本文で、同じ判定を使う。
+// 絵文字の中の異体字の選択（FE0E・FE0F）と、絵文字どうしのつなぎ（ZWJ）は、見えない文字として扱わない（⚠️・👨‍💻・1️⃣ など）。
+// 異体字の選択は、絵文字 1 つに 1 個まで（並べて、見えない情報を埋め込ませない）。文字（かな・英字）をつなぐ ZWJ は、見えない文字。
+static INVISIBLE_SCAN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(\p{Extended_Pictographic}[\u{FE0E}\u{FE0F}]?(?:\u{200D}\p{Extended_Pictographic}[\u{FE0E}\u{FE0F}]?)*|[#*0-9]\u{FE0F}\u{20E3})|[\p{Cf}\p{Default_Ignorable_Code_Point}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}]",
+    )
+    .unwrap()
+});
+
+/// 見えない文字を除く（絵文字のまとまりは残す）
+pub fn strip_invisible(s: &str) -> String {
+    INVISIBLE_SCAN
+        .replace_all(s, |c: &Captures| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default())
+        .into_owned()
+}
+
+/// 見えない文字を、見える印（⟦?⟧）に置き換える（画面の表示用）
+pub fn mark_invisible(s: &str) -> String {
+    INVISIBLE_SCAN
+        .replace_all(s, |c: &Captures| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "⟦?⟧".to_string()))
+        .into_owned()
+}
+
+/// 見えない文字が含まれているか
+pub fn has_invisible(s: &str) -> bool {
+    INVISIBLE_SCAN.captures_iter(s).any(|c| c.get(1).is_none())
 }
 
 #[cfg(test)]
@@ -328,5 +360,23 @@ mod tests {
         assert!(!has_typed_input("\x1b]11;rgb:0000/0000/0000\x1b\\"));
         assert!(has_typed_input("a"));
         assert!(has_typed_input("\r"));
+    }
+
+    #[test]
+    fn invisible_chars_and_emoji_sequences() {
+        assert!(!has_invisible("ふつうの文 ⚠️ 👨‍💻 1️⃣"));
+        assert_eq!(strip_invisible("A\u{200B}B\u{202E}C"), "ABC");
+        assert_eq!(mark_invisible("A\u{202E}B"), "A⟦?⟧B");
+        assert_eq!(mark_invisible("⚠️ 👨‍💻 1️⃣"), "⚠️ 👨‍💻 1️⃣");
+        assert!(!has_invisible("⚠\u{fe0f}"));
+        assert!(has_invisible("⚠\u{fe0f}\u{fe0f}"), "異体字の選択は、絵文字 1 つに 1 個まで");
+        let hidden_bits = format!("⚠{}", "\u{fe0e}\u{fe0f}".repeat(80));
+        assert!(has_invisible(&hidden_bits), "並べて、見えない 0／1 を埋め込ませない");
+        for cp in [0x200Du32, 0x034F, 0x180B, 0x180F, 0x17B4, 0xFFF0, 0x00AD, 0x061C, 0x180E, 0x3164, 0xFE0F, 0xE0064] {
+            let s = format!("a{}b", char::from_u32(cp).unwrap());
+            assert!(has_invisible(&s), "U+{cp:04X}");
+            assert_eq!(strip_invisible(&s), "ab", "U+{cp:04X}");
+            assert_eq!(mark_invisible(&s), "a⟦?⟧b", "U+{cp:04X}");
+        }
     }
 }

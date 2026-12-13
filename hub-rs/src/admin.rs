@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
-use crate::hub::Hub;
+use crate::hub::{By, Hub};
 use crate::store::Dir;
 use crate::util::slice_utf16;
 
@@ -13,7 +13,7 @@ impl Hub {
         self.store.data.lock().businesses.iter().find(|b| b.id == id).cloned().ok_or_else(|| anyhow!("事業 {id} がありません"))
     }
 
-    pub fn dir_upsert(&self, business: &str, label: &str, p: &str) -> Result<Value> {
+    pub fn dir_upsert(&self, business: &str, label: &str, p: &str, by: By) -> Result<Value> {
         self.business_clone(business)?;
         if label.is_empty() || p.is_empty() {
             bail!("label と path が必要です");
@@ -23,6 +23,10 @@ impl Hub {
             bail!("フォルダを指定してください");
         }
         self.assert_safe_folder(p)?;
+        if by == By::Agent {
+            self.assert_not_stopped(business, "フォルダの登録")?;
+            self.assert_folder_not_stopped(p, "フォルダの登録", true)?;
+        }
         // 探すときも、保存する名前（40 文字まで）で比べる（長い名前で登録し直すと、増えるため）
         let key = slice_utf16(label, 40);
         let dirs = {
@@ -52,7 +56,10 @@ impl Hub {
         Ok(p)
     }
 
-    pub fn dir_delete(&self, business: &str, label: &str) -> Result<Value> {
+    pub fn dir_delete(&self, business: &str, label: &str, by: By) -> Result<Value> {
+        if by == By::Agent {
+            self.assert_not_stopped(business, "登録フォルダの削除")?;
+        }
         let key = slice_utf16(label, 40);
         let dirs = {
             let mut d = self.store.data.lock();
@@ -110,7 +117,11 @@ impl Hub {
         Ok(format!("{root}\n{}", lines.join("\n")))
     }
 
-    pub fn business_archive(&self, id: &str, archived: bool) -> Result<Value> {
+    pub fn business_archive(&self, id: &str, archived: bool, by: By) -> Result<Value> {
+        let b = self.business_clone(id)?;
+        if by == By::Agent && archived && (self.company_installed(&b) || b.id == self.company_hq_id()) {
+            bail!("経営の仕組みがある事業（全体・戦略を含む）は、AI からは片付けられません。人が画面（🗂 事業の管理）で行ってください");
+        }
         {
             let mut d = self.store.data.lock();
             let b = d.businesses.iter_mut().find(|b| b.id == id).ok_or_else(|| anyhow!("事業 {id} がありません"))?;

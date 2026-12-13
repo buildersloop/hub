@@ -403,6 +403,61 @@ pub fn find_conflicts(items: &[Value]) -> Vec<Value> {
     out
 }
 
+/// 計画（plan mode）の承認待ち（会話の記録の ExitPlanMode）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPlan {
+    pub id: String,
+    pub plan: String,
+    pub truncated: bool,
+    pub at: i64,
+}
+
+/// 計画（plan mode）の承認待ち：会話の記録の終わりのほうに、答え（tool_result）の無い計画（ExitPlanMode）があれば、それを返す。
+pub fn read_pending_plan(file: &Path) -> Option<PendingPlan> {
+    let meta = std::fs::metadata(file).ok()?;
+    let size = meta.len();
+    let start = size.saturating_sub(512 * 1024);
+    let mut buf = Vec::new();
+    let mut f = std::fs::File::open(file).ok()?;
+    let _ = f.seek(SeekFrom::Start(start));
+    let _ = f.read_to_end(&mut buf);
+    let mut s = String::from_utf8_lossy(&buf).to_string();
+    if start > 0 {
+        s = s.split_once('\n').map(|x| x.1.to_string()).unwrap_or_default();
+    }
+    let mut last: Option<PendingPlan> = None;
+    let mut answered = std::collections::HashSet::<String>::new();
+    for line in s.split('\n') {
+        if !line.contains("ExitPlanMode") && !line.contains("tool_result") {
+            continue;
+        }
+        let Ok(o) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(items) = o.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_array()) else { continue };
+        for x in items {
+            let ty = x.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ty == "tool_use" && x.get("name").and_then(|v| v.as_str()) == Some("ExitPlanMode") {
+                if let Some(plan) = x.get("input").and_then(|i| i.get("plan")).and_then(|p| p.as_str()) {
+                    if !plan.trim().is_empty() {
+                        let id = x.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let ulen = plan.encode_utf16().count();
+                        last = Some(PendingPlan {
+                            id,
+                            plan: slice_utf16(plan, 60_000),
+                            truncated: ulen > 60_000,
+                            at: parse_ts(&o),
+                        });
+                    }
+                }
+            } else if ty == "tool_result" {
+                if let Some(tid) = x.get("tool_use_id").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+                    answered.insert(tid.to_string());
+                }
+            }
+        }
+    }
+    last.filter(|p| !answered.contains(&p.id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
