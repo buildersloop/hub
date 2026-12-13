@@ -4,6 +4,7 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 const S = { businesses: [], sessions: [], ui: {}, tabs: [], settings: {}, audit: [], current: '' };
 const terms = new Map();   // sessionId -> { term, fit, pane, body, ro }
 let focusId = null;
+let prevView = 'grid';   // オフィスに入る前の表示（並べる／タブ）
 let attachSeq = 0;   // 出力の受け取りの頼みの番号（古い頼みで、新しい頼みを打ち消さない）
 
 async function api(ch, ...a) {
@@ -22,6 +23,7 @@ function apply(ov) {
   if (ov.profiles) S.profiles = ov.profiles;
   if (ov.claudePending !== undefined) S.claudePending = ov.claudePending;
   if (ov.ui) S.ui = ov.ui;
+  if (S.ui.view === 'grid' || S.ui.view === 'tabs') prevView = S.ui.view;
   if (ov.settings) S.settings = ov.settings;
   if (S.ui.currentBusiness) S.current = S.ui.currentBusiness;
   // 現在の事業が見つからない（消した・古いデータ）：片付けていない最初の事業にする
@@ -86,21 +88,31 @@ async function openInbox(s) {
 }
 
 // ---------------------------------------------------------------- ターミナルの区画
-// 表示の仕方：grid＝並べる（今までどおり）／tabs＝タブ（1つずつ。右・下に、もう1つ並べて分割できる）
+// 表示の仕方：grid＝並べる（今までどおり）／tabs＝タブ（1つずつ。右・下に、もう1つ並べて分割できる）／office＝オフィス（上から見た事務所）
 const openIds = () => (S.ui.open || []).filter((id) => sessOf(id));
 function activeId(open = openIds()) { return open.includes(S.ui.active) ? S.ui.active : open[0]; }
 function splitInfo(open = openIds()) { const sp = S.ui.split; return sp && open.includes(sp.id) && sp.id !== activeId(open) ? sp : null; }
 function visibleIds(open = openIds()) {
+  if (S.ui.view === 'office') return [];
   if (S.ui.view !== 'tabs') return open;
   const a = activeId(open), sp = splitInfo(open);
   return a ? (sp ? [a, sp.id] : [a]) : [];
 }
+async function openFromOffice(id) {
+  const back = prevView === 'tabs' ? 'tabs' : 'grid';
+  const patch = back === 'tabs'
+    ? { view: back, active: id, ...(S.ui.split && S.ui.split.id === id ? { split: null } : {}) }
+    : { view: back };
+  await api('ui:set', patch);
+  await api('session:openPane', id);
+}
 let dragging = false;
 function renderTabbar() {
   const bar = $('#tabbar');
-  const tabsMode = S.ui.view === 'tabs';
+  const view = S.ui.view === 'tabs' ? 'tabs' : S.ui.view === 'office' ? 'office' : 'grid';
+  const tabsMode = view === 'tabs';
   bar.classList.toggle('hidden', !tabsMode);
-  document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === (tabsMode ? 'tabs' : 'grid')));
+  document.querySelectorAll('[data-view]').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
   if (!tabsMode || dragging) return;
   const open = openIds(), act = activeId(open), sp = splitInfo(open);
   const move = (from, to) => { const o = open.filter((x) => x !== from); o.splice(o.indexOf(to) + (open.indexOf(from) < open.indexOf(to) ? 1 : 0), 0, from); api('ui:set', { open: o }); };
@@ -139,11 +151,14 @@ function renderPanes() {
   const open = openIds();
   const vis = visibleIds(open);
   const grid = $('#grid');
+  const officeMode = S.ui.view === 'office';
   const tabsMode = S.ui.view === 'tabs';
   const sp = tabsMode ? splitInfo(open) : null;
+  grid.classList.toggle('hidden', officeMode);
+  $('#office').classList.toggle('hidden', !officeMode);
   grid.style.gridTemplateColumns = tabsMode ? (sp && sp.dir === 'h' ? 'repeat(2, minmax(0,1fr))' : 'minmax(0,1fr)') : `repeat(${Math.min(S.ui.cols || 2, Math.max(1, open.length))}, minmax(0,1fr))`;
   grid.style.gridTemplateRows = tabsMode && sp && sp.dir === 'v' ? 'repeat(2, minmax(0,1fr))' : '';
-  $('#empty').classList.toggle('hidden', open.length > 0);
+  $('#empty').classList.toggle('hidden', officeMode || open.length > 0);
   renderTabbar();
   // Rust 版：端末（xterm）を持つのは、見えている区画だけ。見えていない区画（タブの裏）は、端末を持たず、出力も受け取らない。
   // 開いたときに、Hub が持っている控えから描き直す（セッションが多くても、画面のメモリと手間が増えない）。
@@ -166,6 +181,7 @@ function renderPanes() {
           : `停止中（セッションが終了しました。終了コード ${le.code}）`;
     if (grid.children[vis.indexOf(id)] !== t.pane) grid.insertBefore(t.pane, grid.children[vis.indexOf(id)] || null);   // 順序が違うときだけ動かす
   }
+  if (typeof officeSync === 'function') officeSync();
   fitAll();
 }
 // （Rust 版）出力を画面に書く。gen は起動ごとの番号：止めてから再開すると変わり、通しのバイト数は 0 から数え直す。
@@ -750,7 +766,10 @@ async function init() {
   window.hub.on('browser:tabs', (tabs) => { S.tabs = tabs; renderDock(); });
   window.hub.on('audit:entry', addLog);
   document.querySelectorAll('[data-cols]').forEach((b) => b.onclick = () => api('ui:set', { cols: Number(b.dataset.cols) }));
-  document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => api('ui:set', { view: b.dataset.view }));
+  document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => {
+    if (b.dataset.view === 'grid' || b.dataset.view === 'tabs') prevView = b.dataset.view;
+    api('ui:set', { view: b.dataset.view });
+  });
   document.querySelectorAll('[data-dock]').forEach((b) => b.onclick = () => api('browser:mode', b.dataset.dock));
   $('#btnMcp').onclick = openMcp;
   $('#btnChatLog').onclick = openChatLog;

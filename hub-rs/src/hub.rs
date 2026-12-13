@@ -953,7 +953,7 @@ impl Hub {
                 p.insert("open".into(), Value::Array(list));
             }
             if let Some(v) = p.get("view") {
-                if !matches!(v.as_str(), Some("grid") | Some("tabs")) {
+                if !matches!(v.as_str(), Some("grid") | Some("tabs") | Some("office")) {
                     p.remove("view");
                 }
             }
@@ -1594,6 +1594,33 @@ impl Hub {
     pub fn was_slept(s: &Session) -> bool {
         s.last_exit.as_ref().and_then(|e| e.get("reason")).and_then(|r| r.as_str()) == Some("slept")
     }
+    /// 異常終了した会話か（最後の終わりの理由が exited で、終了コードが 0 でない）
+    pub fn was_crashed(s: &Session) -> bool {
+        let Some(e) = s.last_exit.as_ref() else { return false };
+        e.get("reason").and_then(|r| r.as_str()) == Some("exited")
+            && e.get("code").and_then(|c| c.as_i64()).map(|c| c != 0).unwrap_or(false)
+    }
+    /// オフィス表示用の状態（アーカイブしていない claude のセッションごと）
+    pub fn office_state(&self) -> Value {
+        let sessions: Vec<Session> = {
+            let d = self.store.data.lock();
+            d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect()
+        };
+        if sessions.iter().any(|s| self.ptys.is_running(&s.id)) {
+            self.refresh_status(false);
+        }
+        let items: Vec<Value> = sessions
+            .iter()
+            .map(|s| {
+                let running = self.ptys.is_running(&s.id);
+                let asking = running && (self.prompt_visible(&s.id) || self.is_waiting(&s.id));
+                let slept = !running && Self::was_slept(s);
+                let crashed = !running && Self::was_crashed(s);
+                json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed })
+            })
+            .collect();
+        Value::Array(items)
+    }
     /// いまの Hub の起動の中で、Hub が休ませた会話か（連絡で起こしてよいのは、これだけ）
     pub fn slept_in_this_run(&self, s: &Session) -> bool {
         Self::was_slept(s) && self.slept_now.lock().contains(&s.id)
@@ -2227,6 +2254,61 @@ mod tests {
         assert!(hub3.start_session("s-num", By::Human).unwrap_err().to_string().contains("見つかりません"));
 
         let _ = std::fs::remove_dir_all(&extra);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn set_ui_accepts_office_view_and_rejects_others() {
+        let (hub, d) = test_hub();
+        let set_view = |v: Value| {
+            let mut p = Map::new();
+            p.insert("view".into(), v);
+            hub.set_ui(p);
+        };
+        for ok in ["grid", "tabs", "office"] {
+            set_view(json!(ok));
+            assert_eq!(hub.store.data.lock().ui.get("view"), Some(&json!(ok)));
+        }
+        for bad in [json!("other"), json!(""), json!("OFFICE"), json!(123)] {
+            set_view(bad);
+            assert_eq!(hub.store.data.lock().ui.get("view"), Some(&json!("office")));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn office_state_reports_stopped_slept_and_crashed() {
+        let (hub, d) = test_hub();
+        let mk = |id: &str, kind: &str, archived: bool, last_exit: Option<Value>| {
+            let mut s = mk_session(id, id, "");
+            s.kind = kind.into();
+            s.archived = archived;
+            s.last_exit = last_exit;
+            s
+        };
+        {
+            let mut data = hub.store.data.lock();
+            data.sessions.extend([
+                mk("c-plain", "claude", false, None),
+                mk("c-slept", "claude", false, Some(json!({ "reason": "slept", "code": 1 }))),
+                mk("c-crash", "claude", false, Some(json!({ "reason": "exited", "code": 1 }))),
+                mk("c-ok", "claude", false, Some(json!({ "reason": "exited", "code": 0 }))),
+                mk("c-stop", "claude", false, Some(json!({ "reason": "stopped", "code": 1 }))),
+                mk("c-quit", "claude", false, Some(json!({ "reason": "app-quit", "code": 1 }))),
+                mk("c-arch", "claude", true, Some(json!({ "reason": "exited", "code": 2 }))),
+                mk("sh-1", "shell", false, Some(json!({ "reason": "exited", "code": 1 }))),
+            ]);
+        }
+        let res = hub.office_state();
+        let list = res.as_array().unwrap();
+        assert_eq!(list.len(), 6, "アーカイブ済み・shell は含めない");
+        let by_id: HashMap<&str, &Value> = list.iter().map(|x| (x["id"].as_str().unwrap(), x)).collect();
+        assert_eq!(by_id["c-plain"], &json!({ "id": "c-plain", "asking": false, "slept": false, "crashed": false }));
+        assert_eq!(by_id["c-slept"], &json!({ "id": "c-slept", "asking": false, "slept": true, "crashed": false }));
+        assert_eq!(by_id["c-crash"], &json!({ "id": "c-crash", "asking": false, "slept": false, "crashed": true }));
+        assert_eq!(by_id["c-ok"], &json!({ "id": "c-ok", "asking": false, "slept": false, "crashed": false }));
+        assert_eq!(by_id["c-stop"], &json!({ "id": "c-stop", "asking": false, "slept": false, "crashed": false }));
+        assert_eq!(by_id["c-quit"], &json!({ "id": "c-quit", "asking": false, "slept": false, "crashed": false }));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -187,6 +187,7 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             Value::Null
         }
         "ui:board" => hub.board(),
+        "ui:office" => hub.office_state(),
         "ui:copy" => {
             let t = crate::util::slice_utf16(&opt_s(a, 0), 1_000_000);
             platform::set_clipboard(&t)?;
@@ -320,6 +321,7 @@ mod tests {
     fn channel_allowlist() {
         assert!(allowed("state:get"));
         assert!(allowed("pty:write"));
+        assert!(allowed("ui:office"));
         assert!(allowed("chatlog:info"));
         assert!(allowed("chatlog:read"));
         assert!(!allowed("shell:exec"));

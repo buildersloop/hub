@@ -88,3 +88,18 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .cl-k-send { background:#3a2838; color:#e6a8dc; }
 .cl-k-summary { background:#2e2e2e; color:#aaa; }
 .cl-text { flex:1; min-width:0; white-space:pre-wrap; word-break:break-word; line-height:1.5; }
+
+/* オフィス表示（上から見たドット絵の事務所） */
+#office { flex:1; min-height:0; min-width:0; position:relative; overflow:hidden; background:#181a20; }
+.off-scroll { width:100%; height:100%; overflow-y:auto; overflow-x:hidden; scrollbar-color:#4a4a4a transparent; }
+.off-canvas { display:block; image-rendering:pixelated; cursor:default; }
+.off-canvas.hit { cursor:pointer; }
+.off-legend { position:absolute; top:10px; right:14px; z-index:3; background:rgba(24,26,32,0.92); border:1px solid #3a3f4b; border-radius:6px; padding:7px 10px; font-size:11px; color:#c8ccd4; pointer-events:none; box-shadow:0 4px 14px #0006; }
+.off-legend .off-lt { font-weight:700; color:#8a93a6; margin-bottom:4px; font-size:10px; letter-spacing:.5px; }
+.off-legend .off-lr { display:flex; align-items:center; gap:6px; line-height:1.65; white-space:nowrap; }
+.off-legend .off-sw { width:14px; text-align:center; font-weight:700; flex:none; }
+.off-tip { position:absolute; z-index:4; pointer-events:none; width:270px; max-width:calc(100% - 20px); background:rgba(28,30,36,0.96); border:1px solid #4c5263; border-radius:6px; padding:8px 10px; font-size:12px; color:var(--fg); box-shadow:0 6px 20px #000a; }
+.off-tip .off-tn { font-weight:700; font-size:13px; margin-bottom:3px; display:flex; align-items:center; gap:6px; }
+.off-tip .off-tm { color:#a0a8b8; font-size:11px; line-height:1.6; }
+.off-tip .off-td { margin-top:5px; padding-top:5px; border-top:1px solid #333844; color:#c8d0dc; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.off-tip .off-th { margin-top:4px; color:#6f7787; font-size:10px; }
