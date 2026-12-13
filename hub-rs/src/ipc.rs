@@ -1,0 +1,329 @@
+// 画面からの操作（IPC）。JS 版（main.js の H('...')）と同じチャンネル名・同じ引数。
+// 画面（人）の操作なので、by は Human を明示する（安全の不変条件 11）。
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+
+use crate::hub::{By, CreateArgs, Hub};
+use crate::platform;
+
+/// 画面に渡す設定（秘密の値は含めない）
+pub struct UiInfo {
+    pub version: String,
+    pub notices: Vec<String>,
+}
+
+/// チャンネルの許可リスト（JS 版の preload.js と同じ頭＋V9 の会話の記録）
+pub fn allowed(ch: &str) -> bool {
+    let head = ch.split([':', '.']).next().unwrap_or("");
+    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings", "chatlog"].contains(&head)
+}
+
+fn s(a: &[Value], i: usize) -> Result<String> {
+    a.get(i).and_then(|v| v.as_str()).map(String::from).ok_or_else(|| anyhow!("引数 {} がありません", i + 1))
+}
+fn opt_s(a: &[Value], i: usize) -> String {
+    a.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+fn obj(a: &[Value], i: usize) -> Map<String, Value> {
+    a.get(i).and_then(|v| v.as_object()).cloned().unwrap_or_default()
+}
+fn u16_of(a: &[Value], i: usize) -> u16 {
+    a.get(i).and_then(|v| v.as_f64()).map(|f| f.clamp(0.0, 1000.0) as u16).unwrap_or(0)
+}
+fn str_field(o: &Map<String, Value>, k: &str) -> Option<String> {
+    o.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()).map(String::from)
+}
+
+pub fn ui_settings(hub: &Hub, info: &UiInfo) -> Value {
+    let d = hub.store.data.lock();
+    json!({
+        "mcpPort": d.settings.mcp_port,
+        "cdp": d.settings.cdp,
+        "orgRules": d.settings.org_rules,
+        "sleepIdleMin": d.settings.sleep_idle_min.unwrap_or(0),
+        "lowMemory": d.settings.low_memory.unwrap_or(false),
+        "chatLog": d.settings.chat_log != Some(false),
+        "version": info.version,
+        "inheritedFrom": d.settings.inherited_from.clone().unwrap_or_default(),
+        "notices": info.notices,
+        "engine": "rust",
+    })
+}
+
+fn mcp_command(hub: &Hub) -> (u16, String) {
+    let d = hub.store.data.lock();
+    let port = d.settings.mcp_port;
+    (port, format!("claude mcp add --transport http --scope user buildersloop-hub http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {}\"", d.settings.token))
+}
+
+pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<Value> {
+    if !allowed(ch) {
+        bail!("不許可のチャンネル：{ch}");
+    }
+    Ok(match ch {
+        "state:get" => {
+            let mut ov = hub.overview(true);
+            if let Value::Object(o) = &mut ov {
+                o.insert("settings".into(), ui_settings(hub, info));
+                o.insert("audit".into(), Value::Array(hub.audit_tail(100)));
+            }
+            ov
+        }
+        // 組織のルール：人（画面）だけが変える。MCP からは、読むだけ。
+        "settings:orgRules" => {
+            hub.set_org_rules(&opt_s(a, 0))?;
+            ui_settings(hub, info)
+        }
+        "session:create" => {
+            let o = obj(a, 0);
+            let args = CreateArgs {
+                business_id: str_field(&o, "businessId").unwrap_or_default(),
+                name: str_field(&o, "name"),
+                role: str_field(&o, "role"),
+                kind: str_field(&o, "kind"),
+                cwd: str_field(&o, "cwd"),
+                prompt: str_field(&o, "prompt"),
+                command: str_field(&o, "command"),
+                start: o.get("start").and_then(|v| v.as_bool()),
+                args: o.get("args").and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()),
+                no_preamble: o.get("noPreamble").and_then(|v| v.as_bool()).unwrap_or(false),
+                preset: str_field(&o, "preset"),
+                ..Default::default()
+            };
+            hub.create_session(args, By::Human)?
+        }
+        "session:start" => hub.start_session(&s(a, 0)?, By::Human)?,
+        "session:stop" => {
+            hub.stop_session(&s(a, 0)?);
+            Value::Null
+        }
+        "session:rename" => {
+            hub.rename_session(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:role" => {
+            hub.set_role(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:note" => {
+            hub.set_session_note(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:archive" => {
+            hub.archive_session(&s(a, 0)?)?;
+            Value::Null
+        }
+        "session:inbox" => hub.inbox_of(&s(a, 0)?)?,
+        "session:inboxClear" => hub.inbox_clear(&s(a, 0)?)?,
+        "session:openPane" => {
+            hub.open_pane(&s(a, 0)?);
+            Value::Null
+        }
+        "session:closePane" => {
+            hub.close_pane(&s(a, 0)?);
+            Value::Null
+        }
+        "session:key" => json!(hub.send_key(&s(a, 0)?, &s(a, 1)?, 1, By::Human)?),
+        "pty:write" => json!(hub.write_ordered(&s(a, 0)?, opt_s(a, 1))),
+        "pty:resize" => {
+            hub.ptys.resize(&s(a, 0)?, u16_of(a, 1), u16_of(a, 2));
+            Value::Null
+        }
+        // Rust 版：描き直しの控えと、その時点の通しのバイト数（あとから届く出力との重なりを見分ける）
+        // 先に受け取りを始めてから、控えを取る（あいだの出力は、控えにも入り、知らせにも来る。画面は、通しの番号で重なりを捨てる）
+        "pty:snapshot" => {
+            let id = s(a, 0)?;
+            hub.attach_one(&id, a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+            let (text, end, gen) = hub.ptys.snapshot(&id);
+            json!({ "text": text, "end": end, "gen": gen })
+        }
+        // Rust 版：画面がいま描いている区画（ここにあるセッションだけ、出力を送る）
+        "pty:attach" => {
+            let ids = a.first().and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            hub.set_attached(ids, a.get(1).and_then(|v| v.as_u64()).unwrap_or(0));
+            Value::Null
+        }
+        // ---- 事業の管理（人の画面。CLAUDE.md の書き込み・変更案の反映は、ここだけ）
+        "business:upsert" => {
+            let o = obj(a, 0);
+            hub.business_upsert(
+                &str_field(&o, "id").unwrap_or_default(),
+                o.get("name").and_then(|v| v.as_str()),
+                o.get("color").and_then(|v| v.as_str()),
+                o.get("cwd").and_then(|v| v.as_str()),
+                o.get("note").and_then(|v| v.as_str()),
+                By::Human,
+            )?
+        }
+        "business:archive" => hub.business_archive(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(true))?,
+        "business:dirUpsert" => hub.dir_upsert(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2))?,
+        "business:dirDelete" => hub.dir_delete(&s(a, 0)?, &opt_s(a, 1))?,
+        // 登録したフォルダに引き直し、フォルダのときだけ開く
+        "business:dirOpen" => {
+            let idx = a.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            json!(platform::open_folder(&hub.openable_dir(&s(a, 0)?, idx)?))
+        }
+        "business:claudeList" => hub.claude_md_list(&s(a, 0)?)?,
+        "business:claudeGet" => hub.claude_md_get(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
+        "business:claudeSet" => {
+            // 中身が無い（届いていない）ときは、空で上書きしない（JS 版と同じく断る）
+            let content = a.get(2).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("content が必要です"))?;
+            hub.claude_md_set(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()), content)?
+        }
+        "business:claudeTemplate" => json!(hub.claude_md_template(&s(a, 0)?)?),
+        "business:claudeBackups" => hub.claude_md_backups(&s(a, 0)?),
+        "business:pendingGet" => hub.claude_pending_get(&s(a, 0)?)?,
+        "business:pendingApply" => hub.claude_pending_apply(&s(a, 0)?)?,
+        "business:pendingReject" => hub.claude_pending_reject(&s(a, 0)?),
+        "session:setupAgent" => hub.start_setup_agent(a.first().and_then(|v| v.as_str()), None, By::Human)?,
+        "session:profileRun" => hub.profile_run(&s(a, 0)?, By::Human)?,
+        "business:note" => {
+            hub.set_business_note(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "ui:set" => {
+            hub.set_ui(obj(a, 0));
+            Value::Null
+        }
+        "ui:board" => hub.board(),
+        "ui:copy" => {
+            let t = crate::util::slice_utf16(&opt_s(a, 0), 1_000_000);
+            platform::set_clipboard(&t)?;
+            json!(true)
+        }
+        "ui:paste" => json!(platform::get_clipboard()),
+        "ui:memory" => crate::memory::report(hub),
+        // 軽くする設定（人だけが変える。MCP には足さない）
+        "settings:light" => {
+            let o = obj(a, 0);
+            let mins = o.get("sleepIdleMin").and_then(|v| v.as_f64()).map(|f| f.clamp(0.0, 1440.0) as u32);
+            hub.set_light(mins, o.get("lowMemory").and_then(|v| v.as_bool()));
+            ui_settings(hub, info)
+        }
+        "session:mcpMode" => {
+            hub.set_mcp_mode(&s(a, 0)?, &opt_s(a, 1))?;
+            Value::Null
+        }
+        "session:sleep" => {
+            hub.sleep_session(&s(a, 0)?, "人が画面で休ませました");
+            Value::Null
+        }
+        "mcp:info" => {
+            let (port, cmd) = mcp_command(hub);
+            json!({ "port": port, "cmd": cmd })
+        }
+        "mcp:copyCommand" => {
+            let (_, cmd) = mcp_command(hub);
+            platform::set_clipboard(&cmd)?;
+            json!(true)
+        }
+        // ---- アプリ内ブラウザ（人の画面）
+        "browser:tabs" => json!(crate::browser::get().map(|b| b.info()).unwrap_or_default()),
+        "browser:bounds" => {
+            if let Ok(b) = crate::browser::get() {
+                b.set_bounds(a.first().unwrap_or(&Value::Null));
+            }
+            Value::Null
+        }
+        "browser:visible" => {
+            if let Ok(b) = crate::browser::get() {
+                b.set_visible(a.first().and_then(|v| v.as_bool()).unwrap_or(true));
+            }
+            Value::Null
+        }
+        "browser:mode" => {
+            let m = a.first().and_then(|v| v.as_str()).filter(|m| ["dock", "mini", "hidden"].contains(m)).unwrap_or("dock").to_string();
+            let mut p = Map::new();
+            p.insert("dock".into(), json!(m));
+            hub.set_ui(p);
+            if let Ok(b) = crate::browser::get() {
+                b.set_mode(&m);
+            }
+            Value::Null
+        }
+        "browser:open" => {
+            let biz = a.get(1).and_then(|v| v.as_str()).filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| hub.current_business());
+            json!(crate::browser::get()?.open_tab(&opt_s(a, 0), &biz)?)
+        }
+        "browser:navigate" => crate::browser::get()?.navigate(&opt_s(a, 0), None)?,
+        "browser:back" => {
+            crate::browser::get()?.back()?;
+            Value::Null
+        }
+        "browser:forward" => {
+            crate::browser::get()?.forward()?;
+            Value::Null
+        }
+        "browser:reload" => {
+            crate::browser::get()?.reload()?;
+            Value::Null
+        }
+        "browser:close" => {
+            crate::browser::get()?.close_tab(&s(a, 0)?)?;
+            Value::Null
+        }
+        "browser:activate" => {
+            crate::browser::get()?.activate(&s(a, 0)?);
+            Value::Null
+        }
+        // ---- MCP の接続（人が画面で行う IPC だけ。MCP のツールには足さない。秘密の値は画面に返さない：不変条件 8）
+        "mcp:catalog" => hub.conn_catalog(),
+        "mcp:conns" => hub.conn_list(),
+        "mcp:connUpsert" => hub.conn_upsert(&obj(a, 0))?,
+        "mcp:connDelete" => {
+            hub.conn_remove(&s(a, 0)?)?;
+            json!(true)
+        }
+        "session:mcpGet" => {
+            let id = s(a, 0)?;
+            if hub.session_public(&id).is_none() {
+                bail!("セッションがありません");
+            }
+            json!({ "ids": hub.conn_session_ids(&id), "conns": hub.conn_list() })
+        }
+        "session:mcpSet" => {
+            let ids: Vec<String> = a.get(1).and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            hub.conn_set_session(&s(a, 0)?, &ids)?
+        }
+        // ---- 会話の記録（人の画面だけ。MCP には足さない）
+        "chatlog:info" => hub.chatlog_info(),
+        "chatlog:read" => {
+            let o = obj(a, 0);
+            let day = str_field(&o, "day").ok_or_else(|| anyhow!("day が必要です"))?;
+            let business = str_field(&o, "business");
+            let session = str_field(&o, "session");
+            let q = str_field(&o, "q");
+            let limit = o.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(crate::chatlog::MAX_READ_LIMIT);
+            Value::Array(hub.chatlog.read_day(&day, business.as_deref(), session.as_deref(), q.as_deref(), limit)?)
+        }
+        "chatlog:set" => {
+            let o = obj(a, 0);
+            let enabled = o.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("enabled（true／false）が必要です"))?;
+            hub.set_chatlog_enabled(enabled);
+            hub.chatlog_info()
+        }
+        "chatlog:openDir" => {
+            let dir = hub.chatlog.dir();
+            let _ = std::fs::create_dir_all(dir);
+            json!(platform::open_folder(&dir.to_string_lossy()))
+        }
+        _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_allowlist() {
+        assert!(allowed("state:get"));
+        assert!(allowed("pty:write"));
+        assert!(allowed("chatlog:info"));
+        assert!(allowed("chatlog:read"));
+        assert!(!allowed("shell:exec"));
+        assert!(!allowed("state"));
+        assert!(!allowed("evil:x"));
+    }
+}

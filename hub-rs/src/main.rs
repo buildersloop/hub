@@ -1,0 +1,248 @@
+// BuildersLoop Hub（Rust 版・V9）— 起動・画面・版のデータの引き継ぎ。
+// 画面は WebView2（Windows に入っている Edge の部品）を 1 つだけ使い、中核（セッション・端末・安全装置）は Rust で動かす。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod activity;
+mod admin;
+mod browser;
+mod changelog;
+mod chatlog;
+mod claude_status;
+mod connections;
+mod guard;
+mod hub;
+mod ipc;
+mod manage;
+mod mcp;
+mod memory;
+mod platform;
+mod pty;
+mod store;
+mod util;
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use tauri::{Emitter, Manager};
+
+use crate::hub::Hub;
+use crate::ipc::UiInfo;
+
+/// 版の名前（データの置き場・MCP のポート・ウィンドウの題名に使う）
+const HUB_VERSION: &str = "V9";
+const VER_N: u32 = 9;
+
+pub static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+struct AppState {
+    hub: Arc<Hub>,
+    info: UiInfo,
+}
+
+/// 画面からの操作の入口（チャンネル名と引数）。JS 版と同じく { ok, value } か { ok:false, error } を返す。
+#[tauri::command]
+async fn hub_invoke(state: tauri::State<'_, AppState>, ch: String, args: Vec<Value>) -> Result<Value, String> {
+    let hub = state.hub.clone();
+    let info = UiInfo { version: state.info.version.clone(), notices: state.info.notices.clone() };
+    let r = tauri::async_runtime::spawn_blocking(move || ipc::dispatch(&hub, &info, &ch, &args)).await.map_err(|e| e.to_string())?;
+    Ok(match r {
+        Ok(v) => json!({ "ok": true, "value": v }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    })
+}
+
+/// 人の打鍵の入口。画面の糸（届いた順）で受け取り、セッションごとの列に入れるだけ（すぐ戻る）。打鍵の順番が入れ替わらないように、別の入口にしている。
+#[tauri::command]
+fn hub_write(state: tauri::State<'_, AppState>, id: String, data: String) -> bool {
+    state.hub.write_ordered(&id, data)
+}
+
+fn app_data() -> PathBuf {
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| util::home_dir().join("AppData").join("Roaming"))
+}
+
+fn main() {
+    let title = format!("BuildersLoop Hub {HUB_VERSION}");
+    // データの置き場：版ごと（buildersloop-hub-v9）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
+    let custom = std::env::var_os("BL_HUB_USERDATA").map(PathBuf::from);
+    let data_dir = custom.clone().unwrap_or_else(|| app_data().join(format!("buildersloop-hub-{}", HUB_VERSION.to_lowercase())));
+    // 同じデータを、2 つの Hub が同時に使わない（版が違う Hub は、同時に動かせる）。前の版のデータのコピーより先に取る。
+    let lock_key = format!("{:x}", fxhash(&data_dir.to_string_lossy().to_lowercase()));
+    if !platform::single_instance(&lock_key) {
+        platform::message_box(&title, &format!("{title} は、すでに動いています。\n同じデータを使うため、同じ版は2つ同時には動かせません。\nタスクバーを確認するか、いったん閉じてから、開き直してください。"));
+        return;
+    }
+    let hub_json = data_dir.join("hub.json");
+    let mut first_run = false;
+    let mut inherited_from = String::new();
+    let mut inherit_error = String::new();
+    if custom.is_none() && !hub_json.exists() {
+        first_run = true;
+        // 初回だけ、前の版の hub.json をコピーして、事業・セッション・設定を引き継ぐ（元のデータは、変えない）
+        if let Some((src, from)) = store::find_inherit_source(&app_data(), VER_N) {
+            match std::fs::create_dir_all(&data_dir).and_then(|_| std::fs::copy(&src, &hub_json)) {
+                Ok(_) => inherited_from = from,
+                Err(e) => inherit_error = format!("{from} からの引き継ぎに失敗しました：{e}"),
+            }
+        }
+    }
+    let (store, open_info) = match store::Store::open(hub_json, None) {
+        Ok(x) => x,
+        Err(e) => {
+            platform::message_box(&title, &e.to_string());
+            std::process::exit(1);
+        }
+    };
+    if let Ok(p) = std::env::var("BL_HUB_PORT") {
+        if let Ok(n) = p.parse::<u16>() {
+            store.data.lock().settings.mcp_port = n;
+        }
+    }
+    // 版の初回：この版用のポートと合言葉を作り直す（前の版と同じにしない）
+    let mut notices: Vec<String> = Vec::new();
+    if first_run {
+        let reset = {
+            let mut d = store.data.lock();
+            store::apply_first_run(&mut d, VER_N, &inherited_from)
+        };
+        let _ = store.save_now();
+        if !inherited_from.is_empty() && !open_info.fresh {
+            notices.push(format!("{title}：{inherited_from} の設定を引き継ぎました（{inherited_from} のデータは、そのままです）。"));
+        } else if !inherited_from.is_empty() {
+            notices.push(format!("{inherited_from} のデータを写しましたが、読めなかったため、新しく始めました（{inherited_from} のデータは、そのままです）。"));
+        }
+        if !inherit_error.is_empty() {
+            notices.push(format!("{inherit_error}（新しく始めました）"));
+        }
+        if !reset.is_empty() {
+            notices.push(format!("MCP の接続の秘密の値は、この版では読めないため、消しました。「接続」で入れ直してください：{}", reset.join("、")));
+        }
+        // 前の版から入れ替えたときだけ、この版の主な変更（同梱の CHANGELOG.md）を 1 行で知らせる
+        if !inherited_from.is_empty() && !open_info.fresh {
+            let m = changelog::version_notice(changelog::CHANGELOG, HUB_VERSION, 3);
+            if !m.is_empty() {
+                notices.push(m);
+            }
+        }
+    }
+
+    if let Some(b) = &open_info.broken {
+        notices.push(format!("データ（hub.json）を読めなかったため、新しく始めました。元のファイルは {} に残しています。", b.display()));
+    }
+    if let Some(b) = &open_info.repaired {
+        notices.push(format!("データ（hub.json）に読めない値があったため、読めた分で始めました。元のファイルは {} に残しています。", b.display()));
+    }
+    let emit: Box<dyn Fn(&str, Value) + Send + Sync> = Box::new(|ch: &str, args: Value| {
+        if let Some(app) = APP.get() {
+            let _ = app.emit_to("main", "hub", json!({ "ch": ch, "args": args }));
+        }
+    });
+    let (hub, rx) = Hub::new(store.clone(), emit);
+    for m in &notices {
+        hub.audit("Hub", "version", m);
+    }
+    hub.audit("Hub", "chatlog", &format!("会話の記録の置き場：{}（{}）", hub.chatlog.dir().display(), hub.chatlog.source().label()));
+    hub.run_events(rx);
+    hub.run_sleeper();
+    hub.run_chatlog();
+    // 最後に操作した時刻を、まとめて保存する（打鍵のたびに保存しない）
+    {
+        let h = hub.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            h.flush_touched();
+        });
+    }
+    // エージェントが操作する入口（MCP）。起動できなくても、画面は動かす（理由は、操作ログに出す）
+    let (port, token) = {
+        let d = store.data.lock();
+        (d.settings.mcp_port, d.settings.token.clone())
+    };
+    match mcp::start(hub.clone(), port, token) {
+        Ok(()) => println!("[hub] MCP: http://127.0.0.1:{port}/mcp"),
+        Err(e) => {
+            eprintln!("[hub] MCP を起動できません：{e}");
+            hub.audit("Hub", "mcp", &e.to_string());
+        }
+    }
+
+    let hub_for_exit = hub.clone();
+    let webview_dir = data_dir.join("webview");
+    let browser_dir = data_dir.clone();
+    let hub_for_browser = hub.clone();
+    let test = std::env::var("BL_HUB_TEST").as_deref() == Ok("1");
+    let app = tauri::Builder::default()
+        .manage(AppState { hub: hub.clone(), info: UiInfo { version: HUB_VERSION.into(), notices } })
+        .invoke_handler(tauri::generate_handler![hub_invoke, hub_write])
+        .setup(move |app| {
+            let _ = APP.set(app.handle().clone());
+            let mut b = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+                .title(&title)
+                .inner_size(1560.0, 960.0)
+                .min_inner_size(1000.0, 640.0)
+                .background_color(tauri::window::Color(0x1e, 0x1e, 0x1e, 0xff))
+                .data_directory(webview_dir.clone())
+                // 画面は、アプリの中のページだけ（外のページへ移らない）
+                .on_navigation(|url| {
+                    url.scheme() == "tauri"
+                        || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost") && url.port().is_none())
+                })
+                // 新しい窓は開かない（http／https のリンクは、外のブラウザで開く）
+                .on_new_window(|url, _features| {
+                    platform::open_external(url.as_str());
+                    tauri::webview::NewWindowResponse::Deny
+                });
+            if test {
+                b = b.position(40.0, 40.0).skip_taskbar(true);
+            }
+            let win = b.build()?;
+            // アプリ内ブラウザ（タブは、開いたときに作る）
+            let dock = hub_for_browser.store.data.lock().ui.get("dock").and_then(|v| v.as_str()).unwrap_or("dock").to_string();
+            let browser_emit: Arc<dyn Fn(&str, Value) + Send + Sync> = Arc::new(|ch: &str, args: Value| {
+                if let Some(app) = APP.get() {
+                    let _ = app.emit_to("main", "hub", json!({ "ch": ch, "args": args }));
+                }
+            });
+            browser::init(app.handle().clone(), browser_dir.clone(), dock, browser_emit);
+            if test {
+                use std::io::Write;
+                println!("[hub] ready"); // 通しの試験が待つ合図（JS 版と同じ）
+                let _ = std::io::stdout().flush();
+            }
+            // 試験専用（開発用のビルドだけ）：画面で JavaScript を実行する（JS 版の BL_HUB_SHOT_JS と同じ。配る exe では効かない）
+            if (cfg!(debug_assertions) || cfg!(feature = "test-hooks")) && test {
+                if let Ok(js_path) = std::env::var("BL_HUB_SHOT_JS") {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(3));
+                        if let Ok(js) = std::fs::read_to_string(&js_path) {
+                            let _ = win.eval(&js);
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("画面を作れません");
+    app.run(move |handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            hub_for_exit.shutdown();
+        }
+        if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
+            if label == "main" {
+                handle.exit(0);
+            }
+        }
+        let _ = handle.get_webview_window("main");
+    });
+}
+
+/// 小さなハッシュ（鍵の名前用。秘密ではない）
+fn fxhash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}

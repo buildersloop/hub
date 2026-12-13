@@ -1,0 +1,90 @@
+// 変更の記録（CHANGELOG.md）から、版の主な変更を取り出す（純粋な関数）。JS 版（changelog.js）と同じ規則。
+// 新しい版を初めて起動したとき（前の版を引き継いだとき）の、起動時のお知らせに使う。
+
+/// 同梱の変更の記録（リポジトリの CHANGELOG.md を、組み立てのときに取り込む）
+pub const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
+
+/// 「## V9（9.0.0）— …」のような見出しから、次の「## 」の前までを返す。無ければ空。
+/// V1 と V10 を取り違えないよう、版の名前のあとは、空白・（・(・—・- または行の終わりだけを許す。
+pub fn version_section(md: &str, ver: &str) -> String {
+    if md.is_empty() || ver.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = md.lines().collect();
+    let is_head = |l: &str| -> bool {
+        let Some(rest) = l.strip_prefix("##") else { return false };
+        let rest = rest.trim_start();
+        if rest.len() == l.len() - 2 {
+            return false; // 「##」のあとに空白が要る
+        }
+        let Some(after) = rest.strip_prefix(ver) else { return false };
+        match after.chars().next() {
+            None => true,
+            Some(c) => c.is_whitespace() || "（(—-".contains(c),
+        }
+    };
+    let Some(start) = lines.iter().position(|l| is_head(l)) else { return String::new() };
+    let end = lines.iter().enumerate().skip(start + 1).find(|(_, l)| l.starts_with("## ") || l.starts_with("##\t")).map(|(i, _)| i).unwrap_or(lines.len());
+    lines[start..end].join("\n")
+}
+
+/// 節の中の「- **太字**」の項目（主な変更）を、上から順に取り出す。末尾の句読点は除き、長いものは切る。
+pub fn version_highlights(md: &str, ver: &str, max_len: usize) -> Vec<String> {
+    let sec = version_section(md, ver);
+    let mut out = Vec::new();
+    for l in sec.split('\n') {
+        let t = l.trim_start();
+        let Some(rest) = t.strip_prefix("- **").or_else(|| t.strip_prefix("* **")) else { continue };
+        let Some(end) = rest.find("**") else { continue };
+        let item = rest[..end].trim_end_matches(|c: char| c.is_whitespace() || "。、：:".contains(c)).trim().to_string();
+        if item.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = item.chars().collect();
+        out.push(if chars.len() > max_len { chars[..max_len].iter().collect::<String>() + "…" } else { item });
+    }
+    out
+}
+
+/// 起動時のお知らせの 1 行。取り出せる項目が無ければ空（お知らせを出さない）。
+pub fn version_notice(md: &str, ver: &str, max: usize) -> String {
+    let items = version_highlights(md, ver, 40);
+    if items.is_empty() {
+        return String::new();
+    }
+    let more = if items.len() > max { format!("（ほか {} 件）", items.len() - max) } else { String::new() };
+    let caution = if version_section(md, ver).contains("**入れ替えるとき") { "「入れ替えるとき」の注意もあります。" } else { "" };
+    format!("{ver} の主な変更：{}{more}。くわしくは CHANGELOG.md を見てください。{caution}", items.iter().take(max).cloned().collect::<Vec<_>>().join("／"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_as_js() {
+        let a50 = "あ".repeat(50);
+        let md = [
+            "# 変更の記録", "", "## V10（10.0.0）", "- **十番目。**", "", "## V1（1.0.0）— 最初", "**大きな変更**", "- **一つ目を足した。**", "- ふつうの行", "- **二つ目：**", "  - **入れ子も拾う**",
+            &format!("- **{a50}**"), "", "**入れ替えるとき（V0 から）**", "- 注意", "", "## V0", "- **古い**",
+        ]
+        .join("\r\n");
+        assert!(version_section(&md, "V1").starts_with("## V1（1.0.0）"));
+        assert!(!version_section(&md, "V1").contains("十番目") && !version_section(&md, "V1").contains("古い"));
+        assert_eq!(version_section(&md, "V2"), "");
+        assert_eq!(version_section(&md, ""), "");
+        let h = version_highlights(&md, "V1", 40);
+        assert_eq!(h[..3], ["一つ目を足した", "二つ目", "入れ子も拾う"]);
+        assert_eq!(h[3], format!("{}…", "あ".repeat(40)));
+        assert_eq!(version_notice(&md, "V1", 3), "V1 の主な変更：一つ目を足した／二つ目／入れ子も拾う（ほか 1 件）。くわしくは CHANGELOG.md を見てください。「入れ替えるとき」の注意もあります。");
+        assert_eq!(version_notice(&md, "V0", 3), "V0 の主な変更：古い。くわしくは CHANGELOG.md を見てください。");
+        assert_eq!(version_notice(&md, "V9", 3), "");
+        assert_eq!(version_notice("", "V1", 3), "");
+    }
+
+    #[test]
+    fn bundled_changelog_has_v9() {
+        // 版を上げて、CHANGELOG の節を書き忘れると、起動時のお知らせが黙って出なくなる。それを、ここで落として気づく
+        assert!(version_notice(CHANGELOG, "V9", 3).starts_with("V9 の主な変更："), "CHANGELOG.md に「## V9（9.0.0）」の節と、「- **主な変更**」の項目を書いてください");
+    }
+}
