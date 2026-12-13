@@ -159,7 +159,7 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "business:archive" => hub.business_archive(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(true), By::Human)?,
         "business:dirUpsert" => hub.dir_upsert(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2), By::Human)?,
-        "business:dirDelete" => hub.dir_delete(&s(a, 0)?, &opt_s(a, 1))?,
+        "business:dirDelete" => hub.dir_delete(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
         // 登録したフォルダに引き直し、フォルダのときだけ開く
         "business:dirOpen" => {
             let idx = a.get(1).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -314,7 +314,11 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "company:badge" => hub.company_badge(),
         "company:get" => hub.company_get(&s(a, 0)?, 1, true)?,
         "company:report" => json!(hub.company_report(&s(a, 0)?, &opt_s(a, 1))?),
-        "company:setGoals" => hub.company_set_goals(&s(a, 0)?, &opt_s(a, 1), a.get(2).and_then(|v| v.as_str()))?,
+        "company:setGoals" => {
+            // 中身が無い（届いていない）ときは、空で上書きしない
+            let text = a.get(1).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("目標の内容（文字列）が必要です"))?;
+            hub.company_set_goals(&s(a, 0)?, text, a.get(2).and_then(|v| v.as_str()))?
+        }
         "company:ackGoals" => hub.company_acknowledge_goals(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
         "company:approve" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), true)?,
         "company:reject" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), false)?,

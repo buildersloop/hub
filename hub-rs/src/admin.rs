@@ -24,6 +24,7 @@ impl Hub {
         }
         self.assert_safe_folder(p)?;
         if by == By::Agent {
+            self.assert_not_stopped(business, "フォルダの登録")?;
             self.assert_folder_not_stopped(p, "フォルダの登録", true)?;
         }
         // 探すときも、保存する名前（40 文字まで）で比べる（長い名前で登録し直すと、増えるため）
@@ -55,7 +56,10 @@ impl Hub {
         Ok(p)
     }
 
-    pub fn dir_delete(&self, business: &str, label: &str) -> Result<Value> {
+    pub fn dir_delete(&self, business: &str, label: &str, by: By) -> Result<Value> {
+        if by == By::Agent {
+            self.assert_not_stopped(business, "登録フォルダの削除")?;
+        }
         let key = slice_utf16(label, 40);
         let dirs = {
             let mut d = self.store.data.lock();

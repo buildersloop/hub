@@ -58,7 +58,8 @@ static TRAIL_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.!！。、
 
 /// 「承認だけ」の入力か（空・Enter のみ・承認の語のみ）。true なら、拒否する。
 pub fn is_approval_only(text: &str) -> bool {
-    let t = WS_RUN.replace_all(text, " ");
+    let clean = strip_invisible(text);
+    let t = WS_RUN.replace_all(&clean, " ");
     let t = t.trim().to_lowercase();
     if t.is_empty() {
         return true;
@@ -110,7 +111,8 @@ static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]+").unwrap()
 static ALL_WS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 
 fn first_hit(text: &str) -> String {
-    let t = SPACES.replace_all(text, " ");
+    let clean = strip_invisible(text);
+    let t = SPACES.replace_all(&clean, " ");
     for re in PERMISSION_PATTERNS.iter() {
         if let Some(m) = re.find(&t) {
             return if m.as_str().is_empty() { " ".into() } else { m.as_str().into() };

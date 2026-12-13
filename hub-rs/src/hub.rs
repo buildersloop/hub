@@ -71,6 +71,24 @@ pub fn clean_launch(x: &LaunchConfig) -> Result<LaunchConfig> {
     Ok(o)
 }
 
+/// 項目ごとに検査して通った値だけを残す（hub.json に 1 項目だけ不正値があっても、mode: "plan" などの有効な項目まで落とさない）
+pub fn clean_launch_lenient(x: &LaunchConfig) -> LaunchConfig {
+    let mut o = LaunchConfig::default();
+    let model = x.model.as_deref().unwrap_or("").trim();
+    if !model.is_empty() && MODEL_RE.is_match(model) {
+        o.model = Some(model.to_string());
+    }
+    let effort = x.effort.as_deref().unwrap_or("");
+    if !effort.is_empty() && LAUNCH_EFFORTS.contains(&effort) {
+        o.effort = Some(effort.to_string());
+    }
+    let mode = x.mode.as_deref().unwrap_or("");
+    if !mode.is_empty() && LAUNCH_MODES.contains(&mode) {
+        o.mode = Some(mode.to_string());
+    }
+    o
+}
+
 pub fn launch_from_map(o: &Map<String, Value>) -> LaunchConfig {
     let g = |k: &str| o.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
     LaunchConfig { model: g("model"), effort: g("effort"), mode: g("mode") }
@@ -372,7 +390,7 @@ impl Hub {
     }
 
     // ---- フォルダの検査（安全の不変条件 6）
-    fn norm(p: &str) -> String {
+    pub(crate) fn norm(p: &str) -> String {
         resolve(p).trim_end_matches(['\\', '/']).to_lowercase()
     }
     /// 実際の場所（ジャンクション・シンボリックリンクをたどった先）。まだ無いパスは、実在するいちばん深い祖先をたどって、残りの部分をつなげる。
@@ -572,7 +590,9 @@ impl Hub {
             self.assert_not_stopped(&a.business_id, "セッションの作成")?;
             let eff_cwd = a.cwd.as_deref().filter(|c| !c.is_empty()).unwrap_or(&b.cwd);
             self.assert_folder_not_stopped(eff_cwd, "セッションの作成", false)?;
-            Self::assert_not_reserved(a.name.as_deref().unwrap_or(""), a.role.as_deref().unwrap_or(""))?;
+            let req_name = clean_label(a.name.as_deref().unwrap_or(""), 80);
+            let check_name = if req_name.is_empty() { b.name.as_str() } else { req_name.as_str() };
+            Self::assert_not_reserved(check_name, a.role.as_deref().unwrap_or(""))?;
         }
         if let Some(cwd) = a.cwd.as_deref().filter(|c| !c.is_empty()) {
             let p = Path::new(cwd);
@@ -604,8 +624,13 @@ impl Hub {
                 let agent_made = b.presets.iter().any(|p| p.get("name").and_then(|x| x.as_str()) == Some(key.as_str()) && p.get("by").and_then(|x| x.as_str()) == Some("agent"));
                 if agent_made {
                     prompt_tag = format!("【送信元：エージェントが作ったプリセット「{}」（人がボタンで送信）】\n", clean_label(preset, 60));
+                    // 引き継ぎデータ等に残った【】・見えない文字も送信前に掃除する
+                    prompt_body = prompt_body.map(|p| Self::agent_text(&p));
                 }
             }
+        }
+        if by == By::Profile && !prompt_tag.is_empty() {
+            prompt_body = prompt_body.map(|p| Self::agent_text(&p));
         }
         let id = uuid::Uuid::new_v4().to_string();
         let sess = {
@@ -629,7 +654,7 @@ impl Hub {
                 role: Some(clean_label(role_src, 40)),
                 dept: dept_s.unwrap_or("").to_string(),
                 dept_by: if dept_s.is_some() {
-                    if by == By::Agent { "agent" } else { "human" }
+                    if by == By::Human { "human" } else { "agent" }
                 } else {
                     ""
                 }
@@ -698,7 +723,7 @@ impl Hub {
     }
 
     pub fn start_session(self: &Arc<Self>, id: &str, by: By) -> Result<Value> {
-        let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
+        let mut s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         if by == By::Agent && s.kind != "claude" {
             bail!("「{}」は、シェル・コマンドのセッションです。エージェントからは起動できません。人が画面で起動してください", clean_label(&s.name, 80));
         }
@@ -749,6 +774,13 @@ impl Hub {
         self.sleep_req.lock().remove(id);
         self.slept_now.lock().remove(id);
         self.baseline_kids.lock().remove(id);
+        // 片付けた旧社長・旧全体・戦略部門を戻すとき、すでに現役がいれば起動前に部門を外す（2 人目の社長として起動させない）
+        if s.archived {
+            let d = self.store.data.lock();
+            if Self::has_dept_conflict_locked(&d, &s) {
+                s.dept.clear();
+            }
+        }
         let mut id_args: Vec<String> = Vec::new();
         let data_dir = self.store.dir();
         let warn = |what: &str| {
@@ -1260,6 +1292,16 @@ impl Hub {
                     }
                     return;
                 }
+                if agent_origin {
+                    if let Some(sess) = hub.session(&id) {
+                        if hub.stopped_for(&sess) {
+                            if let Some(f) = on_give_up {
+                                f("company-stop");
+                            }
+                            return;
+                        }
+                    }
+                }
                 let quiet = now_ms() - hub.ptys.last_output_at(&id);
                 let drawn = hub.ptys.snapshot_len(&id) > 200;
                 let time_up = t0.elapsed() > timeout;
@@ -1605,22 +1647,48 @@ impl Hub {
                 self.open_pane(&ex.id);
                 return Ok(json!({ "action": "running", "id": ex.id, "name": ex.name }));
             }
-            self.start_session(&ex.id, By::Human)?;
+            // 起動直後に deliver_inbox と営業開始の指示が同時に走らないよう、delivering で排他する
+            let claimed = self.delivering.lock().insert(ex.id.clone());
+            if let Err(e) = self.start_session(&ex.id, By::Human) {
+                if claimed {
+                    self.delivering.lock().remove(&ex.id);
+                }
+                return Err(e);
+            }
             let full = format!("{}{prompt}", if coord_on { COORDINATION } else { "" });
-            let hub = self.clone();
+            let hub1 = self.clone();
+            let hub2 = self.clone();
+            let ex_id1 = ex.id.clone();
+            let ex_id2 = ex.id.clone();
             let ex_name = clean_label(&ex.name, 80);
             self.send_when_ready(
                 &ex.id,
                 full,
                 SendOpts {
+                    on_sent: Some(Box::new(move |_ok| {
+                        if claimed {
+                            hub1.delivering.lock().remove(&ex_id1);
+                        }
+                        let has = hub1.session(&ex_id1).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
+                        if has {
+                            hub1.deliver_inbox(&ex_id1);
+                        }
+                    })),
                     on_give_up: Some(Box::new(move |why| {
+                        if claimed {
+                            hub2.delivering.lock().remove(&ex_id2);
+                        }
                         if why == "prompt" {
-                            hub.notice(&format!("「{ex_name}」に、営業の開始の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
+                            hub2.notice(&format!("「{ex_name}」に、営業の開始の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
                         }
                     })),
                     ..Default::default()
                 },
             );
+            #[cfg(test)]
+            if claimed && self.test_sent_ready.lock().is_some() {
+                self.delivering.lock().remove(&ex.id);
+            }
             self.open_pane(&ex.id);
             return Ok(json!({ "action": "resumed", "id": ex.id, "name": ex.name }));
         }
@@ -1724,9 +1792,14 @@ impl Hub {
         self.assert_folder_not_stopped(&s.cwd, what, false)
     }
 
-    /// エージェントが書いた文：見出しの記号【】を［］に置き換える（本文の中に、偽の「【送信元：…】」などの見出しを作らせない）
+    /// エージェントが書いた文：見えない文字を除き、見出しの記号【】等を［］に置き換える（本文の中に、偽の「【送信元：…】」などの見出しを作らせない）
     pub fn agent_text(t: &str) -> String {
-        t.replace(['【', '〖', '〘'], "［").replace(['】', '〗', '〙'], "］")
+        crate::guard::strip_invisible(t).replace(['【', '〖', '〘'], "［").replace(['】', '〗', '〙'], "］")
+    }
+
+    fn has_dept_conflict_locked(d: &crate::store::Data, s: &Session) -> bool {
+        (s.dept == "lead" || s.dept == "hq")
+            && d.sessions.iter().any(|x| x.id != s.id && !x.archived && x.business_id == s.business_id && x.dept == s.dept)
     }
 
     /// 片付けたセッションを戻すとき、同じ事業に、もう同じ社長・全体・戦略部門がいれば、戻すほうの部門を外す（2 人にしない）
@@ -1826,7 +1899,7 @@ impl Hub {
                 merged.mode = sl.mode.clone();
             }
         }
-        clean_launch(&merged).unwrap_or_default()
+        clean_launch_lenient(&merged)
     }
 
     pub fn launch_info(&self, id: &str) -> Result<Value> {
@@ -2132,7 +2205,7 @@ impl Hub {
             self.record_send_log(&s, &from_name, &from_id, "queued", raw);
             if running {
                 self.deliver_inbox(id);
-            } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) {
+            } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) && !matches!(self.dept_of(&s), "lead" | "hq") {
                 // いまの Hub の起動の中で休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）。
                 // Hub を開き直す前に休ませた会話は、起こさない（起動時に前回のセッションを自動で動かさない：不変条件 4）
                 self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
@@ -2463,7 +2536,7 @@ impl Hub {
             None => (clean_label(f, 80), String::new()),
         }
     }
-    fn inbox_log_parts(it: &InboxItem) -> (String, String, String) {
+    pub(crate) fn inbox_log_parts(it: &InboxItem) -> (String, String, String) {
         if it.from.is_some() || it.from_id.is_some() || it.body.is_some() {
             return (
                 it.from.clone().unwrap_or_default(),
@@ -2471,12 +2544,18 @@ impl Hub {
                 it.body.clone().unwrap_or_else(|| it.text.clone()),
             );
         }
-        // V8 などで預かった項目（from/body が無い）は、見出しから取り出す
+        // V8 などで預かった項目（from/body が無い）は、1 行目の最初の「】」までから名前と ID を取り出す
         if let Some(rest) = it.text.strip_prefix("【送信元：") {
-            if let Some((head, body)) = rest.split_once("】\n") {
-                let name = head.split('（').next().unwrap_or("").trim().to_string();
-                let from_id = head.split("ID=").nth(1).map(|x| x.trim_end_matches('）').trim().to_string()).unwrap_or_default();
-                return (clean_label(&name, 80), from_id, body.to_string());
+            if let Some((line1, body)) = rest.split_once('\n') {
+                if let Some((head, _)) = line1.split_once('】') {
+                    let name = head.split('（').next().unwrap_or("").trim().to_string();
+                    let from_id = head
+                        .split("ID=")
+                        .nth(1)
+                        .map(|x| x.split('）').next().unwrap_or(x).trim().to_string())
+                        .unwrap_or_default();
+                    return (clean_label(&name, 80), from_id, body.to_string());
+                }
             }
         }
         (String::new(), String::new(), it.text.clone())
@@ -2794,7 +2873,7 @@ mod tests {
         let dirs = hub.dir_upsert(&id, &long, &e2, By::Human).unwrap();
         let matched: Vec<&str> = dirs.as_array().unwrap().iter().filter(|x| long.starts_with(x["label"].as_str().unwrap_or(""))).map(|x| x["path"].as_str().unwrap()).collect();
         assert_eq!(matched, vec![e2.as_str()], "登録フォルダは上書きされる");
-        let after = hub.dir_delete(&id, &long).unwrap();
+        let after = hub.dir_delete(&id, &long, By::Human).unwrap();
         assert!(!after.as_array().unwrap().iter().any(|x| long.starts_with(x["label"].as_str().unwrap_or(""))), "長い名前のままで消せる");
 
         let _ = std::fs::remove_dir_all(&extra1);
@@ -2939,7 +3018,7 @@ mod tests {
             assert_eq!(hub2.link_delete(id, "管理").unwrap()["removed"], 1);
             assert_eq!(hub2.preset_delete(id, "朝").unwrap()["removed"], 1);
             assert!(hub2.dir_upsert(id, "追加", &es, By::Human).unwrap().as_array().unwrap().iter().any(|x| x["label"] == "追加"));
-            assert!(!hub2.dir_delete(id, "追加").unwrap().as_array().unwrap().iter().any(|x| x["label"] == "追加"));
+            assert!(!hub2.dir_delete(id, "追加", By::Human).unwrap().as_array().unwrap().iter().any(|x| x["label"] == "追加"));
         }
 
         // 3) 事業・セッションの cwd が文字でないとき

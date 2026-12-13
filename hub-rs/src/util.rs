@@ -22,7 +22,7 @@ pub fn clean_label(s: &str, max: usize) -> String {
         let ctrl = u <= 0x1f || (0x7f..=0x9f).contains(&u) || u == 0x2028 || u == 0x2029;
         // 向きを変える見えない文字 → 消す
         let bidi = u == 0x200e || u == 0x200f || (0x202a..=0x202e).contains(&u) || (0x2066..=0x2069).contains(&u);
-        if bidi || c == '【' || c == '】' {
+        if bidi || matches!(c, '【' | '】' | '〖' | '〗' | '〘' | '〙') {
             continue;
         }
         let c = if ctrl { ' ' } else { c };

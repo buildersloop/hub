@@ -227,7 +227,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         "settings_set" => text(hub.settings_set(&a.as_object().cloned().unwrap_or_default())?),
         "business_archive" => text(hub.business_archive(req(a, "id")?, a.get("archived").and_then(|v| v.as_bool()).unwrap_or(true), By::Agent)?),
         "dir_upsert" => text(hub.dir_upsert(req(a, "business")?, req(a, "label")?, req(a, "path")?, By::Agent)?),
-        "dir_delete" => text(hub.dir_delete(req(a, "business")?, req(a, "label")?)?),
+        "dir_delete" => text(hub.dir_delete(req(a, "business")?, req(a, "label")?, By::Agent)?),
         "dir_tree" => {
             let depth = a.get("depth").and_then(|v| v.as_u64()).map(|n| n.min(4) as usize).unwrap_or(2);
             text(hub.dir_tree(req(a, "business")?, sv(a, "dir"), depth, 150)?)

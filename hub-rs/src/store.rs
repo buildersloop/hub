@@ -231,16 +231,26 @@ fn lenient_company_stops<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Str
     let Value::Object(map) = v else { return Ok(BTreeMap::new()) };
     let mut out = BTreeMap::new();
     for (k, val) in map {
-        if let Value::Object(obj) = val {
-            out.insert(k, CompanyStopRec { at: parse_ms_val(obj.get("at")) });
+        match val {
+            Value::Object(obj) => {
+                out.insert(k, CompanyStopRec { at: parse_ms_val(obj.get("at")) });
+            }
+            // true と書かれていても停止側に倒す（安全側）
+            Value::Bool(true) => {
+                out.insert(k, CompanyStopRec { at: 0 });
+            }
+            _ => {}
         }
     }
     Ok(out)
 }
 fn lenient_stop_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CompanyStopRec>, D::Error> {
     let v = Value::deserialize(d)?;
-    let Value::Object(obj) = v else { return Ok(None) };
-    Ok(Some(CompanyStopRec { at: parse_ms_val(obj.get("at")) }))
+    match v {
+        Value::Object(obj) => Ok(Some(CompanyStopRec { at: parse_ms_val(obj.get("at")) })),
+        Value::Bool(true) => Ok(Some(CompanyStopRec { at: 0 })),
+        _ => Ok(None),
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
