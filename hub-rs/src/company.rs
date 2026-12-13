@@ -940,6 +940,11 @@ extern "system" {
 
 /// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダ（のハンドル）を基準に、目的のファイル名へ置き換える
 #[cfg(windows)]
+#[cfg(test)]
+thread_local! {
+    static FAIL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
@@ -948,6 +953,10 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
     // 名前は、区切り・ドライブを含まない 1 つの名前だけ（company_path でも確かめている）
     if name.is_empty() || name.contains(['/', '\\', ':']) {
         bail!("ファイルの名前が不正です：{name}");
+    }
+    #[cfg(test)]
+    if FAIL_RENAME.with(|c| c.get()) {
+        bail!("試験：置き換えを断る（名前の変更を受け付けないドライブのつもり）");
     }
     let wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
     let header_off = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
@@ -1233,6 +1242,7 @@ impl Hub {
         // 一時ファイルは、乱数の名前で、新しく作る（create_new：あれば失敗する。前もって置かれたリンクを、たどらない）
         let tmp = dir.join(format!(".{name}.{}.hub-tmp", random_hex(8)));
         let mut renamed = false;
+        let mut rename_err = String::new();
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -1254,10 +1264,17 @@ impl Hub {
                 mark_delete_on_handle(&tf);
                 return Err(e.into());
             }
-            if rename_handle_into_dir(&tf, &dir_handle, name).is_ok() {
-                renamed = true;
-            } else {
-                mark_delete_on_handle(&tf);
+            match rename_handle_into_dir(&tf, &dir_handle, name) {
+                Ok(()) => {
+                    // 置き換えたあと、開いたままのハンドルで、実際に company/<name> に入ったかを確かめる（company/ ごと動かされる競合）
+                    check_handle_in_dir(&tf, &expected_dir_key, name)
+                        .map_err(|e| anyhow::anyhow!("{name} を書いたあとに、場所が変わっていました。中身を確かめてください（{e}）"))?;
+                    renamed = true;
+                }
+                Err(e) => {
+                    mark_delete_on_handle(&tf);
+                    rename_err = e.to_string();
+                }
             }
         }
         #[cfg(not(windows))]
@@ -1271,17 +1288,43 @@ impl Hub {
                 return Err(e);
             }
             drop(tf);
-            if std::fs::rename(&tmp, &p).is_ok() {
-                renamed = true;
-            } else {
-                let _ = std::fs::remove_file(&tmp);
+            match std::fs::rename(&tmp, &p) {
+                Ok(()) => renamed = true,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    rename_err = e.to_string();
+                }
             }
         }
         if !renamed {
-            // 新しいファイルの置き換えが断られたときは、書き直さない（無かったものを、確かめきれない場所に作らない）
             if !existed {
-                bail!("{name} を作れませんでした（置き換えが断られました）。もう一度試してください");
-            }
+                // 新しいファイルで、置き換え（名前の変更）を受け付けない場所（クラウドの同期のドライブなど）：
+                // create_new（あれば失敗する。前もって置かれたリンクを、たどらない）で作り、ハンドルで company/ の中かを確かめてから書く
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Foundation::GENERIC_WRITE;
+                    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+                    opts.access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES).share_mode(0);
+                }
+                let mut f = open_no_follow(&mut opts)
+                    .open(&p)
+                    .map_err(|e| anyhow::anyhow!("{name} を作れませんでした（置き換え：{rename_err}／新しく作る：{e}）"))?;
+                if let Err(e) = check_plain_handle(&p, &f).and_then(|_| check_handle_in_dir(&f, &expected_dir_key, name)) {
+                    #[cfg(windows)]
+                    mark_delete_on_handle(&f);
+                    #[cfg(not(windows))]
+                    {
+                        drop(f);
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    return Err(e);
+                }
+                f.write_all(content.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("{name} を書く途中で失敗しました（中身が途中までの可能性があります）：{e}"))?;
+            } else {
             // 置き換えが断られた（同期のフォルダなど）：開いてから、実パスとつながりを確かめて、中身を書き直す
             let mut opts = OpenOptions::new();
             opts.read(true).write(true);
@@ -1295,8 +1338,10 @@ impl Hub {
             check_plain_handle(&p, &f)?;
             check_handle_in_dir(&f, &expected_dir_key, name)?;
             // 先に書いてから、余りを切る（書く途中で失敗しても、もとの中身が 0 バイトにならない）
-            f.write_all(content.as_bytes())?;
-            f.set_len(content.len() as u64)?;
+            f.write_all(content.as_bytes())
+                .and_then(|_| f.set_len(content.len() as u64))
+                .map_err(|e| anyhow::anyhow!("{name} を書き直す途中で失敗しました（新しい中身と古い中身が混ざっている可能性があります）：{e}"))?;
+            }
         }
         // 書いたあとも、場所を確かめる（検査と書き込みのあいだに、リンクへ差し替えられていないか）
         self.company_dir(b)?;
@@ -1997,7 +2042,8 @@ impl Hub {
         let mut note = String::new();
         let file_res: Result<()> = (|| {
             if on {
-                if self.company_installed(&b) {
+                // company/ を置けない事業（作業フォルダが空・危ない場所）には、STOP を書かない（停止は hub.json で効く）
+                if self.company_can_have_dir(&b) && self.company_installed(&b) {
                     let ts = format_local_datetime(now_ms());
                     self.company_write(&b, "STOP", &format!("停止中（{ts}、Hub の画面から）。Hub の画面で解くまで、何もしない。\n"))?;
                 }
@@ -3589,6 +3635,27 @@ mod tests {
         // 一時ファイルが残っていない
         let left: Vec<_> = std::fs::read_dir(Path::new(&b.cwd).join(DIR)).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".hub-tmp")).collect();
         assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn company_write_creates_new_file_when_rename_is_refused() {
+        // 名前の変更を受け付けないドライブ（クラウドの同期など）でも、新しいファイルを作れる。既存のファイルは書き直す
+        let (hub, d) = mk_co_hub("hubco-norename-");
+        let b = hub.company_biz("alpha").unwrap();
+        let name = format!("N{}.md", random_hex(4));
+        let inside = Path::new(&b.cwd).join(DIR).join(&name);
+        FAIL_RENAME.with(|c| c.set(true));
+        let r1 = hub.company_write(&b, &name, "新しい中身です（長め）");
+        let r2 = hub.company_write(&b, &name, "短く");
+        FAIL_RENAME.with(|c| c.set(false));
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(std::fs::read_to_string(&inside).unwrap(), "短く");
+        let left: Vec<_> = std::fs::read_dir(Path::new(&b.cwd).join(DIR)).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".hub-tmp")).collect();
+        assert!(left.is_empty(), "一時ファイルが残っていない");
+        assert!(!Path::new(&name).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
