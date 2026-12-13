@@ -477,17 +477,41 @@
   function liveBusinesses() {
     return (S.businesses || []).filter((b) => !b.archived);
   }
+  // 経営の部門（Hub が付けたもの）。部門があれば、名前・役割の文字より、部門で席を決める
+  const OFFICE_DEPT_LABEL = { hq: '全体・戦略', secretary: '秘書', lead: '社長', dev: '開発部', qa: '品質保証部', security: 'セキュリティ部', marketing: 'マーケティング部' };
+  // いま効いている部門：全体・戦略部門・秘書は、全体・戦略の事業の中だけ。社長は、それ以外の事業の中だけ（Hub と同じ決まり）
+  const deptOf = (s) => {
+    const d = typeof s.dept === 'string' && Object.prototype.hasOwnProperty.call(OFFICE_DEPT_LABEL, s.dept) ? s.dept : '';
+    if (!d) return '';
+    const hq = (typeof S !== 'undefined' && S.company && typeof S.company.hq === 'string') ? S.company.hq : null;
+    if (hq === null) return d; // 経営の状態が、まだ届いていない
+    if (d === 'hq' || d === 'secretary') return hq && s.businessId === hq ? d : '';
+    if (d === 'lead') return hq && s.businessId === hq ? '' : d;
+    return d;
+  };
   function isSecretary(s) {
+    const d = deptOf(s);
+    if (d) return d === 'secretary';
     return String(s.name || '').includes('秘書') || String(s.role || '').includes('秘書');
   }
   function isPresident(s) {
     if (isSecretary(s)) return false;
-    const dept = String(s.department || '');
-    return String(s.name || '').includes('社長') || String(s.role || '').includes('社長') || dept === 'exec' || dept.includes('経営');
+    // 全体・戦略部門は社長室へ。各事業の社長（lead）は、自分の事業の部屋の「社長」の島に座る
+    const d = deptOf(s);
+    if (d) return d === 'hq';
+    return String(s.name || '').includes('社長') || String(s.role || '').includes('社長');
   }
   function roleOf(s) {
+    const d = deptOf(s);
+    if (d) return OFFICE_DEPT_LABEL[d];
     const r = String(s.role || '').trim();
     return r || s.name || '担当';
+  }
+  // 経営の承認待ち（画面で人が決めるもの）。決裁箱と社長室の札に出す
+  function companyDecisions() {
+    const c = (typeof S !== 'undefined' && S.company) || null;
+    if (!c) return { pending: 0, plans: 0, unverified: 0, globalStop: false };
+    return { pending: Number(c.pending) || 0, plans: Number(c.plans) || 0, unverified: Number(c.unverified) || 0, globalStop: !!c.globalStop };
   }
   function officeFlags(s) {
     const m = officeMap.get(s.id);
@@ -650,7 +674,7 @@
     const ss = claudeSessions().map((s) => {
       const st = sessionState(s);
       const loc = st === 'slept' ? 'S' : st === 'crashed' ? 'C' : 'D';
-      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${s.department || ''}:${loc}`;
+      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${deptOf(s)}:${loc}`;
     }).join('|');
     return `${getLayoutMode()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}`;
   }
@@ -1601,8 +1625,10 @@
       feed.length + ':' + (feed[0] ? feed[0].at + feed[0].text : ''),
       [...byBiz.values(), otherBiz].map((x) => `${x.b.id}:${x.b.name}:${x.total}:${x.working}:${x.idle}:${x.asking}:${x.slept}:${x.stopped}:${x.crashed}`).join('|'),
     ].join('#');
-    if (!force && panelKey === lastPanelKey) return;
-    lastPanelKey = panelKey;
+    const cd = companyDecisions();
+    const fullKey = panelKey + `#co:${cd.pending}:${cd.plans}:${cd.unverified}:${cd.globalStop ? 1 : 0}`;
+    if (!force && fullKey === lastPanelKey) return;
+    lastPanelKey = fullKey;
 
     const statBox = (label, num, color) => el('div', { className: 'off-stat' },
       el('div', { className: 'n', style: `color:${color}`, textContent: String(num) }),
@@ -1669,7 +1695,21 @@
       el('div', { className: 'off-st' }, el('span', { textContent: '事業ごと' })),
       el('div', { className: 'off-biz-list' }, ...(bizRows.length ? bizRows : [el('div', { className: 'off-empty', textContent: '事業なし' })])));
 
-    panelEl.replaceChildren(secAll, secAsk, secFeed, secBiz);
+    // 経営の決裁（承認待ち・計画・記録の無い [x]）。承認は、人が「🏛 経営」の画面で行う（オフィスからは開くだけ）
+    const coTotal = cd.pending + cd.plans + cd.unverified;
+    const coLines = [];
+    if (cd.globalStop) coLines.push(el('div', { className: 'off-empty', style: 'color:#e0674d', textContent: '⏸ 全体の停止中' }));
+    if (cd.pending) coLines.push(el('div', { className: 'off-empty', style: 'color:#e7d6a0', textContent: `承認待ち ${cd.pending} 件` }));
+    if (cd.plans) coLines.push(el('div', { className: 'off-empty', style: 'color:#e7d6a0', textContent: `計画の承認待ち ${cd.plans} 件` }));
+    if (cd.unverified) coLines.push(el('div', { className: 'off-empty', style: 'color:#e0674d', textContent: `⚠ 画面の承認の記録が無い [x] ${cd.unverified} 件` }));
+    if (!coLines.length) coLines.push(el('div', { className: 'off-empty', textContent: '経営の決裁はありません' }));
+    const secCo = el('section', { className: 'off-sec' },
+      el('div', { className: 'off-st' },
+        el('span', { textContent: '経営の決裁' }),
+        el('span', { textContent: `${coTotal} 件`, style: coTotal ? 'color:#e7c86a' : 'color:#7a8293' })),
+      ...coLines,
+      typeof openCompany === 'function' ? el('button', { className: 'off-ask-btn', style: 'margin-top:4px', textContent: '🏛 経営を開く', onclick: () => openCompany() }) : '');
+    panelEl.replaceChildren(secAll, secCo, secAsk, secFeed, secBiz);
   }
 
   // ---- ドット絵の描画（小さい画面に描いてから拡大）
@@ -2334,7 +2374,13 @@
       ctx.font = '700 12px "Yu Gothic UI","Segoe UI",sans-serif';
       ctx.fillStyle = sk.titleText;
       ctx.textAlign = 'left';
-      ctx.fillText(trimLabel(ctx, r.title, titleMaxW), rx + 14, ry + (WALL_T * SCALE) / 2);
+      let roomTitle = r.title;
+      if (r.kind === 'exec') {
+        const cd = companyDecisions();
+        const n = cd.pending + cd.plans + cd.unverified;
+        if (n) roomTitle = `${r.title}（決裁 ${n}）`;
+      }
+      ctx.fillText(trimLabel(ctx, roomTitle, titleMaxW), rx + 14, ry + (WALL_T * SCALE) / 2);
 
       if (r.kind === 'biz' && !r.desks.length) {
         ctx.font = '11px "Yu Gothic UI","Segoe UI",sans-serif';

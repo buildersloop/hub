@@ -536,6 +536,14 @@ impl Hub {
                 res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id }));
                 continue;
             }
+            // AI が作ったプロファイル（人が作ったものは、人が付けた名前なので確かめない）では、名前を、ほかのセッション（すべての事業・片付けたもの）の名前・役割と重ねない（名前で宛てた連絡を横取りさせない）。
+            // 登録したあとに名前が重なることもあるので、動かすときに確かめる
+            if !human_made {
+                if let Err(e) = Hub::assert_agent_label_free(&self.store.data.lock(), Some(&clean_label(&it_name, 80)), None, None) {
+                    res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") }));
+                    continue;
+                }
+            }
             // エージェントが作った（変えた）プロファイルの指示は、人の発言に見えないように、見出しを付ける
             let s = self.create_session(
                 CreateArgs {
@@ -575,6 +583,11 @@ impl Hub {
 
     // ---- セットアップ担当：初期設定を行う Claude Code を起動する（設定用のツールだけを、事前に許可）
     pub fn start_setup_agent(self: &Arc<Self>, task: Option<&str>, from: Option<&str>, by: By) -> Result<Value> {
+        self.start_setup_agent_v(task, from, false, by)
+    }
+
+    /// from_verified：from を、Hub がセッションごとの合言葉で確かめた（MCP の呼び出し元）
+    pub fn start_setup_agent_v(self: &Arc<Self>, task: Option<&str>, from: Option<&str>, from_verified: bool, by: By) -> Result<Value> {
         let file = self.store.dir().join("setup-agent-role.md");
         let org = self.store.data.lock().settings.org_rules.clone();
         let role = format!("{SETUP_ROLE}{}", org_rules_block(&org));
@@ -592,7 +605,7 @@ impl Hub {
         }
         if let (Some(t), By::Agent) = (task, by) {
             Hub::assert_agent_text(t)?;
-            first = format!("{}{first}", self.sender_tag(from)); // 見出しは、いちばん先頭に
+            first = format!("{}{first}", self.sender_tag_v(from, from_verified)); // 見出しは、いちばん先頭に
         }
         let biz = {
             let d = self.store.data.lock();
@@ -646,6 +659,8 @@ impl Hub {
             }
             self.assert_folder_not_stopped(&dir, "会話の取り込み", false)?;
             Hub::assert_not_reserved(name.unwrap_or(""), "")?;
+            let nm80 = name.map(|n| clean_label(n, 80));
+            Hub::assert_agent_label_free(&self.store.data.lock(), nm80.as_deref(), None, Some(claude_session_id))?;
         }
         let existing = self.store.data.lock().sessions.iter().find(|s| s.id == claude_session_id).cloned();
         if let Some(ex) = existing {

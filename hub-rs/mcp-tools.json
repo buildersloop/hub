@@ -36,7 +36,7 @@
      "type": "string"
     },
     "from": {
-     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）",
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）。省いてよい：Hub が起動したセッションでは、Hub が呼び出し元を確かめて付ける（ほかのセッションを名乗ると断る）",
      "type": "string"
     },
     "dept": {
@@ -142,7 +142,7 @@
    "properties": {
     "id": {
      "type": "string",
-     "description": "相手：ID・名前・役割のどれか（同じ事業の中を先に探す。複数あれば、候補を返して拒否）"
+     "description": "相手：ID・名前・役割のどれか（ID の頭 → 名前・役割の完全一致〔同じ事業 → 全体〕→ 部分一致〔全体で 1 件のときだけ〕の順。複数あれば、候補を返して拒否。確実に届けるには ID）"
     },
     "text": {
      "type": "string"
@@ -151,7 +151,7 @@
      "type": "boolean"
     },
     "from": {
-     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）。指定すると、先頭に「【送信元：…】」が付く",
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）。省いてよい：Hub が起動したセッションでは、Hub が呼び出し元を確かめて付ける（ほかのセッションを名乗ると断る）。先頭に「【送信元：…】」が付く",
      "type": "string"
     }
    },
@@ -172,12 +172,11 @@
    "type": "object",
    "properties": {
     "id": {
-     "type": "string"
+     "type": "string",
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）。省くと、呼び出し元のセッション（Hub が確かめたもの）"
     }
    },
-   "required": [
-    "id"
-   ]
+   "required": []
   },
   "execution": {
    "taskSupport": "forbidden"
@@ -191,7 +190,8 @@
    "type": "object",
    "properties": {
     "me": {
-     "type": "string"
+     "type": "string",
+     "description": "自分のセッション ID。省くと、呼び出し元のセッション"
     },
     "all": {
      "type": "boolean"
@@ -254,13 +254,14 @@
  },
  {
   "name": "work_claim",
-  "description": "【共同作業】これから編集する場所（ファイル・フォルダ）を宣言する。相対パスは、自分の作業フォルダからの場所になる。重なる宣言や、他のセッションの最近の編集があれば、警告が返る（その場合は手を止めて、人に知らせる）。owner には、環境変数 BL_HUB_SESSION の値（Hub のセッション ID）か、自分の名前。",
+  "description": "【共同作業】これから編集する場所（ファイル・フォルダ）を宣言する。相対パスは、自分の作業フォルダからの場所になる。重なる宣言や、他のセッションの最近の編集があれば、警告が返る（その場合は手を止めて、人に知らせる）。owner には、環境変数 BL_HUB_SESSION の値（Hub のセッション ID）か、自分の名前（Hub が呼び出し元を確かめる）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
    "properties": {
     "owner": {
-     "type": "string"
+     "type": "string",
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）か名前。Hub が起動したセッションでは、呼び出し元に置き換わる（ほかのセッションを持ち主にすると断る）"
     },
     "areas": {
      "minItems": 1,
@@ -284,7 +285,7 @@
  },
  {
   "name": "work_release",
-  "description": "【共同作業】宣言を解除する（作業が終わったとき）。owner を指定すると、その所有者の全宣言を、claim_id を指定すると、その 1 件を解除する。",
+  "description": "【共同作業】宣言を解除する（作業が終わったとき）。owner を指定すると、その所有者の全宣言を、claim_id を指定すると、その 1 件を解除する（Hub が起動したセッションからは、自分の宣言だけ）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -367,7 +368,7 @@
  },
  {
   "name": "session_rename",
-  "description": "セッションの名前を変える。",
+  "description": "セッションの名前を変える（エージェントが変えられるのは、自分のセッションだけ。ほかのセッション〔すべての事業・片付けたものを含む〕の名前・役割と重なる名前にはできない）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -390,7 +391,7 @@
  },
  {
   "name": "session_note",
-  "description": "セッションのメモを書く（人にも見える）。",
+  "description": "セッションのメモを書く（人にも見える。エージェントが書けるのは、自分のセッションだけ）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1006,7 +1007,8 @@
      "type": "string"
     },
     "from": {
-     "type": "string"
+     "type": "string",
+     "description": "自分のセッション ID（環境変数 BL_HUB_SESSION）。省いてよい：Hub が起動したセッションでは、Hub が呼び出し元を確かめて付ける（ほかのセッションを名乗ると断る）"
     }
    }
   },
