@@ -488,7 +488,7 @@ impl Hub {
                     name: Some(it_name.clone()),
                     kind: Some(it_kind),
                     prompt: it["prompt"].as_str().map(String::from),
-                    prompt_tag: if human_made { String::new() } else { agent_profile_tag(name) },
+                    prompt_tag: if human_made { String::new() } else { agent_profile_tag(p["name"].as_str().unwrap_or(&key)) },
                     ..Default::default()
                 },
                 By::Profile,

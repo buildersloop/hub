@@ -74,9 +74,13 @@ fn lenient_claims<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Erro
         .into_iter()
         .filter_map(|x| {
             let Value::Object(mut obj) = x else { return None };
-            let Value::Array(areas) = obj.remove("areas")? else { return None };
-            let areas: Vec<Value> = areas.into_iter().map(|a| Value::String(value_to_string(a))).collect();
-            obj.insert("areas".into(), Value::Array(areas));
+            // 中身だけを差し替える（項目の並びを変えない）
+            let Value::Array(areas) = obj.get_mut("areas")? else { return None };
+            for a in areas.iter_mut() {
+                if !a.is_string() {
+                    *a = Value::String(value_to_string(a.take()));
+                }
+            }
             Some(Value::Object(obj))
         })
         .collect())
@@ -89,9 +93,9 @@ fn lenient_profiles<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Er
         .into_iter()
         .filter_map(|x| {
             let Value::Object(mut obj) = x else { return None };
-            let Value::Array(sessions) = obj.remove("sessions")? else { return None };
-            let sessions: Vec<Value> = sessions.into_iter().filter(|s| s.is_object()).collect();
-            obj.insert("sessions".into(), Value::Array(sessions));
+            // 中身だけを差し替える（項目の並びを変えない）
+            let Value::Array(sessions) = obj.get_mut("sessions")? else { return None };
+            sessions.retain(|s| s.is_object());
             Some(Value::Object(obj))
         })
         .collect())

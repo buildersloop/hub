@@ -496,7 +496,8 @@ impl Hub {
         }
         if by == By::Human {
             if let (Some(preset), Some(_)) = (a.preset.as_deref(), a.prompt.as_deref()) {
-                let agent_made = b.presets.iter().any(|p| p.get("name").and_then(|x| x.as_str()) == Some(preset) && p.get("by").and_then(|x| x.as_str()) == Some("agent"));
+                let key = slice_utf16(preset, 60); // 保存と同じ長さの名前で探す
+                let agent_made = b.presets.iter().any(|p| p.get("name").and_then(|x| x.as_str()) == Some(key.as_str()) && p.get("by").and_then(|x| x.as_str()) == Some("agent"));
                 if agent_made {
                     prompt_tag = format!("【送信元：エージェントが作ったプリセット「{}」（人がボタンで送信）】\n", clean_label(preset, 60));
                 }
@@ -1509,8 +1510,15 @@ impl Hub {
         let cwd = me.as_ref().map(|m| m.cwd.as_str()).filter(|c| !c.is_empty());
         let areas: Vec<String> = areas
             .iter()
+            // ドライブだけ付いた相対パス（C:src\a.js）は、join すると作業フォルダが捨てられ、Hub 自身のカレントフォルダから
+            // 解決されてしまうので、そのまま残す
             .map(|a| match cwd {
-                Some(base) if !a.is_empty() && !Path::new(a).is_absolute() && !Path::new(a).has_root() => {
+                Some(base)
+                    if !a.is_empty()
+                        && !Path::new(a).is_absolute()
+                        && !Path::new(a).has_root()
+                        && !matches!(Path::new(a).components().next(), Some(std::path::Component::Prefix(_))) =>
+                {
                     resolve(&Path::new(base).join(a).to_string_lossy())
                 }
                 _ => a.clone(),
@@ -2074,6 +2082,8 @@ mod tests {
         // 一覧にない所有者・作業フォルダが無いセッションは、そのまま
         assert_eq!(hub.claim("ext", &["docs".into()], "").unwrap()["claimed"]["areas"], json!(["docs"]));
         assert_eq!(hub.claim("snocwd", &["src/a.js".into()], "").unwrap()["claimed"]["areas"], json!(["src/a.js"]));
+        // ドライブだけ付いた相対パスは、Hub 自身のカレントフォルダから解決せず、そのまま
+        assert_eq!(hub.claim("sa", &["C:src\\a.js".into()], "").unwrap()["claimed"]["areas"], json!(["C:src\\a.js"]));
         let _ = std::fs::remove_dir_all(&d);
     }
 
