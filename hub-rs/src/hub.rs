@@ -957,6 +957,21 @@ impl Hub {
                     p.remove("view");
                 }
             }
+            if let Some(v) = p.get("officeLayout") {
+                if !matches!(v.as_str(), Some("rooms") | Some("floor")) {
+                    p.remove("officeLayout");
+                }
+            }
+            if let Some(v) = p.get("officeSkin") {
+                if !matches!(v.as_str(), Some("standard") | Some("wood") | Some("night") | Some("future")) {
+                    p.remove("officeSkin");
+                }
+            }
+            if let Some(v) = p.get("officePanel") {
+                if !v.is_boolean() {
+                    p.remove("officePanel");
+                }
+            }
             if let Some(v) = p.get("active") {
                 if !v.is_null() && !v.as_str().map(|x| known.contains(x)).unwrap_or(false) {
                     p.remove("active");
@@ -1390,6 +1405,7 @@ impl Hub {
             let (from_name, from_id) = self.resolve_from_sender(from);
             let mut r = self.queue(id, text, if running { "starting" } else { "stopped" }, &from_name, &from_id, raw)?;
             self.record_send_log(&s, &from_name, &from_id, "queued", raw);
+            self.emit_office_talk(&from_id, &s.id, raw);
             if running {
                 self.deliver_inbox(id);
             } else if self.slept_in_this_run(&s) {
@@ -1409,6 +1425,7 @@ impl Hub {
         if ok {
             let (from_name, from_id) = self.resolve_from_sender(from);
             self.record_send_log(&s, &from_name, &from_id, "sent", raw);
+            self.emit_office_talk(&from_id, &s.id, raw);
         }
         Ok(json!(ok))
     }
@@ -1800,6 +1817,10 @@ impl Hub {
         };
         let _ = self.chatlog.record_send(&sm);
     }
+    /// オフィス表示へ、AI 同士の連絡が届いたことを知らせる（会話の記録がオフでも送る）
+    fn emit_office_talk(&self, from_id: &str, to_id: &str, body: &str) {
+        (self.emit)("ui:officeTalk", json!([office_talk_payload(from_id, to_id, body, now_ms())]));
+    }
     /// 全 Claude Code セッション（停止中も含む）の会話の記録（.jsonl）の増えた分を写す
     pub fn sync_chatlog(&self) {
         if self.quitting.load(Ordering::SeqCst) {
@@ -1942,6 +1963,41 @@ pub(crate) fn strip_verbatim(p: &Path) -> String {
         return format!(r"\\{rest}");
     }
     s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
+}
+
+/// オフィス表示の吹き出し用：改行・制御文字を空白に直し、先頭 24 文字までを切り出す。
+pub fn office_talk_preview(body: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for c in body.chars() {
+        let u = c as u32;
+        let bidi = u == 0x200e || u == 0x200f || (0x202a..=0x202e).contains(&u) || (0x2066..=0x2069).contains(&u);
+        if bidi {
+            continue;
+        }
+        let ctrl = c.is_control() || u == 0x2028 || u == 0x2029;
+        let ch = if ctrl { ' ' } else { c };
+        if ch.is_whitespace() || ch == '\u{feff}' {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().chars().take(24).collect()
+}
+
+/// `ui:officeTalk` で画面へ渡す 1 件分の中身を作る。
+pub fn office_talk_payload(from_id: &str, to_id: &str, body: &str, at: i64) -> Value {
+    json!({
+        "from": from_id,
+        "to": to_id,
+        "preview": office_talk_preview(body),
+        "at": at,
+    })
 }
 
 #[cfg(test)]
@@ -2324,6 +2380,103 @@ mod tests {
         assert_eq!(by_id["c-ok"], &json!({ "id": "c-ok", "asking": false, "slept": false, "crashed": false }));
         assert_eq!(by_id["c-stop"], &json!({ "id": "c-stop", "asking": false, "slept": false, "crashed": false }));
         assert_eq!(by_id["c-quit"], &json!({ "id": "c-quit", "asking": false, "slept": false, "crashed": false }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn set_ui_accepts_office_options_and_rejects_others() {
+        let (hub, d) = test_hub();
+        let set_one = |k: &str, v: Value| {
+            let mut p = Map::new();
+            p.insert(k.into(), v);
+            hub.set_ui(p);
+        };
+        for ok in ["rooms", "floor"] {
+            set_one("officeLayout", json!(ok));
+            assert_eq!(hub.store.data.lock().ui.get("officeLayout"), Some(&json!(ok)));
+        }
+        for bad in [json!("grid"), json!("FLOOR"), json!(""), json!(1), json!(null)] {
+            set_one("officeLayout", bad);
+            assert_eq!(hub.store.data.lock().ui.get("officeLayout"), Some(&json!("floor")));
+        }
+
+        for ok in ["standard", "wood", "night", "future"] {
+            set_one("officeSkin", json!(ok));
+            assert_eq!(hub.store.data.lock().ui.get("officeSkin"), Some(&json!(ok)));
+        }
+        for bad in [json!("neon"), json!("DARK"), json!(""), json!(true), json!(null)] {
+            set_one("officeSkin", bad);
+            assert_eq!(hub.store.data.lock().ui.get("officeSkin"), Some(&json!("future")));
+        }
+
+        for ok in [true, false] {
+            set_one("officePanel", json!(ok));
+            assert_eq!(hub.store.data.lock().ui.get("officePanel"), Some(&json!(ok)));
+        }
+        for bad in [json!("true"), json!(1), json!(0), json!(null)] {
+            set_one("officePanel", bad);
+            assert_eq!(hub.store.data.lock().ui.get("officePanel"), Some(&json!(false)));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn office_talk_payload_trims_to_24_chars_and_replaces_controls() {
+        assert_eq!(office_talk_preview("1行目\r\n2行目\t\x07\x1b[31m赤"), "1行目 2行目 [31m赤");
+        assert_eq!(office_talk_preview("あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ"), "あいうえおかきくけこさしすせそたちつてとなにぬね");
+        assert_eq!(office_talk_preview("123456789012345678901234567890"), "123456789012345678901234");
+        assert_eq!(office_talk_preview("   \n\t  "), "");
+        let v = office_talk_payload("s-from", "s-to", "確認をお願いします\n至急です", 1700000000000);
+        assert_eq!(
+            v,
+            json!({
+                "from": "s-from",
+                "to": "s-to",
+                "preview": "確認をお願いします 至急です",
+                "at": 1700000000000i64,
+            })
+        );
+        let anon = office_talk_payload("", "s-to", "連絡", 123);
+        assert_eq!(anon["from"], json!(""));
+        assert_eq!(anon["to"], json!("s-to"));
+    }
+
+    #[test]
+    fn send_from_agent_emits_office_talk_even_when_chatlog_disabled() {
+        let d = std::env::temp_dir().join(format!("blh-talk-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let (store, _) = crate::store::Store::open(d.join("hub.json"), Some(d.clone())).unwrap();
+        let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = events.clone();
+        let (hub, _rx) = Hub::new(
+            store,
+            Box::new(move |ch, v| {
+                ev2.lock().push((ch.to_string(), v));
+            }),
+        );
+        {
+            let mut data = hub.store.data.lock();
+            data.settings.chat_log = Some(false);
+            let mut sf = mk_session("s-from", "開発", "");
+            sf.kind = "claude".into();
+            let mut st = mk_session("s-to", "レビュー", "");
+            st.kind = "claude".into();
+            data.sessions.push(sf);
+            data.sessions.push(st);
+        }
+        // 拒否される承認語では知らせない
+        assert!(hub.send_from_agent("s-to", "y", true, Some("y"), Some("s-from")).is_err());
+        assert!(!events.lock().iter().any(|(ch, _)| ch == "ui:officeTalk"));
+
+        // 預かり（queued）で ui:officeTalk が飛ぶ（chat_log=false でも）
+        hub.send_from_agent("s-to", "【送信元：開発】\nレビュー\nお願い", true, Some("レビュー\nお願い"), Some("s-from")).unwrap();
+        let talks: Vec<Value> = events.lock().iter().filter(|(ch, _)| ch == "ui:officeTalk").map(|(_, v)| v.clone()).collect();
+        assert_eq!(talks.len(), 1);
+        let item = &talks[0][0];
+        assert_eq!(item["from"], json!("s-from"));
+        assert_eq!(item["to"], json!("s-to"));
+        assert_eq!(item["preview"], json!("レビュー お願い"));
+        assert!(item["at"].as_i64().unwrap_or(0) > 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
