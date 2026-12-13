@@ -352,6 +352,18 @@ impl ClaudeStatus {
         st.map.as_ref().and_then(|m| m.get(session_id)).map(|e| e.status.clone()).unwrap_or_default()
     }
 
+    /// 状態のファイルだけを読む（`claude agents --json` は起動せず、`busy` の鍵や `state` にも触れない）。
+    pub fn read_status_files(&self) -> Option<HashMap<String, Entry>> {
+        self.read_files()
+    }
+
+    /// 読み取った一覧から、その会話が「人の答えを待っている」か調べる（会話の ID か pid のどちらか）。
+    pub fn waiting_in(map: &HashMap<String, Entry>, session_id: &str, pids: &[u32]) -> bool {
+        let by_id = map.get(session_id).map(|e| e.status == "waiting").unwrap_or(false);
+        let by_pid = !pids.is_empty() && map.values().any(|e| e.pid.map(|p| pids.contains(&p)).unwrap_or(false) && e.status == "waiting");
+        by_id || by_pid
+    }
+
     /// 各セッションの pid（自身と子孫）に一致する、いまの会話の ID（/clear で変わったときに見つける）。
     /// 状態のファイルだけを読む（重い `claude agents --json` は起動しない）。
     pub fn conv_ids_for_pids(&self, pid_lists: &[Vec<u32>]) -> Vec<Option<String>> {
@@ -469,6 +481,45 @@ mod tests {
         assert!(cs.idle("unknown", &[10, 12]));
         assert!(!cs.idle("unknown", &[99]));
         assert!(!cs.idle("unknown", &[]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_status_files_checks_waiting_without_running_agents_or_touching_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let d = tmp();
+        std::fs::write(d.join("1.json"), r#"{"pid":21,"sessionId":"w1","status":"waiting","updatedAt":5}"#).unwrap();
+        std::fs::write(d.join("2.json"), r#"{"pid":22,"sessionId":"b1","status":"busy","updatedAt":5}"#).unwrap();
+        std::fs::write(d.join("3.json"), r#"{"pid":23,"sessionId":"i1","status":"idle","updatedAt":5}"#).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let cs = ClaudeStatus::with_runner(Some(d.clone()), move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Some(r#"[{"sessionId":"missing","status":"waiting"}]"#.into())
+        });
+
+        let map = cs.read_status_files().unwrap();
+        // ファイルに waiting がある：ID でも pid（自身・子孫）でも見つかる
+        assert!(ClaudeStatus::waiting_in(&map, "w1", &[]));
+        assert!(ClaudeStatus::waiting_in(&map, "changed-id", &[99, 21]));
+        // ファイルに waiting が無い：busy・idle・ファイルに無い会話はいずれも false
+        assert!(!ClaudeStatus::waiting_in(&map, "b1", &[22]));
+        assert!(!ClaudeStatus::waiting_in(&map, "i1", &[23]));
+        assert!(!ClaudeStatus::waiting_in(&map, "missing", &[99]));
+        // 重い claude agents --json は呼ばず、state の控えにも触れない
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!cs.waiting("w1", &[21]));
+
+        // 置き場が無いときも None を返すだけで、claude agents --json は呼ばない
+        let c3 = calls.clone();
+        let none = ClaudeStatus::with_runner(None, move || {
+            c3.fetch_add(1, Ordering::SeqCst);
+            Some(r#"[{"sessionId":"w1","status":"waiting"}]"#.into())
+        });
+        assert!(none.read_status_files().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
