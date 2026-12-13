@@ -4,7 +4,18 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 const S = { businesses: [], sessions: [], ui: {}, tabs: [], settings: {}, audit: [], current: '' };
 const terms = new Map();   // sessionId -> { term, fit, pane, body, ro }
 let focusId = null;
-let prevView = 'grid';   // オフィスに入る前の表示（並べる／タブ）
+let prevView = (() => {
+  try {
+    const v = localStorage.getItem('bl-prev-view');
+    return v === 'grid' || v === 'tabs' ? v : 'grid';
+  } catch { return 'grid'; }
+})();   // オフィスに入る前の表示（並べる／タブ）
+function rememberPrevView(v) {
+  if (v !== 'grid' && v !== 'tabs') return;
+  if (prevView === v) return;
+  prevView = v;
+  try { localStorage.setItem('bl-prev-view', v); } catch { /* 覚えられなくても動く */ }
+}
 let attachSeq = 0;   // 出力の受け取りの頼みの番号（古い頼みで、新しい頼みを打ち消さない）
 
 async function api(ch, ...a) {
@@ -23,7 +34,7 @@ function apply(ov) {
   if (ov.profiles) S.profiles = ov.profiles;
   if (ov.claudePending !== undefined) S.claudePending = ov.claudePending;
   if (ov.ui) S.ui = ov.ui;
-  if (S.ui.view === 'grid' || S.ui.view === 'tabs') prevView = S.ui.view;
+  if (S.ui.view === 'grid' || S.ui.view === 'tabs') rememberPrevView(S.ui.view);
   if (ov.settings) S.settings = ov.settings;
   if (S.ui.currentBusiness) S.current = S.ui.currentBusiness;
   // 現在の事業が見つからない（消した・古いデータ）：片付けていない最初の事業にする
@@ -49,7 +60,7 @@ function renderSide() {
         el('span', { className: 'caret', textContent: collapsed.has('biz:' + b.id) ? '▸' : '▾', title: 'セッションの一覧を開閉', style: 'width:12px;color:#888', onclick: (e) => { e.stopPropagation(); toggleCollapsed('biz:' + b.id); } }), el('span', { className: 'dot', style: `background:${b.color}` }), el('span', { textContent: b.name, style: 'flex:1' }),
         el('span', { textContent: list.filter((s) => s.status === 'running').length ? `● ${list.filter((s) => s.status === 'running').length}` : '', style: 'color:#4ec9b0;font-size:11px' }));
       const hide = collapsed.has('biz:' + b.id);
-      const rows = hide ? [] : list.map((s) => el('div', { className: 'sess' + (S.ui.open?.includes(s.id) ? ' open' : ''), title: (s.role ? `役割：${s.role}\n` : '') + `ID：${s.id}\n` + (s.note || s.cwd) + (s.inbox ? `\n預かっている連絡：${s.inbox} 件` : ''), onclick: () => api('session:openPane', s.id), ondblclick: () => rename(s) },
+      const rows = hide ? [] : list.map((s) => el('div', { className: 'sess' + (S.ui.open?.includes(s.id) ? ' open' : ''), title: (s.role ? `役割：${s.role}\n` : '') + `ID：${s.id}\n` + (s.note || s.cwd) + (s.inbox ? `\n預かっている連絡：${s.inbox} 件` : ''), onclick: () => (S.ui.view === 'office' ? openFromOffice(s.id) : api('session:openPane', s.id)), ondblclick: () => rename(s) },
         el('span', { className: 'dot ' + dotClass(s) }), el('span', { className: 'nm', textContent: (s.kind === 'shell' ? '⌨ ' : '') + s.name }),
         ...(s.inbox ? [el('span', { className: 'inbox', textContent: '📨' + s.inbox, title: `預かっている連絡：${s.inbox} 件（起動して、入力を受けられるようになると渡します）。押すと中身を見られます`, onclick: (e) => { e.stopPropagation(); openInbox(s); } })] : []),
         el('span', { className: 'acts' },
@@ -103,8 +114,12 @@ async function openFromOffice(id) {
   const patch = back === 'tabs'
     ? { view: back, active: id, ...(S.ui.split && S.ui.split.id === id ? { split: null } : {}) }
     : { view: back };
-  await api('ui:set', patch);
   await api('session:openPane', id);
+  await api('ui:set', patch);
+  focusId = id;
+  renderPanes();
+  const t = terms.get(id);
+  if (t) t.term.focus();
 }
 let dragging = false;
 function renderTabbar() {
@@ -767,7 +782,7 @@ async function init() {
   window.hub.on('audit:entry', addLog);
   document.querySelectorAll('[data-cols]').forEach((b) => b.onclick = () => api('ui:set', { cols: Number(b.dataset.cols) }));
   document.querySelectorAll('[data-view]').forEach((b) => b.onclick = () => {
-    if (b.dataset.view === 'grid' || b.dataset.view === 'tabs') prevView = b.dataset.view;
+    rememberPrevView(b.dataset.view);
     api('ui:set', { view: b.dataset.view });
   });
   document.querySelectorAll('[data-dock]').forEach((b) => b.onclick = () => api('browser:mode', b.dataset.dock));

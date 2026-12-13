@@ -1601,21 +1601,36 @@ impl Hub {
             && e.get("code").and_then(|c| c.as_i64()).map(|c| c != 0).unwrap_or(false)
     }
     /// オフィス表示用の状態（アーカイブしていない claude のセッションごと）
+    /// 重い `claude agents --json` は起動せず、状態のファイルとプロセスの一覧を 1 回ずつだけ読む。
     pub fn office_state(&self) -> Value {
         let sessions: Vec<Session> = {
             let d = self.store.data.lock();
             d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect()
         };
-        if sessions.iter().any(|s| self.ptys.is_running(&s.id)) {
-            self.refresh_status(false);
-        }
+        let running: Vec<(String, Option<u32>)> = sessions
+            .iter()
+            .filter(|s| self.ptys.is_running(&s.id))
+            .map(|s| (s.id.clone(), self.ptys.pid(&s.id)))
+            .collect();
+        let (status_map, trees_by_id) = if !running.is_empty() {
+            let root_pids: Vec<Option<u32>> = running.iter().map(|(_, p)| *p).collect();
+            let trees = crate::memory::process_trees(&root_pids);
+            let by_id: HashMap<String, Vec<u32>> = running.into_iter().zip(trees).map(|((id, _), pids)| (id, pids)).collect();
+            (self.status.read_status_files(), by_id)
+        } else {
+            (None, HashMap::new())
+        };
         let items: Vec<Value> = sessions
             .iter()
             .map(|s| {
-                let running = self.ptys.is_running(&s.id);
-                let asking = running && (self.prompt_visible(&s.id) || self.is_waiting(&s.id));
-                let slept = !running && Self::was_slept(s);
-                let crashed = !running && Self::was_crashed(s);
+                let is_running = trees_by_id.contains_key(&s.id);
+                let waiting = status_map
+                    .as_ref()
+                    .map(|m| ClaudeStatus::waiting_in(m, &s.id, trees_by_id.get(&s.id).map(Vec::as_slice).unwrap_or(&[])))
+                    .unwrap_or(false);
+                let asking = is_running && (self.prompt_visible(&s.id) || waiting);
+                let slept = !is_running && Self::was_slept(s);
+                let crashed = !is_running && Self::was_crashed(s);
                 json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed })
             })
             .collect();

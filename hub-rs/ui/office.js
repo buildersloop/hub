@@ -4,7 +4,6 @@
   const SCALE = 2;             // ドット絵の拡大倍率（1 ドット = 2 CSS px）
   const FRAME_MS = 125;        // 約 8 コマ／秒
   const OFFICE_POLL_MS = 2000; // ui:office の間隔（2 秒）
-  const BOARD_POLL_MS = 15000; // ui:board の間隔（15 秒）
   const WALK_MS = 1000;        // 居場所が変わるときの移動時間（約 1 秒）
 
   // ---- 色とハッシュの補助
@@ -265,10 +264,9 @@
   let ro = null;
   let active = false;
   let rafId = 0, lastFrame = 0, tick = 0;
-  let officeTimer = 0, boardTimer = 0;
-  let officeBusy = false, boardBusy = false;
-  let officeMap = new Map();  // id -> { asking, slept, crashed }
-  let boardDoing = new Map(); // id -> 直近の指示（1 行）
+  let officeTimer = 0;
+  let officeBusy = false;
+  let officeMap = new Map();  // id -> { asking }
   let layout = null, lastLayoutKey = '';
   let actors = new Map();     // id -> { x, y, fromX, fromY, toX, toY, t0, zone }
   let hoverId = null, hoverX = 0, hoverY = 0;
@@ -290,12 +288,11 @@
   }
   function officeFlags(s) {
     const m = officeMap.get(s.id);
-    if (m) return m;
-    // 最初の ui:office が返る前も、lastExit から仮の状態を出しておく
+    // 休止・異常終了は手元の状態からすぐ決め、ui:office からは確認待ちだけを使う
     const running = s.status === 'running';
     const le = s.lastExit;
     return {
-      asking: false,
+      asking: !!(m && m.asking),
       slept: !running && !!(le && le.reason === 'slept'),
       crashed: !running && !!(le && le.reason === 'exited' && le.code !== 0 && le.code != null),
     };
@@ -997,22 +994,29 @@
     return null;
   }
 
+  // renderer.js が取っている共同作業の一覧（lastBoard）から、そのセッションの直近の指示を取る
+  function doingOf(id) {
+    if (typeof lastBoard === 'undefined' || !lastBoard || !Array.isArray(lastBoard.sessions)) return null;
+    const x = lastBoard.sessions.find((row) => row.id === id);
+    return x ? String(x.doing || '').replace(/\s+/g, ' ').trim().slice(0, 90) : '';
+  }
+
   function renderTip(id) {
     const s = sessOf(id);
     if (!s) { tip.classList.add('hidden'); return; }
     const b = bizOf(s.businessId);
     const st = sessionState(s);
-    const doing = boardDoing.get(s.id) || '';
+    const doing = doingOf(s.id);
     const inbox = s.inbox || 0;
     tip.replaceChildren(
       el('div', { className: 'off-tn' },
-        el('span', { className: 'dot', style: `background:${b.color || '#888'}` }),
+        el('span', { className: 'dot', style: `background:${toHex(...parseHex(b.color))}` }),
         el('span', { textContent: s.name })),
       el('div', { className: 'off-tm', textContent: `役割：${roleOf(s)}` }),
       el('div', { className: 'off-tm', textContent: `事業：${b.name}` }),
       el('div', { className: 'off-tm', textContent: `状態：${stateLabelJa(s, st)}` }),
       el('div', { className: 'off-tm', style: inbox ? 'color:#f0e2b6' : '', textContent: `預かっている連絡：${inbox} 件` }),
-      el('div', { className: 'off-td', textContent: `いまの作業：${doing || '（なし）'}` }),
+      ...(doing !== null ? [el('div', { className: 'off-td', textContent: `いまの作業：${doing || '（なし）'}` })] : []),
       el('div', { className: 'off-th', textContent: 'クリックで開く' }));
     tip.classList.remove('hidden');
   }
@@ -1062,30 +1066,13 @@
       const list = await api('ui:office');
       if (!isActive() || !Array.isArray(list)) return;
       const next = new Map();
-      for (const x of list) next.set(x.id, { asking: !!x.asking, slept: !!x.slept, crashed: !!x.crashed });
+      for (const x of list) next.set(x.id, { asking: !!x.asking });
       officeMap = next;
       ensureLayout();
       if (hoverId) renderTip(hoverId);
       draw(performance.now());
     } catch { /* 次回また取る */ }
     finally { officeBusy = false; }
-  }
-
-  async function fetchBoard() {
-    if (!isActive() || boardBusy) return;
-    boardBusy = true;
-    try {
-      const b = await api('ui:board');
-      if (!isActive() || !b || !Array.isArray(b.sessions)) return;
-      const next = new Map();
-      for (const x of b.sessions) {
-        const line = String(x.doing || '').replace(/\s+/g, ' ').trim();
-        if (line) next.set(x.id, line.slice(0, 90));
-      }
-      boardDoing = next;
-      if (hoverId) renderTip(hoverId);
-    } catch { /* 次回また取る */ }
-    finally { boardBusy = false; }
   }
 
   // ---- 描画ループと開始／停止
@@ -1106,9 +1093,7 @@
     lastFrame = 0;
     rafId = requestAnimationFrame(loop);
     fetchOffice();
-    fetchBoard();
     officeTimer = setInterval(fetchOffice, OFFICE_POLL_MS);
-    boardTimer = setInterval(fetchBoard, BOARD_POLL_MS);
   }
 
   function stop() {
@@ -1116,7 +1101,6 @@
     active = false;
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (officeTimer) { clearInterval(officeTimer); officeTimer = 0; }
-    if (boardTimer) { clearInterval(boardTimer); boardTimer = 0; }
     hoverId = null;
     if (tip) tip.classList.add('hidden');
     if (canvas) canvas.classList.remove('hit');
