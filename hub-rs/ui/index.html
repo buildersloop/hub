@@ -13,7 +13,7 @@
     <div class="brand">◆ BuildersLoop Hub</div>
     <div class="grow"></div>
     <div class="grp" title="セッションの表示の仕方"><span class="lbl">表示</span>
-      <button data-view="grid">並べる</button><button data-view="tabs">タブ</button></div>
+      <button data-view="grid">並べる</button><button data-view="tabs">タブ</button><button data-view="office">🏢 オフィス</button></div>
     <div class="grp" title="並列の列数"><span class="lbl">列</span>
       <button data-cols="1">1</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button></div>
     <div class="grp" title="ブラウザの表示"><span class="lbl">ブラウザ</span>
@@ -27,7 +27,7 @@
   </header>
   <div id="body">
     <nav id="side"></nav>
-    <main id="main"><div id="tabbar" class="hidden"></div><div id="grid"></div><div id="empty">左の「＋ 新規セッション」から始めます。<br>事業ごとに、Claude Code を並列で動かせます。</div></main>
+    <main id="main"><div id="tabbar" class="hidden"></div><div id="grid"></div><div id="empty">左の「＋ 新規セッション」から始めます。<br>事業ごとに、Claude Code を並列で動かせます。</div><div id="office" class="hidden"></div></main>
     <aside id="dock">
       <div id="dockbar">
         <div id="tabs"></div>
@@ -50,5 +50,6 @@
 <script src="vendor/addon-fit.js"></script>
 <script src="shim.js"></script>
 <script src="renderer.js"></script>
+<script src="office.js"></script>
 </body>
 </html>

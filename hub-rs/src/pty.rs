@@ -10,11 +10,11 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use crate::guard::{after_last_clear, strip_ansi};
+use crate::guard::{after_last_clear, looks_like_permission_prompt, strip_ansi};
 use crate::store::Session;
 use crate::util::{now_ms, tail_utf16, transcript_path};
 
@@ -96,6 +96,10 @@ pub struct PtyRec {
     buf: Mutex<(String, u64)>,
     /// 端末の再現（いま見えている画面）
     screen: Mutex<vt100::Parser>,
+    /// 出力や画面サイズが変わるたびに増やす番号（確認画面の判定キャッシュ用）
+    output_rev: AtomicU64,
+    /// 直前の確認画面の判定結果（output_rev が同じ間は再計算を省く）
+    prompt_cache: Mutex<Option<(u64, bool)>>,
     last_output_at: AtomicI64,
     started_at: i64,
     exited: AtomicBool,
@@ -451,6 +455,8 @@ impl PtyManager {
             killer: Mutex::new(child.clone_killer()),
             buf: Mutex::new((String::new(), 0)),
             screen: Mutex::new(vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK)),
+            output_rev: AtomicU64::new(0),
+            prompt_cache: Mutex::new(None),
             last_output_at: AtomicI64::new(now_ms()),
             started_at: now_ms(),
             exited: AtomicBool::new(false),
@@ -485,6 +491,7 @@ impl PtyManager {
                         let (rows, cols) = sc.screen().size();
                         *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
                     }
+                    r2.output_rev.fetch_add(1, Ordering::SeqCst);
                     let (row, col) = sc.screen().cursor_position();
                     terminal_replies(&mut tail, &chunk[..n], row, col)
                 };
@@ -507,6 +514,7 @@ impl PtyManager {
                 if b.0.len() > BUF_MAX + BUF_MAX / 2 {
                     trim_front(&mut b.0, BUF_MAX);
                 }
+                r2.output_rev.fetch_add(1, Ordering::SeqCst);
                 let _ = tx.send(PtyEvent::Data { id: id.clone(), text, end, gen });
                 drop(b);
             }
@@ -570,7 +578,11 @@ impl PtyManager {
         if let Some(m) = r.master.lock().as_ref() {
             let _ = m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         }
-        r.screen.lock().screen_mut().set_size(rows, cols);
+        {
+            let mut sc = r.screen.lock();
+            sc.screen_mut().set_size(rows, cols);
+            r.output_rev.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// 端末の出力の控え（画面を開き直したときに描き直す）。末尾 BUF_MAX バイトと、通しのバイト数と、起動の番号。
@@ -607,9 +619,7 @@ impl PtyManager {
         self.get(id).map(|r| r.buf.lock().0.len()).unwrap_or(0)
     }
 
-    /// 画面の文字（制御を除く）。JS 版の readText と同じ作り：最後に画面を消したあとの出力を、文字に直す。
-    pub fn read_text(&self, id: &str, max_chars: usize) -> String {
-        let Some(r) = self.get(id) else { return String::new() };
+    fn read_text_rec(r: &PtyRec, max_chars: usize) -> String {
         // 鍵を持つのは、末尾を写すあいだだけ（出力を読む糸を止めない）。確認の検出に使うのは、末尾の数千字なので、末尾 128KB で足りる
         let tail = {
             let b = r.buf.lock();
@@ -637,11 +647,45 @@ impl PtyManager {
         tail_utf16(&squeezed, max_chars).to_string()
     }
 
+    fn screen_text_rec(r: &PtyRec) -> String {
+        let sc = r.screen.lock();
+        sc.screen().contents()
+    }
+
+    /// 画面の文字（制御を除く）。JS 版の readText と同じ作り：最後に画面を消したあとの出力を、文字に直す。
+    pub fn read_text(&self, id: &str, max_chars: usize) -> String {
+        let Some(r) = self.get(id) else { return String::new() };
+        Self::read_text_rec(&r, max_chars)
+    }
+
     /// いま見えている画面（端末の再現）。確認の画面の検出に、read_text と合わせて使う。
     pub fn screen_text(&self, id: &str) -> String {
         let Some(r) = self.get(id) else { return String::new() };
-        let sc = r.screen.lock();
-        sc.screen().contents()
+        Self::screen_text_rec(&r)
+    }
+
+    /// 確認の画面が見えているか（**見るだけの画面〔オフィス〕用**）：出力や画面サイズが変わっていない間は前回の結果を返す。
+    /// 控えは、出力の書き足しと番号の進みの間に古い結果を返しうるので、**入力の安全の検査には使わない**（`Hub::prompt_visible` は毎回見る）。
+    pub fn prompt_visible_cached(&self, id: &str) -> bool {
+        self.prompt_visible_with(id, looks_like_permission_prompt)
+    }
+
+    fn prompt_visible_with<F>(&self, id: &str, check: F) -> bool
+    where
+        F: Fn(&str) -> bool,
+    {
+        let Some(r) = self.get(id) else { return false };
+        let rev = r.output_rev.load(Ordering::SeqCst);
+        if let Some((cached_rev, val)) = *r.prompt_cache.lock() {
+            if cached_rev == rev {
+                return val;
+            }
+        }
+        let val = check(&Self::read_text_rec(&r, 2500)) || check(&Self::screen_text_rec(&r));
+        if r.output_rev.load(Ordering::SeqCst) == rev {
+            *r.prompt_cache.lock() = Some((rev, val));
+        }
+        val
     }
 
     pub fn last_output_at(&self, id: &str) -> i64 {
@@ -855,5 +899,90 @@ mod tests {
         let mut s = "ああああ".to_string();
         trim_front(&mut s, 5);
         assert_eq!(s, "あ");
+    }
+
+    #[derive(Debug)]
+    struct DummyKiller;
+    impl ChildKiller for DummyKiller {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(DummyKiller)
+        }
+    }
+
+    fn make_test_rec(gen: u64, initial: &str) -> Arc<PtyRec> {
+        let mut parser = vt100::Parser::new(24, 80, 0);
+        parser.process(initial.as_bytes());
+        Arc::new(PtyRec {
+            writer: Mutex::new(Box::new(std::io::sink())),
+            master: Mutex::new(None),
+            killer: Mutex::new(Box::new(DummyKiller)),
+            buf: Mutex::new((initial.to_string(), initial.len() as u64)),
+            screen: Mutex::new(parser),
+            output_rev: AtomicU64::new(0),
+            prompt_cache: Mutex::new(None),
+            last_output_at: AtomicI64::new(0),
+            started_at: 0,
+            exited: AtomicBool::new(false),
+            pid: None,
+            claude: true,
+            gen,
+            input: Mutex::new(None),
+            #[cfg(windows)]
+            job: None,
+        })
+    }
+
+    #[test]
+    fn prompt_visible_caches_until_output_or_gen_changes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let m = PtyManager::new(tx);
+        let rec = make_test_rec(1, "作業中...\n");
+        m.map.write().insert("s1".into(), rec.clone());
+
+        let calls = AtomicUsize::new(0);
+        let check = |s: &str| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            looks_like_permission_prompt(s)
+        };
+
+        // 出力が変わらない間はキャッシュが効き、再計算しない
+        assert!(!m.prompt_visible_with("s1", check));
+        let first_calls = calls.load(Ordering::SeqCst);
+        assert!(first_calls >= 1);
+        assert!(!m.prompt_visible_with("s1", check));
+        assert_eq!(calls.load(Ordering::SeqCst), first_calls);
+
+        // 確認画面が出力されたら再計算して true を返す
+        {
+            let msg = "Do you want to proceed? (y/n)\n";
+            let mut sc = rec.screen.lock();
+            sc.process(msg.as_bytes());
+            rec.output_rev.fetch_add(1, Ordering::SeqCst);
+            let mut b = rec.buf.lock();
+            b.0.push_str(msg);
+            b.1 += msg.len() as u64;
+            rec.output_rev.fetch_add(1, Ordering::SeqCst);
+        }
+        assert!(m.prompt_visible_with("s1", check));
+        let second_calls = calls.load(Ordering::SeqCst);
+        assert!(second_calls > first_calls);
+        assert!(m.prompt_visible_with("s1", check));
+        assert_eq!(calls.load(Ordering::SeqCst), second_calls);
+
+        // リサイズ時はキャッシュが失効して再計算される
+        m.resize("s1", 100, 30);
+        assert!(m.prompt_visible_with("s1", check));
+        let third_calls = calls.load(Ordering::SeqCst);
+        assert!(third_calls > second_calls);
+
+        // 再起動（新しい世代）ではキャッシュが引き継がれない
+        m.map.write().insert("s1".into(), make_test_rec(2, "再起動しました\n"));
+        assert!(!m.prompt_visible_with("s1", check));
+        assert!(calls.load(Ordering::SeqCst) > third_calls);
     }
 }
