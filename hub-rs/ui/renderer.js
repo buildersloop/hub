@@ -1089,7 +1089,7 @@ function deptLaunchTable(c) {
     p.selects.forEach((sel) => sel.addEventListener('change', () => {
       if (sel.value === '__other') return;
       const L = p.get();
-      if (sel === p.selects[2] && (L.mode === 'auto' || L.mode === 'acceptEdits') && !confirm(`${deptName(d)}の既定の mode を ${L.mode} にします。この部門のセッションは、${L.mode === 'auto' ? 'AI の判断で、確認を減らして' : 'ファイルの編集を、確認なしで'}動きます。\n\n送信元（from）は名乗りなので、ほかの AI も、この部門に仕事を頼めます。効くのは、人が作った・人が部門を付けたセッションだけです（AI が部門を付けたセッションには、plan だけ）。よいですか？`)) { sel.value = ((c.deptLaunch || {})[d] || {}).mode || ''; return; }
+      if (sel === p.selects[2] && (L.mode === 'auto' || L.mode === 'acceptEdits') && !confirm(`${deptName(d)}の既定の mode を ${L.mode} にします。この部門のセッションは、${L.mode === 'auto' ? 'AI の判断で、確認を減らして' : 'ファイルの編集を、確認なしで'}動きます。\n\nこの部門は、社長など、ほかの AI からの依頼（Hub が送り主を確かめたもの）でも動きます。効くのは、人が作った・人が部門を付けたセッションだけです（AI が部門を付けたセッションには、plan だけ）。よいですか？`)) { sel.value = ((c.deptLaunch || {})[d] || {}).mode || ''; return; }
       coDo('company:setDeptLaunch', [c.id, d, L], `${deptName(d)}の既定を保存しました（次の起動・再開から効きます）`);
     }));
     return el('tr', {}, el('td', { textContent: deptName(d) }), el('td', {}, p.row));
