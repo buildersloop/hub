@@ -543,10 +543,15 @@ impl Hub {
         t
     }
 
-    /// 起動できた：合言葉を起動の番号に結びつけ、同じセッションのほかの合言葉（前のプロセス・取り残された起動の途中のもの）を消す
+    /// 起動できた：合言葉を起動の番号に結びつけ、同じセッションのほかの合言葉（前のプロセス・取り残された起動の途中のもの）を消す。
+    /// もっと新しい番号に結びついた合言葉があれば（すぐ終わって、起動し直したあと）、自分のほうを消す
     pub fn bind_caller_token(&self, token: &str, gen: u64) {
         let mut m = self.caller_tokens.lock();
         let Some(id) = m.get(token).map(|(id, _)| id.clone()) else { return };
+        if m.iter().any(|(t, (sid, g))| t != token && *sid == id && g.map(|x| x > gen).unwrap_or(false)) {
+            m.remove(token);
+            return;
+        }
         m.retain(|t, (sid, _)| t == token || *sid != id);
         if let Some(v) = m.get_mut(token) {
             v.1 = Some(gen);
@@ -574,14 +579,17 @@ impl Hub {
         let global = self.store.data.lock().settings.token.clone();
         let mut keys: Vec<String> = self.caller_tokens.lock().keys().cloned().collect();
         keys.push(global);
+        let keys: Vec<String> = keys.into_iter().filter(|t| t.len() >= 16 && t.is_ascii()).collect();
         let mut out = s.to_string();
-        for t in keys.iter().filter(|t| t.len() >= 16 && t.is_ascii()) {
+        for t in &keys {
             if out.contains(t.as_str()) {
                 out = out.replace(t.as_str(), "＊＊（合言葉・伏せ字）＊＊");
             }
-            // 空白・改行をはさんで折り返された合言葉：空白を除いた並びで探し、もとの文字を伏せる
-            out = Self::mask_across_spaces(&out, t);
-            // 枠の線などをはさんだときの備え：16 文字の窓を 8 文字ずつずらして伏せる（残るのは、両端の 16 文字未満のかけらだけ）
+        }
+        // 空白・改行・枠の線をはさんで折り返された合言葉：それらを除いた並びで探し、もとの文字を伏せる（並びは 1 回だけ作る）
+        out = Self::mask_across_spaces(&out, &keys);
+        for t in &keys {
+            // そのほかの文字をはさんだときの備え：16 文字の窓を 8 文字ずつずらして伏せる（残るのは、両端の 16 文字未満のかけらだけ）
             let mut i = 0;
             while i + 16 <= t.len() {
                 let part = &t[i..i + 16];
@@ -594,27 +602,29 @@ impl Hub {
         out
     }
 
-    /// 空白・改行を除いた並びの中で t を探し、見つかった文字（もとの文の位置）を「＊」にする
-    fn mask_across_spaces(s: &str, t: &str) -> String {
-        let chars: Vec<char> = s.chars().collect();
-        let idx: Vec<usize> = chars.iter().enumerate().filter(|(_, c)| !c.is_whitespace()).map(|(i, _)| i).collect();
-        let compact: String = idx.iter().map(|&i| chars[i]).collect();
-        if !compact.contains(t) {
-            return s.to_string();
+    /// 空白・改行・枠の線（U+2500〜257F）を除いた並びの中で、合言葉を探し、見つかった文字（もとの文の位置）を「＊」にする
+    fn mask_across_spaces(s: &str, keys: &[String]) -> String {
+        let skip = |c: char| c.is_whitespace() || ('\u{2500}'..='\u{257F}').contains(&c);
+        if !s.chars().any(skip) {
+            return s.to_string(); // はさむ文字が無ければ、まとめての置き換えで足りている
         }
-        let cc: Vec<char> = compact.chars().collect();
-        let tc: Vec<char> = t.chars().collect();
-        let mut mask = vec![false; chars.len()];
-        let mut k = 0;
-        while k + tc.len() <= cc.len() {
-            if cc[k..k + tc.len()] == tc[..] {
-                for j in k..k + tc.len() {
+        let chars: Vec<char> = s.chars().collect();
+        let idx: Vec<usize> = chars.iter().enumerate().filter(|(_, c)| !skip(**c)).map(|(i, _)| i).collect();
+        let compact: String = idx.iter().map(|&i| chars[i]).collect();
+        let mut mask: Vec<bool> = Vec::new();
+        for t in keys {
+            for (b, _) in compact.match_indices(t.as_str()) {
+                if mask.is_empty() {
+                    mask = vec![false; chars.len()];
+                }
+                let k = compact[..b].chars().count();
+                for j in k..k + t.chars().count() {
                     mask[idx[j]] = true;
                 }
-                k += tc.len();
-            } else {
-                k += 1;
             }
+        }
+        if mask.is_empty() {
+            return s.to_string();
         }
         chars.iter().enumerate().map(|(i, c)| if mask[i] { '＊' } else { *c }).collect()
     }

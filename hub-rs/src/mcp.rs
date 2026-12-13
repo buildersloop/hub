@@ -74,16 +74,27 @@ fn req<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
     sv(a, k).ok_or_else(|| anyhow!("{k} が必要です"))
 }
 
+/// f が、呼び出し元 c 自身を指しているか（ID・ID の頭〔6 文字以上〕・名前・役割。書き方の違いは同じとみなす）。
+/// 宛先の探し方（resolve_ref）は、呼び出し元を候補から外すので、自分を指す名乗りは、先にここで見る
+fn is_self_ref(hub: &Arc<Hub>, c: &str, f: &str) -> bool {
+    let f = f.trim();
+    if f == c || (f.chars().count() >= 6 && c.starts_with(f)) {
+        return true;
+    }
+    let d = hub.store.data.lock();
+    let Some(me) = d.sessions.iter().find(|s| s.id == c) else { return false };
+    let k = Hub::name_key(f);
+    !k.is_empty() && (Hub::name_key(&me.name) == k || me.role.as_deref().map(Hub::name_key).as_deref() == Some(k.as_str()))
+}
+
 /// 送り主（自分）を決める。Hub が起動したセッション（セッションごとの合言葉）からの呼び出しなら、その呼び出し元（確かめた送り主）。
 /// 名乗り（from・owner など）が呼び出し元と違えば、断る。共通の合言葉（Hub の外の claude・試験の道具など）なら、名乗りのまま（確かめられない）。
 fn sender_of(hub: &Arc<Hub>, caller: Option<&str>, given: Option<&str>, what: &str) -> Result<(Option<String>, bool)> {
     let given = given.map(str::trim).filter(|f| !f.is_empty());
     let Some(c) = caller else { return Ok((given.map(String::from), false)) };
     if let Some(f) = given {
-        // 自分の ID・自分の名前なら通す（名前の解決は、同じ事業の自分以外を先に探すため、先に自分の名前と比べる）
-        let own_name = hub.resolve_ref(c, None).ok().map(|s| s.name);
-        let same = f == c || own_name.as_deref() == Some(f) || hub.resolve_ref(f, Some(c)).map(|s| s.id == c).unwrap_or(false);
-        if !same {
+        // 自分の ID・ID の頭・名前・役割なら通す
+        if !is_self_ref(hub, c, f) {
             bail!("{what}（{}）が、呼び出し元のセッションと違います。{what} は、自分のセッション ID（環境変数 BL_HUB_SESSION）にするか、省いてください（Hub が呼び出し元を確かめて付けます）", crate::util::clean_label(f, 60));
         }
     }
@@ -174,7 +185,10 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 Some(x) => x.to_string(),
                 None => caller.map(String::from).ok_or_else(|| anyhow!("id が必要です（自分のセッション ID：環境変数 BL_HUB_SESSION）"))?,
             };
-            let s = hub.resolve_ref(&id, caller)?;
+            let s = match caller {
+                Some(c) if is_self_ref(hub, c, &id) => hub.resolve_ref(c, None)?,
+                _ => hub.resolve_ref(&id, caller)?,
+            };
             let peers: Vec<Value> = hub.directory(Some(&s.id), false).into_iter().filter(|x| x["self"] != json!(true)).collect();
             let bname = hub.store.data.lock().businesses.iter().find(|b| b.id == s.business_id).map(|b| b.name.clone());
             let role = s.role.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| s.name.clone());
@@ -689,9 +703,24 @@ mod tests {
                 assert!(!m.contains(&t[w..w + 16]), "cut={cut} w={w}: {m}");
             }
         }
-        let r = call_tool(&hub, "session_read", &json!({ "id": format!("x{t}") }), None);
+        // 呼び出し元が、自分の名前・役割・ID の頭で whoami・from を書いても、自分になる（ほかの事業の同じ名前に取られない）
+        let my_name = hub.store.data.lock().sessions.iter().find(|s| s.id == a).unwrap().name.clone();
+        hub.business_upsert("other-biz", Some("別の事業"), None, None, None, By::Human).unwrap();
+        hub.create_session(CreateArgs { business_id: "other-biz".into(), name: Some(my_name.clone()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap();
+        for f in [my_name.as_str(), &a[..8]] {
+            let w = call_tool(&hub, "whoami", &json!({ "id": f }), Some(&a));
+            assert!(w.to_string().contains(&a) && w.to_string().contains("\\\"verified\\\": true"), "{f}: {w}");
+            assert!(sender_of(&hub, Some(&a), Some(f), "from").is_ok(), "{f}");
+        }
+        // 起動し直したあと、古い起動の結びつけが遅れて来ても、新しい合言葉を消さない
+        let t2 = hub.issue_caller_token(&a);
+        let t3 = hub.issue_caller_token(&a);
+        hub.bind_caller_token(&t3, 1_000_002);
+        hub.bind_caller_token(&t2, 1_000_001);
+        assert!(hub.caller_of_token(&t3).is_some() && hub.caller_of_token(&t2).is_none());
+        let r = call_tool(&hub, "session_read", &json!({ "id": format!("x{t3}") }), None);
         assert_eq!(r["isError"], json!(true));
-        assert!(!r.to_string().contains(&t[..16]), "{r}");
+        assert!(!r.to_string().contains(&t3[..16]), "{r}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

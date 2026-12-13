@@ -536,9 +536,9 @@ impl Hub {
                 res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id }));
                 continue;
             }
-            // AI が動かす・AI が作ったプロファイルでは、名前を、ほかのセッション（すべての事業・片付けたもの）の名前・役割と重ねない（名前で宛てた連絡を横取りさせない）。
+            // AI が作ったプロファイル（人が作ったものは、人が付けた名前なので確かめない）では、名前を、ほかのセッション（すべての事業・片付けたもの）の名前・役割と重ねない（名前で宛てた連絡を横取りさせない）。
             // 登録したあとに名前が重なることもあるので、動かすときに確かめる
-            if by == By::Agent || !human_made {
+            if !human_made {
                 if let Err(e) = Hub::assert_agent_label_free(&self.store.data.lock(), Some(&clean_label(&it_name, 80)), None, None) {
                     res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") }));
                     continue;
