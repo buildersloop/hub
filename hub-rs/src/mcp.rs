@@ -91,6 +91,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
                 cwd: sv(a, "cwd").map(String::from),
                 prompt: sv(a, "prompt").map(String::from),
                 from: sv(a, "from").map(String::from),
+                dept: sv(a, "dept").map(String::from),
                 ..Default::default()
             },
             By::Agent,
@@ -112,7 +113,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             let to = hub.resolve_ref(req(a, "id")?, sv(a, "from"))?;
             let body = sv(a, "text").unwrap_or("");
             hub.refresh_status(true); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
-            let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag(sv(a, "from")), body) };
+            let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag(sv(a, "from")), Hub::agent_text(body)) };
             let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body), sv(a, "from"))?;
             if r.get("queued") == Some(&json!(true)) {
                 let n = r["count"].as_u64().unwrap_or(0);
@@ -132,7 +133,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             let peers: Vec<Value> = hub.directory(Some(&s.id), false).into_iter().filter(|x| x["self"] != json!(true)).collect();
             let bname = hub.store.data.lock().businesses.iter().find(|b| b.id == s.business_id).map(|b| b.name.clone());
             let role = s.role.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| s.name.clone());
-            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "business": bname }, "peers": peers }))
+            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "dept": hub.dept_label(&s), "business": bname, "businessId": s.business_id }, "peers": peers }))
         }
         "directory" => {
             let me = match sv(a, "me") {
@@ -172,7 +173,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             text("停止しました")
         }
         "session_rename" => {
-            hub.rename_session(req(a, "id")?, req(a, "name")?)?;
+            hub.rename_session(req(a, "id")?, req(a, "name")?, By::Agent)?;
             text("変更しました")
         }
         "session_note" => {
@@ -194,6 +195,12 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         "business_note" => {
             hub.set_business_note(req(a, "business")?, req(a, "note")?)?;
             text("保存しました")
+        }
+        // ---- 経営（全体・戦略部門と、事業ごとの管理）。**読むだけ**。目標の編集・承認・却下・停止・仕組みの導入・全体の指定は、人が画面（🏢 経営）で行う。
+        "company_overview" => text(hub.company_overview(false)),
+        "company_get" => {
+            let reports = a.get("reports").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(1);
+            text(hub.company_get(req(a, "business")?, reports, false)?)
         }
         "ui_layout" => {
             let cols = a.get("cols").and_then(|v| v.as_u64()).filter(|n| (1..=4).contains(n)).ok_or_else(|| anyhow!("cols は 1〜4"))?;
@@ -218,8 +225,8 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
         "profile_run" => text(hub.profile_run(req(a, "name")?, By::Agent)?),
         "settings_get" => text(hub.settings_get()),
         "settings_set" => text(hub.settings_set(&a.as_object().cloned().unwrap_or_default())?),
-        "business_archive" => text(hub.business_archive(req(a, "id")?, a.get("archived").and_then(|v| v.as_bool()).unwrap_or(true))?),
-        "dir_upsert" => text(hub.dir_upsert(req(a, "business")?, req(a, "label")?, req(a, "path")?)?),
+        "business_archive" => text(hub.business_archive(req(a, "id")?, a.get("archived").and_then(|v| v.as_bool()).unwrap_or(true), By::Agent)?),
+        "dir_upsert" => text(hub.dir_upsert(req(a, "business")?, req(a, "label")?, req(a, "path")?, By::Agent)?),
         "dir_delete" => text(hub.dir_delete(req(a, "business")?, req(a, "label")?)?),
         "dir_tree" => {
             let depth = a.get("depth").and_then(|v| v.as_u64()).map(|n| n.min(4) as usize).unwrap_or(2);
@@ -421,11 +428,57 @@ mod tests {
 
     #[test]
     fn tool_definitions_match_v8() {
-        assert_eq!(TOOLS.len(), 54);
+        assert_eq!(TOOLS.len(), 56);
         // MCP に、CLAUDE.md を直接書き換えるツール・安全に関わる設定を変えるツール・接続（秘密の値）を扱うツールを足さない（不変条件 2・3・8）
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
             assert!(!["claudemd_set", "claudemd_apply", "settings_org_rules", "mcp_conn_upsert", "mcp_conn_list"].contains(&n), "{n}");
+        }
+        // 経営のツールは読むだけ（company_overview・company_get）で、書き込みのツールは足さない（不変条件 16）
+        let mut co_tools: Vec<&str> = TOOLS
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|n| n.starts_with("company_"))
+            .collect();
+        co_tools.sort();
+        assert_eq!(co_tools, vec!["company_get", "company_overview"]);
+        // session_create は、AI が付けられる部門（AGENT_DEPTS）だけを受け、モデル・effort・mode は受け取らない（不変条件 3・16）
+        let cs = TOOLS.iter().find(|t| t["name"] == json!("session_create")).unwrap();
+        let cs_props = cs["inputSchema"]["properties"].as_object().unwrap();
+        let dept_enum: Vec<&str> = cs_props["dept"]["enum"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert_eq!(dept_enum, crate::company::AGENT_DEPTS);
+        for forbidden in ["model", "mode", "effort"] {
+            assert!(!cs_props.contains_key(forbidden), "session_create に {forbidden} を足さない");
+        }
+        // mcp.rs 自体に、経営の書き込み・起動設定の変更・計画の代理承認の呼び出しが無い（不変条件 1・3・16）
+        let mcp_src = include_str!("mcp.rs");
+        let code = mcp_src.split("#[cfg(test)]").next().unwrap();
+        for bad in [
+            "company_set_goals",
+            "company_acknowledge_goals",
+            "company_decide",
+            "company_acknowledge",
+            "company_add_task",
+            "company_set_stop",
+            "company_set_global_stop",
+            "company_install",
+            "company_set_hq",
+            "company_report",
+            "company_open_target",
+            "start_lead",
+            "create_depts",
+            "set_dept",
+            "stop_sessions_of",
+            "set_session_launch",
+            "set_dept_launch",
+            "launch_info",
+            "plans_for_ui",
+            "pending_plans",
+            "answer_plan",
+            "company_overview(true)",
+            "reports, true)",
+        ] {
+            assert!(!code.contains(bad), "mcp.rs に {bad} を呼ばない");
         }
         let set = TOOLS.iter().find(|t| t["name"] == json!("settings_set")).unwrap();
         let props: Vec<&String> = set["inputSchema"]["properties"].as_object().unwrap().keys().collect();

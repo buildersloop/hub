@@ -16,7 +16,7 @@ pub struct UiInfo {
 /// チャンネルの許可リスト（JS 版の preload.js と同じ頭＋V9 の会話の記録）
 pub fn allowed(ch: &str) -> bool {
     let head = ch.split([':', '.']).next().unwrap_or("");
-    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings", "chatlog"].contains(&head)
+    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings", "chatlog", "company"].contains(&head)
 }
 
 fn s(a: &[Value], i: usize) -> Result<String> {
@@ -89,6 +89,7 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
                 args: o.get("args").and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()),
                 no_preamble: o.get("noPreamble").and_then(|v| v.as_bool()).unwrap_or(false),
                 preset: str_field(&o, "preset"),
+                dept: str_field(&o, "dept"),
                 ..Default::default()
             };
             hub.create_session(args, By::Human)?
@@ -99,7 +100,7 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             Value::Null
         }
         "session:rename" => {
-            hub.rename_session(&s(a, 0)?, &opt_s(a, 1))?;
+            hub.rename_session(&s(a, 0)?, &opt_s(a, 1), By::Human)?;
             Value::Null
         }
         "session:role" => {
@@ -156,8 +157,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
                 By::Human,
             )?
         }
-        "business:archive" => hub.business_archive(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(true))?,
-        "business:dirUpsert" => hub.dir_upsert(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2))?,
+        "business:archive" => hub.business_archive(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(true), By::Human)?,
+        "business:dirUpsert" => hub.dir_upsert(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2), By::Human)?,
         "business:dirDelete" => hub.dir_delete(&s(a, 0)?, &opt_s(a, 1))?,
         // 登録したフォルダに引き直し、フォルダのときだけ開く
         "business:dirOpen" => {
@@ -308,6 +309,37 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             let _ = std::fs::create_dir_all(dir);
             json!(platform::open_folder(&dir.to_string_lossy()))
         }
+        // ---- 経営（全体・戦略部門と、事業ごとの管理）。目標・承認・却下・停止・仕組みの導入・全体の指定・部門の割り当て・社長の起動は、人（画面）だけ。MCP は読むだけ（不変条件 16）。
+        "company:overview" => hub.company_overview(true),
+        "company:badge" => hub.company_badge(),
+        "company:get" => hub.company_get(&s(a, 0)?, 1, true)?,
+        "company:report" => json!(hub.company_report(&s(a, 0)?, &opt_s(a, 1))?),
+        "company:setGoals" => hub.company_set_goals(&s(a, 0)?, &opt_s(a, 1), a.get(2).and_then(|v| v.as_str()))?,
+        "company:ackGoals" => hub.company_acknowledge_goals(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
+        "company:approve" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), true)?,
+        "company:reject" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), false)?,
+        "company:acknowledge" => hub.company_acknowledge(&s(a, 0)?, &opt_s(a, 1))?,
+        "company:addTask" => {
+            let o = obj(a, 1);
+            hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?
+        }
+        "company:setStop" => hub.company_set_stop(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(false), a.get(2).and_then(|v| v.as_bool()).unwrap_or(false))?,
+        "company:setGlobalStop" => hub.company_set_global_stop(a.first().and_then(|v| v.as_bool()).unwrap_or(false), a.get(1).and_then(|v| v.as_bool()).unwrap_or(false)),
+        "company:install" => hub.company_install(&s(a, 0)?)?,
+        "company:setHq" => {
+            let r = hub.company_set_hq(&opt_s(a, 0), a.get(1).and_then(|v| v.as_str()))?;
+            hub.emit_ui();
+            r
+        }
+        "company:startLead" => hub.start_lead(&s(a, 0)?)?,
+        "company:createDepts" => hub.create_depts(&s(a, 0)?, None)?,
+        "company:openDir" => json!(platform::open_folder(&hub.company_open_target(&s(a, 0)?)?)),
+        "session:dept" => hub.set_dept(&s(a, 0)?, &opt_s(a, 1))?,
+        // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。
+        "session:launchGet" => hub.launch_info(&s(a, 0)?)?,
+        "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
+        "company:setDeptLaunch" => hub.set_dept_launch(&s(a, 0)?, &opt_s(a, 1), &obj(a, 2))?,
+        "company:plans" => hub.plans_for_ui(a.first().and_then(|v| v.as_str()).filter(|x| !x.is_empty())),
         _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
     })
 }
@@ -322,6 +354,10 @@ mod tests {
         assert!(allowed("pty:write"));
         assert!(allowed("chatlog:info"));
         assert!(allowed("chatlog:read"));
+        assert!(allowed("company:overview"));
+        assert!(allowed("company:approve"));
+        assert!(allowed("session:dept"));
+        assert!(allowed("session:launchGet"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
         assert!(!allowed("evil:x"));

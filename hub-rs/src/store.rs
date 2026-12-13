@@ -5,6 +5,7 @@ use parking_lot::{Condvar, Mutex};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -127,6 +128,121 @@ fn d_kind() -> String {
     "claude".into()
 }
 
+/// 起動の設定（モデル・effort・mode）。人が画面で決める（セッションごと・事業の部門ごと）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub mode: Option<String>,
+}
+impl LaunchConfig {
+    pub fn is_empty(&self) -> bool {
+        self.model.as_deref().unwrap_or("").is_empty()
+            && self.effort.as_deref().unwrap_or("").is_empty()
+            && self.mode.as_deref().unwrap_or("").is_empty()
+    }
+}
+
+/// 承認の記録の 1 行（hub.json の companyLedger）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyLedgerEntry {
+    pub business: String,
+    pub key: String,
+    pub action: String,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+}
+
+/// 目標（GOALS.md）を人が画面で保存・確認した記録（hub.json の companyGoals）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyGoalRec {
+    pub hash: String,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+}
+
+/// 緊急停止の記録（hub.json の companyStops・companyGlobalStop）
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanyStopRec {
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+}
+
+fn parse_ms_val(v: Option<&Value>) -> i64 {
+    v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64))).unwrap_or(0)
+}
+fn parse_launch_val(v: &Value) -> Option<LaunchConfig> {
+    let Value::Object(obj) = v else { return None };
+    let get_s = |k: &str| obj.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(String::from);
+    let cfg = LaunchConfig { model: get_s("model"), effort: get_s("effort"), mode: get_s("mode") };
+    if cfg.is_empty() { None } else { Some(cfg) }
+}
+fn lenient_launch_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LaunchConfig>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(parse_launch_val(&v))
+}
+fn lenient_dept_launch<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, LaunchConfig>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Object(map) = v else { return Ok(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for (k, val) in map {
+        if let Some(cfg) = parse_launch_val(&val) {
+            out.insert(k, cfg);
+        }
+    }
+    Ok(out)
+}
+fn lenient_company_ledger<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<CompanyLedgerEntry>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items
+        .into_iter()
+        .filter_map(|x| {
+            let Value::Object(obj) = x else { return None };
+            let business = obj.get("business")?.as_str()?.to_string();
+            let key = obj.get("key")?.as_str()?.to_string();
+            let action = obj.get("action")?.as_str()?.to_string();
+            Some(CompanyLedgerEntry { business, key, action, at: parse_ms_val(obj.get("at")) })
+        })
+        .collect())
+}
+fn lenient_company_goals<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, CompanyGoalRec>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Object(map) = v else { return Ok(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for (k, val) in map {
+        if let Value::Object(obj) = val {
+            if let Some(hash) = obj.get("hash").and_then(|h| h.as_str()) {
+                out.insert(k, CompanyGoalRec { hash: hash.to_string(), at: parse_ms_val(obj.get("at")) });
+            }
+        }
+    }
+    Ok(out)
+}
+fn lenient_company_stops<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, CompanyStopRec>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Object(map) = v else { return Ok(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for (k, val) in map {
+        if let Value::Object(obj) = val {
+            out.insert(k, CompanyStopRec { at: parse_ms_val(obj.get("at")) });
+        }
+    }
+    Ok(out)
+}
+fn lenient_stop_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CompanyStopRec>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Object(obj) = v else { return Ok(None) };
+    Ok(Some(CompanyStopRec { at: parse_ms_val(obj.get("at")) }))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Data {
@@ -144,6 +260,18 @@ pub struct Data {
     pub profiles: Vec<Value>,
     #[serde(default, deserialize_with = "lenient")]
     pub claude_pending: Vec<Value>,
+    /// 経営：人が画面で承認した行の記録（V8 と同じ形）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_company_ledger")]
+    pub company_ledger: Vec<CompanyLedgerEntry>,
+    /// 経営：人が画面で保存・確認した目標のハッシュ（V8 と同じ形）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_goals")]
+    pub company_goals: BTreeMap<String, CompanyGoalRec>,
+    /// 経営：事業ごとの緊急停止（V8 と同じ形）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_stops")]
+    pub company_stops: BTreeMap<String, CompanyStopRec>,
+    /// 経営：全体の緊急停止（V8 と同じ形）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_stop_opt")]
+    pub company_global_stop: Option<CompanyStopRec>,
     /// まだ Rust 版で扱っていない項目（mcpConnections・mcpSecrets など）も、消さずに残す
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -188,6 +316,9 @@ pub struct Settings {
     /// 会話の記録を残すか（false のときだけ残さない。既定は残す）。人が画面で決める
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub chat_log: Option<bool>,
+    /// 経営：全体・戦略の事業の id。人が画面で決める
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub hq_business: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -238,6 +369,15 @@ pub struct Session {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub role: Option<String>,
+    /// 経営：部門（hq／lead／dev／qa／security／marketing）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub dept: String,
+    /// 経営：部門を付けた人（human／agent）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub dept_by: String,
+    /// 起動の設定（モデル・effort・mode）。人が画面で決める
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_launch_opt")]
+    pub launch: Option<LaunchConfig>,
     #[serde(default, deserialize_with = "lenient")]
     pub note: String,
     #[serde(default, deserialize_with = "lenient")]
@@ -289,6 +429,9 @@ pub struct Business {
     pub links: Vec<Value>,
     #[serde(default, deserialize_with = "lenient_objects")]
     pub presets: Vec<Value>,
+    /// 経営：部門ごとの起動の設定の既定。人が画面で決める
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_dept_launch")]
+    pub dept_launch: BTreeMap<String, LaunchConfig>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -739,5 +882,74 @@ mod tests {
     fn civil_dates() {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(20419), (2025, 11, 27));
+    }
+
+    #[test]
+    fn company_fields_roundtrip_and_malformed_values_are_dropped() {
+        let d = tmpdir("co-store");
+        let f = d.join("hub.json");
+        std::fs::write(
+            &f,
+            r##"{
+              "settings": { "hqBusiness": "hq", "orgRules": "" },
+              "businesses": [
+                { "id": "hq", "name": "本社", "cwd": "C:\\w\\hq", "deptLaunch": { "hq": { "model": "opus", "effort": "high", "mode": "plan" }, "bad": 123 } },
+                { "id": "a", "name": "A", "cwd": "C:\\w\\a", "deptLaunch": "broken" }
+              ],
+              "sessions": [
+                { "id": "s1", "businessId": "hq", "kind": "claude", "name": "全体", "cwd": "C:\\w\\hq", "dept": "hq", "deptBy": "human", "launch": { "model": "sonnet", "mode": "plan" } },
+                { "id": "s2", "businessId": "a", "kind": "claude", "name": "壊", "cwd": "C:\\w\\a", "dept": 5, "deptBy": null, "launch": "bad" }
+              ],
+              "companyLedger": [
+                { "business": "a", "key": "k1", "action": "approved", "at": 1000 },
+                null,
+                { "business": "a", "key": 123 }
+              ],
+              "companyGoals": {
+                "a": { "hash": "abc", "at": 2000 },
+                "bad": "nope"
+              },
+              "companyStops": {
+                "a": { "at": 3000 },
+                "bad": "nope"
+              },
+              "companyGlobalStop": { "at": 4000 }
+            }"##,
+        )
+        .unwrap();
+        let (s, info) = Store::open(f.clone(), Some(d.clone())).unwrap();
+        assert!(!info.fresh && info.broken.is_none());
+        assert!(info.repaired.is_some(), "形の違う項目があったので控えを残す");
+        {
+            let data = s.data.lock();
+            assert_eq!(data.settings.hq_business, "hq");
+            assert_eq!(data.businesses[0].dept_launch.get("hq").and_then(|l| l.model.as_deref()), Some("opus"));
+            assert!(!data.businesses[0].dept_launch.contains_key("bad"));
+            assert!(data.businesses[1].dept_launch.is_empty());
+            assert_eq!(data.sessions[0].dept, "hq");
+            assert_eq!(data.sessions[0].dept_by, "human");
+            assert_eq!(data.sessions[0].launch.as_ref().and_then(|l| l.mode.as_deref()), Some("plan"));
+            assert_eq!(data.sessions[1].dept, "");
+            assert!(data.sessions[1].launch.is_none());
+            assert_eq!(data.company_ledger.len(), 1);
+            assert_eq!(data.company_ledger[0].key, "k1");
+            assert_eq!(data.company_goals.len(), 1);
+            assert_eq!(data.company_goals["a"].hash, "abc");
+            assert_eq!(data.company_stops.len(), 1);
+            assert_eq!(data.company_stops["a"].at, 3000);
+            assert_eq!(data.company_global_stop.as_ref().map(|x| x.at), Some(4000));
+        }
+        s.save_now().unwrap();
+        let back: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert_eq!(back["settings"]["hqBusiness"], "hq");
+        assert_eq!(back["companyLedger"][0]["action"], "approved");
+        assert_eq!(back["companyGoals"]["a"]["hash"], "abc");
+        assert_eq!(back["companyStops"]["a"]["at"], 3000);
+        assert_eq!(back["companyGlobalStop"]["at"], 4000);
+        assert_eq!(back["sessions"][0]["dept"], "hq");
+        assert_eq!(back["sessions"][0]["deptBy"], "human");
+        assert_eq!(back["sessions"][0]["launch"]["model"], "sonnet");
+        assert_eq!(back["businesses"][0]["deptLaunch"]["hq"]["mode"], "plan");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
