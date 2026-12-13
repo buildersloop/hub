@@ -880,7 +880,8 @@ async function setHqFlow(id) {
   const g = await window.hub.invoke('company:get', id);
   const lead = g.ok && (g.value.departments || []).find((x) => x.dept === 'lead');
   const leadTo = lead && confirm(`この事業には「社長」（${lead.name}）がいます。全体・戦略の事業には、社長ではなく「全体・戦略部門」を置きます。\n\nOK：${lead.name} を、全体・戦略部門に移す\nキャンセル：${lead.name} の部門を外す`) ? 'hq' : '';
-  coDo('company:setHq', [id, leadTo], '決めました', 'all');
+  const v = await coDo('company:setHq', [id, leadTo], '決めました', 'all');
+  if (v && v.notice) alert(v.notice);
 }
 function installBtn(b) {
   return el('button', { className: 'on', textContent: '仕組みを入れる', title: '作業フォルダの company/ に、GOALS・BACKLOG・DECISIONS・APPROVALS・reports を作ります（あるファイルは、そのまま）',
@@ -920,7 +921,7 @@ async function coAll(ov) {
         el('span', { className: 'codim', textContent: '全体・戦略部門：' + (runText(hq.lead) || 'まだいません') + '　秘書：' + (runText(hq.secretary) || 'まだいません') }), el('span', { className: 'grow' }),
         ...(hq.installed ? [leadBtn(hq), secretaryBtn(hq)] : [installBtn(hq)]),
         el('button', { textContent: '全体の目標・日報', onclick: () => openCompany(hq.id) }),
-        el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）')) coDo('company:setHq', [''], '外しました', 'all'); } })),
+        el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）')) coDo('company:setHq', [''], '外しました', 'all').then((v) => { if (v && v.notice) alert(v.notice); }); } })),
       hq.goals ? el('pre', { className: 'copre', textContent: hq.goals.slice(0, 700) }) : el('div', { className: 'codim', textContent: '全体の目標（GOALS.md）が、まだありません。「全体の目標・日報」から書けます。' })));
   }
   const th = (t) => el('th', { textContent: t });
@@ -980,12 +981,13 @@ async function coBiz(id) {
   };
   out.push(coSection('目標（GOALS.md：オーナーが書く）', !!dr || c.goalsVerified === false || !c.goals.trim(),
     c.goalsVerified === false ? el('div', { className: 'costop', textContent: '⚠ 目標が、最後に画面で保存・確認した内容と違います（画面の外で変わりました）。中身を確かめてください。' }) : '',
+    c.goalsInvisible ? el('div', { className: 'costop', textContent: '⚠ 目標に、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、「いまの内容を確かめた」は使えません。中身を見て「目標を保存」すると、見えない文字を除いて保存します。' }) : '',
     dr && dr.base !== c.goals ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、目標のファイルが変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
       : dr ? el('div', { className: 'codim', textContent: '（保存していない書きかけがあります）' }) : '',
     goals,
     el('div', { className: 'corow' }, el('button', { className: 'on', textContent: '目標を保存', onclick: saveGoals }),
       dr ? el('button', { textContent: '書きかけを捨てる', onclick: () => { delete coDraft[c.id]; openCompany(c.id); } }) : '',
-      c.goalsVerified === false && !dr ? el('button', { textContent: 'いまの内容を確かめた', title: '上に出ている内容を、あなたが確かめた目標として記録します', onclick: () => coDo('company:ackGoals', [c.id, c.goals], '記録しました') }) : '')));
+      c.goalsVerified === false && !dr && !c.goalsInvisible ? el('button', { textContent: 'いまの内容を確かめた', title: '上に出ている内容を、あなたが確かめた目標として記録します', onclick: () => coDo('company:ackGoals', [c.id, c.goals], '記録しました') }) : '')));
   // バックログ（社長が書いた文。見えない文字は ⟦?⟧ の印）
   const lines = (label, list) => (list.length ? [el('div', { className: 'cosub', textContent: `${label}（${list.length}）` }),
     ...list.map((x) => el('div', { className: 'coline' + (hasMark(x.text) ? ' warn' : '') }, x.dept ? el('span', { className: 'cotag', textContent: x.dept }) : '', x.prio ? el('span', { className: 'coprio ' + x.prio, textContent: x.prio }) : '', el('span', { textContent: x.text })))] : []);

@@ -556,9 +556,12 @@ mod tests {
         hub.revoke_caller_token_gen(&a, 1);
         assert_eq!(hub.caller_of_token(&t1), None);
         assert_eq!(hub.caller_of_token(&t2).as_deref(), Some(a.as_str()));
-        // 起動できた（番号 2）：同じセッションのほかの合言葉は消える。ほかのセッションの合言葉は残る
+        // 起動できた（番号 2）：同じセッションの前のプロセスの合言葉は消える。ほかのセッションの合言葉は残る。
+        // 同時に作られた起動の途中の合言葉は、その起動の道（結びつける・消す）に任せる
         let t3 = hub.issue_caller_token(&a); // 同時に押された、もう 1 回の起動（すでに動いていたので、起動しない）
         hub.bind_caller_token(&t2, 2);
+        assert_eq!(hub.caller_of_token(&t3).as_deref(), Some(a.as_str()));
+        hub.drop_caller_token(&t3);
         assert_eq!(hub.caller_of_token(&t3), None);
         assert_eq!(hub.caller_of_token(&t2).as_deref(), Some(a.as_str()));
         assert_eq!(hub.caller_of_token(&tb).as_deref(), Some(b.as_str()));
@@ -712,12 +715,24 @@ mod tests {
             assert!(w.to_string().contains(&a) && w.to_string().contains("\\\"verified\\\": true"), "{f}: {w}");
             assert!(sender_of(&hub, Some(&a), Some(f), "from").is_ok(), "{f}");
         }
-        // 起動し直したあと、古い起動の結びつけが遅れて来ても、新しい合言葉を消さない
+        // 起動が重なる：A が作る → B が作る → A が結びつける（B の途中のものは残す）→ B が結びつける（A のものは消える）
+        let ta = hub.issue_caller_token(&a);
+        let tb2 = hub.issue_caller_token(&a);
+        hub.bind_caller_token(&ta, 1_000_001);
+        assert!(hub.caller_of_token(&tb2).is_some());
+        hub.bind_caller_token(&tb2, 1_000_002);
+        assert!(hub.caller_of_token(&tb2).is_some() && hub.caller_of_token(&ta).is_none());
+        // 古い起動の結びつけが遅れて来ても、新しい合言葉を消さない（自分のほうを消す）
         let t2 = hub.issue_caller_token(&a);
         let t3 = hub.issue_caller_token(&a);
-        hub.bind_caller_token(&t3, 1_000_002);
-        hub.bind_caller_token(&t2, 1_000_001);
+        hub.bind_caller_token(&t3, 1_000_004);
+        assert!(hub.caller_of_token(&t2).is_some());
+        hub.bind_caller_token(&t2, 1_000_003);
         assert!(hub.caller_of_token(&t3).is_some() && hub.caller_of_token(&t2).is_none());
+        // AI は、人が作ったプロファイルのセッションの名前を、先に取れない
+        hub.store.data.lock().profiles.push(json!({ "name": "人の型", "by": "human", "sessions": [{ "business": "other-biz", "name": "経理の係", "kind": "claude" }] }));
+        assert!(hub.rename_session(&a, "経理の係", By::Agent).is_err());
+        assert!(hub.rename_session(&a, "経理の係", By::Human).is_ok());
         let r = call_tool(&hub, "session_read", &json!({ "id": format!("x{t3}") }), None);
         assert_eq!(r["isError"], json!(true));
         assert!(!r.to_string().contains(&t3[..16]), "{r}");

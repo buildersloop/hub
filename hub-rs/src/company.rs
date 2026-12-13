@@ -1721,6 +1721,7 @@ impl Hub {
         if let Value::Object(ref mut o) = s {
             o.remove("goals");
             o.remove("next");
+            o.insert("goalsInvisible".into(), json!(has_invisible(&goals_out)));
             o.insert("goals".into(), json!(goals_out));
             o.insert("backlog".into(), json!({ "doing": cl(&snap.bl.doing), "todo": cl(&snap.bl.todo), "blocked": cl(&snap.bl.blocked), "done": cl(done_tail), "other": cl(&snap.bl.other) }));
             o.insert("decisions".into(), Value::Array(decs_out));
@@ -1866,7 +1867,15 @@ impl Hub {
         };
         self.audit("人", "company", &msg);
         *self.company_badge_cache.lock() = None;
-        Ok(self.company_overview(true))
+        let mut out = self.company_overview(true);
+        // 部門が変わった、動いているセッションは、自己紹介（部門の決まり）が古いまま。人に、止めて起動し直すよう知らせる
+        let running: Vec<String> = changed_ids.iter().filter(|(sid, _)| self.ptys.is_running(sid)).map(|(_, n)| crate::util::clean_label(n, 40)).collect();
+        if !running.is_empty() {
+            if let Value::Object(ref mut o) = out {
+                o.insert("notice".into(), json!(format!("部門が変わった、動いているセッション（{}）は、自己紹介（部門の決まり）が古いままです。止めて、起動し直してください", running.join("、"))));
+            }
+        }
+        Ok(out)
     }
 
     pub fn company_install(&self, id: &str) -> Result<Value> {
@@ -1903,7 +1912,9 @@ impl Hub {
     /// base：画面で読み込んだときの内容。そのあとに、ほかで変わっていたら、上書きしない。
     pub fn company_set_goals(&self, id: &str, text: &str, base: Option<&str>) -> Result<Value> {
         let b = self.company_biz(id)?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        // 見えない文字（幅のない文字・文字の向きの制御など）は、除いて保存する（見た目と中身をそろえる。絵文字のつなぎは残す）
+        let cleaned = strip_invisible(text.strip_prefix('\u{feff}').unwrap_or(text));
+        let text = cleaned.as_str();
         let ulen = text.encode_utf16().count();
         if ulen > GOALS_MAX {
             bail!("目標は {GOALS_MAX} 文字まで");
@@ -1926,6 +1937,9 @@ impl Hub {
     pub fn company_acknowledge_goals(&self, id: &str, base: Option<&str>) -> Result<Value> {
         let b = self.company_biz(id)?;
         let cur = self.company_read_for_edit(&b, &["GOALS.md"])?.ok_or_else(|| anyhow!("目標のファイルがありません"))?;
+        if has_invisible(&cur) {
+            bail!("目標のファイルに、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、確かめた記録にできません。中身を見て「目標を保存」すると、見えない文字を除いて保存します");
+        }
         let base_norm = base.map(|s| s.strip_prefix('\u{feff}').unwrap_or(s));
         if base_norm != Some(cur.as_str()) {
             bail!("目標のファイルが、画面に出したあとに変わりました。開き直して、中身を見てから、もう一度押してください");
@@ -2407,6 +2421,16 @@ mod tests {
         assert_eq!(hub.company_get("alpha", 1, false).unwrap()["goalsVerified"], true);
         let too_big = "a".repeat(GOALS_MAX + 1);
         assert!(hub.company_set_goals("alpha", &too_big, None).unwrap_err().to_string().contains("文字まで"));
+        // 見えない文字のある目標：画面に印の合図を出し、「確かめた」にはできない。人が保存すると、見えない文字を除く（絵文字のつなぎは残す）
+        let sneaky = "# 目標\n1. 公開\u{200B}しない\u{202E}\n2. 👨\u{200D}👩\u{200D}👧 家族向け";
+        std::fs::write(&f, sneaky).unwrap();
+        assert_eq!(hub.company_get("alpha", 1, true).unwrap()["goalsInvisible"], true);
+        assert!(hub.company_acknowledge_goals("alpha", Some(sneaky)).unwrap_err().to_string().contains("見えない文字"));
+        hub.company_set_goals("alpha", sneaky, Some(sneaky)).unwrap();
+        let saved = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(saved, "# 目標\n1. 公開しない\n2. 👨\u{200D}👩\u{200D}👧 家族向け");
+        assert_eq!(hub.company_get("alpha", 1, true).unwrap()["goalsInvisible"], false);
+        assert_eq!(hub.company_get("alpha", 1, false).unwrap()["goalsVerified"], true);
         let _ = std::fs::remove_dir_all(&d);
     }
 
