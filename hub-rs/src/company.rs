@@ -1796,6 +1796,8 @@ impl Hub {
             "plans": plans.len(),
             "planSessions": plan_sessions,
             "globalStop": global_stop,
+            // オフィスが、いま効いている部門で席を決めるため（全体・戦略部門・秘書は、この事業の中だけ。社長は、それ以外の事業の中だけ）
+            "hq": self.company_hq_id(),
             "by": by,
         });
         *self.company_badge_cache.lock() = Some((now_ms(), v.clone()));

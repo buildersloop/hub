@@ -536,6 +536,14 @@ impl Hub {
                 res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id }));
                 continue;
             }
+            // AI が動かす・AI が作ったプロファイルでは、名前を、ほかのセッション（すべての事業・片付けたもの）の名前・役割と重ねない（名前で宛てた連絡を横取りさせない）。
+            // 登録したあとに名前が重なることもあるので、動かすときに確かめる
+            if by == By::Agent || !human_made {
+                if let Err(e) = Hub::assert_agent_label_free(&self.store.data.lock(), Some(&clean_label(&it_name, 80)), None, None) {
+                    res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") }));
+                    continue;
+                }
+            }
             // エージェントが作った（変えた）プロファイルの指示は、人の発言に見えないように、見出しを付ける
             let s = self.create_session(
                 CreateArgs {
@@ -651,7 +659,8 @@ impl Hub {
             }
             self.assert_folder_not_stopped(&dir, "会話の取り込み", false)?;
             Hub::assert_not_reserved(name.unwrap_or(""), "")?;
-            Hub::assert_agent_label_free(&self.store.data.lock(), name, None, Some(claude_session_id))?;
+            let nm80 = name.map(|n| clean_label(n, 80));
+            Hub::assert_agent_label_free(&self.store.data.lock(), nm80.as_deref(), None, Some(claude_session_id))?;
         }
         let existing = self.store.data.lock().sessions.iter().find(|s| s.id == claude_session_id).cloned();
         if let Some(ex) = existing {

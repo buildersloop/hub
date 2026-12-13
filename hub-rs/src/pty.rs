@@ -444,10 +444,10 @@ impl PtyManager {
         }
     }
 
-    /// 戻り値：新しく起動したら true（すでに動いていたら false）
-    pub fn start(&self, sess: &Session, opts: StartOpts) -> Result<bool> {
+    /// 戻り値：新しく起動したら、その起動の番号（gen）。すでに動いていたら None
+    pub fn start(&self, sess: &Session, opts: StartOpts) -> Result<Option<u64>> {
         if self.is_running(&sess.id) {
-            return Ok(false);
+            return Ok(None);
         }
         let cwd = PathBuf::from(&sess.cwd);
         if sess.cwd.is_empty() || !cwd.is_dir() {
@@ -472,7 +472,7 @@ impl PtyManager {
                 }
                 m.started.push((sess.id.clone(), flat));
                 m.running.insert(sess.id.clone());
-                return Ok(true);
+                return Ok(Some(0));
             }
         }
         let mut env = child_env(clean_env());
@@ -586,7 +586,7 @@ impl PtyManager {
             let ms = now_ms() - r3.started_at;
             let _ = tx.send(PtyEvent::Exit { id, code, ms, gen });
         })?;
-        Ok(true)
+        Ok(Some(gen))
     }
 
     pub fn write(&self, id: &str, data: &str) -> bool {

@@ -109,7 +109,7 @@ pub fn call_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) ->
             }
             v
         }
-        Err(e) => fail(&e.to_string()),
+        Err(e) => fail(&hub.mask_tokens(&e.to_string())),
     }
 }
 
@@ -165,7 +165,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                     text(format!("「{}」は起動の途中です（または、先に預かった送信があります）。送信を預かりました（{n} 件目）。入力を受けられるようになったら、順に渡します。", to.name))
                 }
             } else {
-                text(format!("送信しました（宛先：{}）", to.name))
+                text(format!("送信しました（宛先：{}／ID={}）", to.name, to.id))
             }
         }
         "whoami" => {
@@ -646,6 +646,52 @@ mod tests {
         let r = call_tool(&hub, "directory", &json!({ "all": true }), None);
         let s = r.to_string();
         assert!(!s.contains(&t[..16]) && !s.contains(&t[16..32]) && !s.contains(&t[32..48]) && !s.contains(&t[48..]), "{s}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn exact_match_elsewhere_beats_partial_in_same_business_and_profiles_check_names() {
+        let (hub, d, a, b) = mk_hub2();
+        hub.business_upsert("other-biz", Some("別の事業"), None, None, None, By::Human).unwrap();
+        let keiri = hub
+            .create_session(CreateArgs { business_id: "other-biz".into(), name: Some("経理".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human)
+            .unwrap()["id"].as_str().unwrap().to_string();
+        // 同じ事業の b が「経理担当」になっても、a から「経理」へ宛てた連絡は、ほかの事業の「経理」に届く
+        hub.rename_session(&b, "経理担当", By::Agent).unwrap();
+        assert_eq!(hub.resolve_ref("経理", Some(&a)).unwrap().id, keiri);
+        // 完全一致が無く、部分一致が全体で 2 件以上なら、選ばずに断る
+        hub.create_session(CreateArgs { business_id: "other-biz".into(), name: Some("経理補助".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap();
+        assert!(hub.resolve_ref("経理担", Some(&a)).is_ok(), "全体で 1 件なら選ぶ");
+        assert!(hub.resolve_ref("理", Some(&a)).is_err());
+        // AI が作ったプロファイルは、ほかのセッションの名前を付けたセッションを作らない（飛ばす）
+        hub.store.data.lock().profiles.push(json!({ "name": "p1", "by": "agent", "sessions": [{ "business": "other-biz", "name": "開発", "kind": "claude" }] }));
+        let r = hub.profile_run("p1", By::Human).unwrap();
+        assert!(r["sessions"][0]["action"].as_str().unwrap().contains("飛ばした"), "{r}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn masks_any_wrap_position_and_errors() {
+        let (hub, d, a, _b) = mk_hub2();
+        let t = hub.issue_caller_token(&a);
+        for cut in [5usize, 13, 21, 37, 50] {
+            // 改行・空白での折り返し：どのかけらも残らない
+            for sep in ["\n", "\r\n  ", " "] {
+                let m = hub.mask_tokens(&format!("前{}{sep}{}後", &t[..cut], &t[cut..]));
+                for w in 0..(t.len() - 3) {
+                    assert!(!m.contains(&t[w..w + 4]), "cut={cut} w={w}: {m}");
+                }
+                assert!(m.starts_with('前') && m.ends_with('後'));
+            }
+            // 枠の線をはさむ折り返し：16 文字以上のかけらは残らない
+            let m = hub.mask_tokens(&format!("{}│\n│{}", &t[..cut], &t[cut..]));
+            for w in 0..=(t.len() - 16) {
+                assert!(!m.contains(&t[w..w + 16]), "cut={cut} w={w}: {m}");
+            }
+        }
+        let r = call_tool(&hub, "session_read", &json!({ "id": format!("x{t}") }), None);
+        assert_eq!(r["isError"], json!(true));
+        assert!(!r.to_string().contains(&t[..16]), "{r}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

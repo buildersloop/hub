@@ -479,7 +479,16 @@
   }
   // 経営の部門（Hub が付けたもの）。部門があれば、名前・役割の文字より、部門で席を決める
   const OFFICE_DEPT_LABEL = { hq: '全体・戦略', secretary: '秘書', lead: '社長', dev: '開発部', qa: '品質保証部', security: 'セキュリティ部', marketing: 'マーケティング部' };
-  const deptOf = (s) => (OFFICE_DEPT_LABEL[s.dept] ? s.dept : '');
+  // いま効いている部門：全体・戦略部門・秘書は、全体・戦略の事業の中だけ。社長は、それ以外の事業の中だけ（Hub と同じ決まり）
+  const deptOf = (s) => {
+    const d = typeof s.dept === 'string' && Object.prototype.hasOwnProperty.call(OFFICE_DEPT_LABEL, s.dept) ? s.dept : '';
+    if (!d) return '';
+    const hq = (typeof S !== 'undefined' && S.company && typeof S.company.hq === 'string') ? S.company.hq : null;
+    if (hq === null) return d; // 経営の状態が、まだ届いていない
+    if (d === 'hq' || d === 'secretary') return hq && s.businessId === hq ? d : '';
+    if (d === 'lead') return hq && s.businessId === hq ? '' : d;
+    return d;
+  };
   function isSecretary(s) {
     const d = deptOf(s);
     if (d) return d === 'secretary';
@@ -665,7 +674,7 @@
     const ss = claudeSessions().map((s) => {
       const st = sessionState(s);
       const loc = st === 'slept' ? 'S' : st === 'crashed' ? 'C' : 'D';
-      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${s.dept || ''}:${loc}`;
+      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${deptOf(s)}:${loc}`;
     }).join('|');
     return `${getLayoutMode()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}`;
   }

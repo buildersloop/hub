@@ -579,14 +579,44 @@ impl Hub {
             if out.contains(t.as_str()) {
                 out = out.replace(t.as_str(), "＊＊（合言葉・伏せ字）＊＊");
             }
-            for i in (0..t.len()).step_by(16) {
-                let part = &t[i..(i + 16).min(t.len())];
-                if part.len() >= 12 && out.contains(part) {
+            // 空白・改行をはさんで折り返された合言葉：空白を除いた並びで探し、もとの文字を伏せる
+            out = Self::mask_across_spaces(&out, t);
+            // 枠の線などをはさんだときの備え：16 文字の窓を 8 文字ずつずらして伏せる（残るのは、両端の 16 文字未満のかけらだけ）
+            let mut i = 0;
+            while i + 16 <= t.len() {
+                let part = &t[i..i + 16];
+                if out.contains(part) {
                     out = out.replace(part, "＊＊");
                 }
+                i += 8;
             }
         }
         out
+    }
+
+    /// 空白・改行を除いた並びの中で t を探し、見つかった文字（もとの文の位置）を「＊」にする
+    fn mask_across_spaces(s: &str, t: &str) -> String {
+        let chars: Vec<char> = s.chars().collect();
+        let idx: Vec<usize> = chars.iter().enumerate().filter(|(_, c)| !c.is_whitespace()).map(|(i, _)| i).collect();
+        let compact: String = idx.iter().map(|&i| chars[i]).collect();
+        if !compact.contains(t) {
+            return s.to_string();
+        }
+        let cc: Vec<char> = compact.chars().collect();
+        let tc: Vec<char> = t.chars().collect();
+        let mut mask = vec![false; chars.len()];
+        let mut k = 0;
+        while k + tc.len() <= cc.len() {
+            if cc[k..k + tc.len()] == tc[..] {
+                for j in k..k + tc.len() {
+                    mask[idx[j]] = true;
+                }
+                k += tc.len();
+            } else {
+                k += 1;
+            }
+        }
+        chars.iter().enumerate().map(|(i, c)| if mask[i] { '＊' } else { *c }).collect()
     }
 
     /// 合言葉から、呼び出し元のセッション（Hub が起動したもの）を割り出す。共通の合言葉・知らない合言葉は None
@@ -682,7 +712,8 @@ impl Hub {
             let check_name = if req_name.is_empty() { b.name.as_str() } else { req_name.as_str() };
             Self::assert_not_reserved(check_name, a.role.as_deref().unwrap_or(""))?;
             // 名前・役割を、ほかのセッションと重ねない（名前を省いたときの自動の名前は、Hub が付ける）
-            Self::assert_agent_label_free(&self.store.data.lock(), Some(&req_name), a.role.as_deref(), None)?;
+            let req_role = a.role.as_deref().map(|r| clean_label(r, 40));
+            Self::assert_agent_label_free(&self.store.data.lock(), Some(&req_name), req_role.as_deref(), None)?;
         }
         if let Some(cwd) = a.cwd.as_deref().filter(|c| !c.is_empty()) {
             let p = Path::new(cwd);
@@ -974,7 +1005,7 @@ impl Hub {
         let mut all_args = claude_args;
         all_args.extend(id_args);
         let spawned = match self.ptys.start(&s, StartOpts { cols: 120, rows: 32, claude_args: all_args, extra_env }) {
-            Ok(b) => b,
+            Ok(g) => g,
             Err(e) => {
                 if let Some(t) = &issued_token {
                     self.drop_caller_token(t);
@@ -983,10 +1014,15 @@ impl Hub {
             }
         };
         if let Some(t) = &issued_token {
-            if spawned {
-                self.bind_caller_token(t, self.ptys.gen_of(&s.id));
-            } else {
-                self.drop_caller_token(t);
+            match spawned {
+                // 起動した番号で結びつける。結びつけたあとに、そのプロセスがもう終わっていた・別の起動に替わっていたら、消す
+                Some(g) => {
+                    self.bind_caller_token(t, g);
+                    if !(self.ptys.is_running(&s.id) && self.ptys.gen_of(&s.id) == g) {
+                        self.drop_caller_token(t);
+                    }
+                }
+                None => self.drop_caller_token(t),
             }
         }
         let conflict_note = {
@@ -1551,26 +1587,31 @@ impl Hub {
         }
         let live: Vec<&Session> = d.sessions.iter().filter(|x| !x.archived).collect();
         let me = from_id.and_then(|f| d.sessions.iter().find(|s| s.id == f));
-        let matcher = |list: Vec<&Session>| -> Vec<Session> {
-            let by_id: Vec<Session> = list.iter().filter(|x| q.chars().count() >= 6 && x.id.starts_with(q)).map(|x| (*x).clone()).collect();
-            if !by_id.is_empty() {
-                return by_id;
-            }
-            let eq: Vec<Session> = list.iter().filter(|x| x.name == q || x.role.as_deref() == Some(q)).map(|x| (*x).clone()).collect();
-            if !eq.is_empty() {
-                return eq;
-            }
-            list.iter()
-                .filter(|x| x.name.contains(q) || x.role.as_deref().map(|r| !r.is_empty() && r.contains(q)).unwrap_or(false))
-                .map(|x| (*x).clone())
-                .collect()
-        };
-        let mut hit = match me {
-            Some(m) => matcher(live.iter().filter(|x| x.business_id == m.business_id && x.id != m.id).copied().collect()),
+        // 探す順：ID の頭 → 名前・役割の完全一致（同じ事業 → 全体）→ 部分一致（全体で 1 件のときだけ）。
+        // 同じ事業の部分一致を、ほかの事業の完全一致より先にしない（似た名前を付けたセッションに、連絡を横取りさせない）
+        let same: Vec<&Session> = match me {
+            Some(m) => live.iter().filter(|x| x.business_id == m.business_id && x.id != m.id).copied().collect(),
             None => Vec::new(),
         };
+        let others: Vec<&Session> = live.iter().filter(|x| me.map(|m| x.id != m.id).unwrap_or(true)).copied().collect();
+        let by_id = |list: &[&Session]| -> Vec<Session> { list.iter().filter(|x| q.chars().count() >= 6 && x.id.starts_with(q)).map(|x| (*x).clone()).collect() };
+        let exact = |list: &[&Session]| -> Vec<Session> { list.iter().filter(|x| x.name == q || x.role.as_deref() == Some(q)).map(|x| (*x).clone()).collect() };
+        let mut hit = by_id(&same);
         if hit.is_empty() {
-            hit = matcher(live.clone());
+            hit = by_id(&others);
+        }
+        if hit.is_empty() {
+            hit = exact(&same);
+        }
+        if hit.is_empty() {
+            hit = exact(&others);
+        }
+        if hit.is_empty() {
+            hit = others
+                .iter()
+                .filter(|x| x.name.contains(q) || x.role.as_deref().map(|r| !r.is_empty() && r.contains(q)).unwrap_or(false))
+                .map(|x| (*x).clone())
+                .collect();
         }
         match hit.len() {
             1 => Ok(hit.remove(0)),
@@ -1915,7 +1956,7 @@ impl Hub {
             let xr = x.role.as_deref().map(Self::name_key).unwrap_or_default();
             if let Some(k) = &nk {
                 if *k == xn || (!xr.is_empty() && *k == xr) {
-                    bail!("「{}」は、ほかのセッション（片付けたもの・ほかの事業を含む）の名前・役割と重なります。名前で宛てた連絡がまぎれるため、エージェントは付けられません。別の名前にしてください", clean_label(name.unwrap_or(""), 80));
+                    bail!("「{}」は、ほかのセッション（片付けたもの・ほかの事業を含む）の名前・役割と重なります（全角・半角・濁点の違いは同じとみなします）。名前で宛てた連絡がまぎれるため、エージェントは付けられません。別の名前にしてください（宛先には ID を使うと確実です）", clean_label(name.unwrap_or(""), 80));
                 }
             }
             if let Some(k) = &rk {
