@@ -368,7 +368,7 @@
  },
  {
   "name": "session_rename",
-  "description": "セッションの名前を変える（エージェントが変えられるのは、自分のセッションだけ。同じ事業のほかのセッションと同じ名前にはできない）。",
+  "description": "セッションの名前を変える（エージェントが変えられるのは、自分のセッションだけ。ほかのセッション〔すべての事業・片付けたものを含む〕の名前・役割と重なる名前にはできない）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

@@ -651,6 +651,7 @@ impl Hub {
             }
             self.assert_folder_not_stopped(&dir, "会話の取り込み", false)?;
             Hub::assert_not_reserved(name.unwrap_or(""), "")?;
+            Hub::assert_agent_label_free(&self.store.data.lock(), name, None, Some(claude_session_id))?;
         }
         let existing = self.store.data.lock().sessions.iter().find(|s| s.id == claude_session_id).cloned();
         if let Some(ex) = existing {

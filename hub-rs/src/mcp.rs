@@ -95,7 +95,20 @@ pub fn call_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) ->
     let who = caller.map(|c| format!("（呼び出し元：{c}）")).unwrap_or_default();
     hub.audit("MCP", name, &format!("{}{who}", a));
     match run_tool(hub, name, a, caller) {
-        Ok(v) => v,
+        // 出力の文には、合言葉を出さない（画面・会話の記録・共同作業の一覧などに、たまたま写ったものも伏せる）
+        Ok(mut v) => {
+            if let Some(items) = v.get_mut("content").and_then(|c| c.as_array_mut()) {
+                for it in items.iter_mut() {
+                    if it.get("type").and_then(|t| t.as_str()) == Some("text") {
+                        if let Some(t) = it.get("text").and_then(|t| t.as_str()) {
+                            let m = hub.mask_tokens(t);
+                            it["text"] = json!(m);
+                        }
+                    }
+                }
+            }
+            v
+        }
         Err(e) => fail(&e.to_string()),
     }
 }
@@ -132,7 +145,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
         "session_read" => {
             let id = hub.resolve_ref(req(a, "id")?, None)?.id;
             let max = a.get("max_chars").and_then(|v| v.as_u64()).map(|n| n.clamp(200, 20000) as usize).unwrap_or(6000);
-            text(hub.mask_tokens(&hub.read_session(&id, max)?))
+            text(hub.read_session(&id, max)?)
         }
         "session_send" => {
             let (from, verified) = sender_of(hub, caller, sv(a, "from"), "from")?;
@@ -516,13 +529,31 @@ mod tests {
     fn caller_tokens_are_per_session_and_replaced_on_restart() {
         let (hub, d, a, b) = mk_hub2();
         let t1 = hub.issue_caller_token(&a);
+        hub.bind_caller_token(&t1, 1);
         let tb = hub.issue_caller_token(&b);
+        hub.bind_caller_token(&tb, 1);
         assert_eq!(hub.caller_of_token(&t1).as_deref(), Some(a.as_str()));
         assert_eq!(hub.caller_of_token(&tb).as_deref(), Some(b.as_str()));
-        // 起動し直すと、前の合言葉は効かない
+        // 起動の途中（番号なし）：前の合言葉は、まだ効く（起動しなければ、動いているプロセスの合言葉を消さない）
         let t2 = hub.issue_caller_token(&a);
         assert_ne!(t1, t2);
+        assert_eq!(hub.caller_of_token(&t1).as_deref(), Some(a.as_str()));
+        // 前のプロセス（番号 1）の終了の知らせ：起動の途中の合言葉は消さない
+        hub.revoke_caller_token_gen(&a, 1);
         assert_eq!(hub.caller_of_token(&t1), None);
+        assert_eq!(hub.caller_of_token(&t2).as_deref(), Some(a.as_str()));
+        // 起動できた（番号 2）：同じセッションのほかの合言葉は消える。ほかのセッションの合言葉は残る
+        let t3 = hub.issue_caller_token(&a); // 同時に押された、もう 1 回の起動（すでに動いていたので、起動しない）
+        hub.bind_caller_token(&t2, 2);
+        assert_eq!(hub.caller_of_token(&t3), None);
+        assert_eq!(hub.caller_of_token(&t2).as_deref(), Some(a.as_str()));
+        assert_eq!(hub.caller_of_token(&tb).as_deref(), Some(b.as_str()));
+        // 古い番号の終了の知らせは、新しい合言葉を消さない。起動しなかった合言葉は、その分だけ消す
+        hub.revoke_caller_token_gen(&a, 1);
+        assert_eq!(hub.caller_of_token(&t2).as_deref(), Some(a.as_str()));
+        let t4 = hub.issue_caller_token(&a);
+        hub.drop_caller_token(&t4);
+        assert_eq!(hub.caller_of_token(&t4), None);
         assert_eq!(hub.caller_of_token(&t2).as_deref(), Some(a.as_str()));
         assert_eq!(hub.caller_of_token(""), None);
         let tok = hub.store.data.lock().settings.token.clone();
@@ -570,6 +601,60 @@ mod tests {
         hub.archive_session(&b).unwrap();
         assert_eq!(hub.caller_of_token(&t), None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn agent_names_cannot_collide_across_businesses_archived_roles_or_widths() {
+        let (hub, d, a, b) = mk_hub2();
+        // まぎらわしさの形：全角・半角・大文字・空白・濁点の書き方の違いを、同じに見る
+        assert_eq!(Hub::name_key("Ｄｅｖ 1"), Hub::name_key("dev1"));
+        assert_eq!(Hub::name_key("レビュー"), Hub::name_key("レヒ\u{3099}ュー"));
+        assert_eq!(Hub::name_key("ガイド"), Hub::name_key("カイト"));
+        // ほかの事業のセッションの名前も、取れない
+        let bv = hub.business_upsert("other-biz", Some("別の事業"), None, None, None, By::Human).unwrap();
+        let other_biz = "other-biz".to_string();
+        assert!(!other_biz.is_empty(), "{bv}");
+        let c = hub
+            .create_session(CreateArgs { business_id: other_biz.clone(), name: Some("営業".into()), role: Some("窓口".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human)
+            .unwrap()["id"].as_str().unwrap().to_string();
+        assert!(hub.rename_session(&a, "営業", By::Agent).is_err());
+        assert!(hub.rename_session(&a, "ｴｲｷﾞｮｳ", By::Agent).is_ok(), "半角カナは別の字（低い心配のため見ない）");
+        // 役割とも重ねない
+        assert!(hub.rename_session(&a, "窓口", By::Agent).is_err());
+        // 片付けた相手の名前も、取れない（片付けてから名前を取る、を防ぐ）
+        hub.archive_session(&b).unwrap();
+        assert!(hub.rename_session(&a, "レビュー", By::Agent).is_err());
+        assert!(hub.rename_session(&a, "ﾚﾋﾞｭｰ", By::Agent).is_ok());
+        // 人は、画面で自由に付けられる
+        assert!(hub.rename_session(&a, "営業", By::Human).is_ok());
+        // AI が作るセッションも、同じ
+        let r = hub.create_session(CreateArgs { business_id: other_biz.clone(), name: Some("営 業".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Agent);
+        assert!(r.is_err());
+        let r = hub.create_session(CreateArgs { business_id: other_biz.clone(), name: Some("新人".into()), role: Some("営業".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Agent);
+        assert!(r.is_err(), "役割を、ほかのセッションの名前に重ねない");
+        let _ = c;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tokens_are_masked_in_all_tool_text_even_when_wrapped() {
+        let (hub, d, a, _b) = mk_hub2();
+        let t = hub.issue_caller_token(&a);
+        // メモに、たまたま合言葉が写った（折り返し・途中の改行も）
+        let wrapped = format!("{}\n{}", &t[..32], &t[32..]);
+        hub.set_session_note(&a, &format!("全体：{t}／折り返し：{wrapped}")).unwrap();
+        let r = call_tool(&hub, "directory", &json!({ "all": true }), None);
+        let s = r.to_string();
+        assert!(!s.contains(&t[..16]) && !s.contains(&t[16..32]) && !s.contains(&t[32..48]) && !s.contains(&t[48..]), "{s}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn old_unverified_dept_tags_are_removed_before_delivery() {
+        let old = "【送信元：社長（役割：社長／事業／ID=x）】【送信元の部門：社長／事業 id=alpha（from の名乗りによる。名乗りは偽れる）】\n依頼です";
+        assert_eq!(crate::hub::OLD_UNVERIFIED_DEPT_TAG.replace_all(old, ""), "【送信元：社長（役割：社長／事業／ID=x）】\n依頼です");
+        let ok = "【送信元の部門：社長／事業 id=alpha（Hub が確かめた送信元）】";
+        assert_eq!(crate::hub::OLD_UNVERIFIED_DEPT_TAG.replace_all(ok, ""), ok);
     }
 
     #[test]

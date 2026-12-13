@@ -859,7 +859,7 @@ mod tests {
         assert!(hub.chatlog.list_days().is_empty());
 
         // 停止中への通常送信は預かりになり、status=queued で記録に残る
-        let r = hub.send_from_agent(to_id, "【送信元：開発】\nレビューお願いします", true, Some("レビューお願いします"), Some(from_id)).unwrap();
+        let r = hub.send_from_agent_v(to_id, "【送信元：開発】\nレビューお願いします", true, Some("レビューお願いします"), Some(from_id), true).unwrap();
         assert_eq!(r["queued"], true);
 
         let info = hub.chatlog_info();

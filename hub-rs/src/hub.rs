@@ -43,6 +43,8 @@ static RESERVED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"社長|全�
 /// mode に、権限の確認を省くもの（bypassPermissions）・確認を出さずに断るもの（dontAsk）は、選べない（不変条件 7）。
 pub const LAUNCH_MODES: &[&str] = &["plan", "manual", "acceptEdits", "auto"];
 pub const LAUNCH_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// 以前の版で預かった連絡の、確かめていない部門の見出し（「（from の名乗りによる…）」）。渡す前に外す（部門は、確かめた見出しだけで依頼を受けるため）
+pub(crate) static OLD_UNVERIFIED_DEPT_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【送信元の部門：[^】]*（from の名乗りによる[^】]*】").unwrap());
 static MODEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").unwrap());
 
 pub fn clean_launch(x: &LaunchConfig) -> Result<LaunchConfig> {
@@ -132,7 +134,8 @@ pub struct Hub {
     /// 社長・全体・戦略部門・秘書の起動（人のボタン）を、1 本ずつにする
     company_role_lock: Mutex<()>,
     /// セッションごとの MCP の合言葉（合言葉 → セッション ID）。起動のたびに作り直す。呼び出し元を確かめるのに使う（送り主の確認）
-    caller_tokens: Mutex<HashMap<String, String>>,
+    /// 値は（セッション ID、起動の番号 gen。起動の途中は None）。終わったプロセスの合言葉だけを消すため、起動の番号と結びつける
+    caller_tokens: Mutex<HashMap<String, (String, Option<u64>)>>,
     /// 渡せなかったことを、もう知らせたセッション
     inbox_noticed: Mutex<HashSet<String>>,
     stop_req: Mutex<HashSet<String>>,
@@ -260,7 +263,7 @@ impl Hub {
                         }
                         PtyEvent::Exit { id, code, ms, gen } => {
                             if gen == hub.ptys.gen_of(&id) {
-                                hub.on_exit(&id, code, ms);
+                                hub.on_exit(&id, code, ms, gen);
                             }
                         }
                     }
@@ -532,29 +535,55 @@ impl Hub {
     }
 
     // ---- セッション
-    /// セッションの起動のたびに、そのセッションだけの MCP の合言葉を作る（前の合言葉は無効にする）
+    /// セッションの起動のたびに、そのセッションだけの MCP の合言葉を作る（起動の途中＝番号なし）。
+    /// 前の合言葉は、新しいプロセスが本当に起動したとき（bind_caller_token）に無効にする（同時に 2 回起動が押されても、動いているプロセスの合言葉を消さない）
     pub fn issue_caller_token(&self, id: &str) -> String {
         let t = crate::util::random_hex(32);
-        let mut m = self.caller_tokens.lock();
-        m.retain(|_, v| v != id);
-        m.insert(t.clone(), id.to_string());
+        self.caller_tokens.lock().insert(t.clone(), (id.to_string(), None));
         t
     }
 
-    /// セッションの合言葉を消す（止めた・片付けたあとに、残った子のプロセスが、確かめた送り主として動けないように）
-    pub fn revoke_caller_token(&self, id: &str) {
-        self.caller_tokens.lock().retain(|_, v| v != id);
+    /// 起動できた：合言葉を起動の番号に結びつけ、同じセッションのほかの合言葉（前のプロセス・取り残された起動の途中のもの）を消す
+    pub fn bind_caller_token(&self, token: &str, gen: u64) {
+        let mut m = self.caller_tokens.lock();
+        let Some(id) = m.get(token).map(|(id, _)| id.clone()) else { return };
+        m.retain(|t, (sid, _)| t == token || *sid != id);
+        if let Some(v) = m.get_mut(token) {
+            v.1 = Some(gen);
+        }
     }
 
-    /// 文字に出た合言葉（セッションごと・共通）を伏せる。AI が、ほかのセッションの画面・記録から合言葉を拾って名乗れないように
+    /// 起動しなかった（すでに動いていた・失敗した）：作った合言葉だけを消す
+    pub fn drop_caller_token(&self, token: &str) {
+        self.caller_tokens.lock().remove(token);
+    }
+
+    /// セッションの合言葉を、すべて消す（片付けたあとに、残った子のプロセスが、確かめた送り主として動けないように）
+    pub fn revoke_caller_token(&self, id: &str) {
+        self.caller_tokens.lock().retain(|_, (sid, _)| sid != id);
+    }
+
+    /// 終わったプロセス（起動の番号 gen）の合言葉だけを消す。起動の途中・新しい起動の合言葉は残す
+    pub fn revoke_caller_token_gen(&self, id: &str, gen: u64) {
+        self.caller_tokens.lock().retain(|_, (sid, g)| !(sid == id && *g == Some(gen)));
+    }
+
+    /// 文字に出た合言葉（セッションごと・共通）を伏せる。AI が、ほかのセッションの画面・記録から合言葉を拾って名乗れないように。
+    /// 端末で折り返されても伏せられるよう、合言葉の全体のほか、16 文字ずつに区切った各部分も伏せる
     pub fn mask_tokens(&self, s: &str) -> String {
         let global = self.store.data.lock().settings.token.clone();
         let mut keys: Vec<String> = self.caller_tokens.lock().keys().cloned().collect();
         keys.push(global);
         let mut out = s.to_string();
-        for t in keys.iter().filter(|t| t.len() >= 16) {
+        for t in keys.iter().filter(|t| t.len() >= 16 && t.is_ascii()) {
             if out.contains(t.as_str()) {
                 out = out.replace(t.as_str(), "＊＊（合言葉・伏せ字）＊＊");
+            }
+            for i in (0..t.len()).step_by(16) {
+                let part = &t[i..(i + 16).min(t.len())];
+                if part.len() >= 12 && out.contains(part) {
+                    out = out.replace(part, "＊＊");
+                }
             }
         }
         out
@@ -565,7 +594,7 @@ impl Hub {
         if token.is_empty() {
             return None;
         }
-        self.caller_tokens.lock().get(token).cloned()
+        self.caller_tokens.lock().get(token).map(|(id, _)| id.clone())
     }
 
     /// 送り主の見出し（名乗りのまま。確かめられない）。確かめた送り主は sender_tag_v(…, true)
@@ -652,6 +681,8 @@ impl Hub {
             let req_name = clean_label(a.name.as_deref().unwrap_or(""), 80);
             let check_name = if req_name.is_empty() { b.name.as_str() } else { req_name.as_str() };
             Self::assert_not_reserved(check_name, a.role.as_deref().unwrap_or(""))?;
+            // 名前・役割を、ほかのセッションと重ねない（名前を省いたときの自動の名前は、Hub が付ける）
+            Self::assert_agent_label_free(&self.store.data.lock(), Some(&req_name), a.role.as_deref(), None)?;
         }
         if let Some(cwd) = a.cwd.as_deref().filter(|c| !c.is_empty()) {
             let p = Path::new(cwd);
@@ -862,13 +893,16 @@ impl Hub {
             }
         }
         let mut extra_env: Vec<(String, String)> = Vec::new();
+        let mut issued_token: Option<String> = None;
         if s.kind == "claude" {
             let mut servers = Map::new();
             // 「Hub の MCP だけ」で起動するときは、Hub 自身の MCP を必ず渡す（MCP が何も無い会話にしない）
             let hub_only = s.extra.get("mcpMode").and_then(|v| v.as_str()) == Some("hub-only");
             if (mcp_override || hub_only) && self.mcp_running.load(Ordering::SeqCst) {
                 // セッションごとの合言葉を渡す（Hub の MCP が、呼び出し元のセッションを確かめる。共通の合言葉は渡さない）
-                extra_env.push(("BLH_HUB_TOKEN".into(), self.issue_caller_token(&s.id)));
+                let t = self.issue_caller_token(&s.id);
+                issued_token = Some(t.clone());
+                extra_env.push(("BLH_HUB_TOKEN".into(), t));
                 servers.insert(
                     "buildersloop-hub".into(),
                     json!({ "type": "http", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": { "Authorization": "Bearer ${BLH_HUB_TOKEN}" } }),
@@ -939,7 +973,22 @@ impl Hub {
         self.ready.lock().remove(id); // 起動のたびに、入力を受けられるようになるまで、エージェントの入力を止める
         let mut all_args = claude_args;
         all_args.extend(id_args);
-        self.ptys.start(&s, StartOpts { cols: 120, rows: 32, claude_args: all_args, extra_env })?;
+        let spawned = match self.ptys.start(&s, StartOpts { cols: 120, rows: 32, claude_args: all_args, extra_env }) {
+            Ok(b) => b,
+            Err(e) => {
+                if let Some(t) = &issued_token {
+                    self.drop_caller_token(t);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(t) = &issued_token {
+            if spawned {
+                self.bind_caller_token(t, self.ptys.gen_of(&s.id));
+            } else {
+                self.drop_caller_token(t);
+            }
+        }
         let conflict_note = {
             let mut d = self.store.data.lock();
             let note = if d.sessions.iter().find(|x| x.id == id).map(|x| x.archived).unwrap_or(false) {
@@ -1058,7 +1107,7 @@ impl Hub {
             return;
         }
         // まとめて 1 回で渡す（続けて送ると、Claude Code が 1 つの入力にまとめてしまうため）
-        let text = items.iter().map(|x| x.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let text = items.iter().map(|x| OLD_UNVERIFIED_DEPT_TAG.replace_all(&x.text, "").into_owned()).collect::<Vec<_>>().join("\n\n");
         let n = items.len();
         let name = clean_label(&s.name, 80);
         let (h1, h2, h3) = (self.clone(), self.clone(), self.clone());
@@ -1151,17 +1200,16 @@ impl Hub {
         if n.is_empty() {
             bail!("名前が空です");
         }
-        if by == By::Agent {
-            Self::assert_not_reserved(&n, "")?;
-            // 同じ事業の、ほかのセッションと同じ名前にはしない（名前で宛てた連絡を横取りさせない・見出しの名前をまぎらわしくしない）
-            let d = self.store.data.lock();
-            if let Some(me) = d.sessions.iter().find(|s| s.id == id) {
-                if d.sessions.iter().any(|x| x.id != me.id && !x.archived && x.business_id == me.business_id && x.name == n) {
-                    bail!("同じ事業に、同じ名前のセッションがあります：{n}");
-                }
+        {
+            // 検査と書き換えは、1 回の鍵の中で行う
+            let mut d = self.store.data.lock();
+            if by == By::Agent {
+                Self::assert_not_reserved(&n, "")?;
+                Self::assert_agent_label_free(&d, Some(&n), None, Some(id))?;
             }
+            let s = d.sessions.iter_mut().find(|s| s.id == id).ok_or_else(|| anyhow!("セッションがありません"))?;
+            s.name = n;
         }
-        self.with_session(id, |s| s.name = n)?;
         self.store.save();
         self.emit_session(id);
         Ok(())
@@ -1284,11 +1332,9 @@ impl Hub {
         (self.emit)("ui:focus", json!([id]));
     }
 
-    fn on_exit(&self, id: &str, code: i64, ms: i64) {
-        // 終わったセッションの合言葉は消す（すでに起動し直していれば、新しい合言葉は残す）
-        if !self.ptys.is_running(id) {
-            self.revoke_caller_token(id);
-        }
+    fn on_exit(&self, id: &str, code: i64, ms: i64, gen: u64) {
+        // 終わったプロセスの合言葉だけを消す（起動し直している途中・起動し直したあとの合言葉は残す）
+        self.revoke_caller_token_gen(id, gen);
         self.ready.lock().remove(id);
         self.baseline_kids.lock().remove(id);
         let slept = self.sleep_req.lock().remove(id);
@@ -1842,6 +1888,45 @@ impl Hub {
     }
 
     /// エージェントが付ける名前・役割に、部門の名前（社長など）を使わせない（部門は Hub が確かめた値だけで表す）
+    /// まぎらわしさを比べるための形：全角英数→半角・小文字・空白を除く・濁点／半濁点を外す（「ガ」と「カ゛」「カ+結合の濁点」を同じに見る）
+    pub(crate) fn name_key(s: &str) -> String {
+        const VOICED: &str = "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゔガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポヴ";
+        const BASE: &str = "かきくけこさしすせそたちつてとはひふへほはひふへほうカキクケコサシスセソタチツテトハヒフヘホハヒフヘホウ";
+        clean_label(s, 200)
+            .chars()
+            .filter_map(|c| {
+                let c = if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
+                if c.is_whitespace() || matches!(c, '\u{3099}' | '\u{309A}' | '\u{309B}' | '\u{309C}' | '\u{FF9E}' | '\u{FF9F}') {
+                    return None;
+                }
+                Some(VOICED.chars().position(|v| v == c).and_then(|i| BASE.chars().nth(i)).unwrap_or(c))
+            })
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    }
+
+    /// エージェントが付ける名前・役割が、ほかのセッション（すべての事業・片付けたものも）の名前・役割と、まぎらわしく重ならないか。
+    /// 名前で宛てた連絡（resolve_ref は名前・役割で探し、同じ事業に無ければ全体を探す）を、横取りさせないため
+    pub(crate) fn assert_agent_label_free(d: &crate::store::Data, name: Option<&str>, role: Option<&str>, except: Option<&str>) -> Result<()> {
+        let nk = name.map(Self::name_key).filter(|k| !k.is_empty());
+        let rk = role.map(Self::name_key).filter(|k| !k.is_empty());
+        for x in d.sessions.iter().filter(|x| Some(x.id.as_str()) != except) {
+            let xn = Self::name_key(&x.name);
+            let xr = x.role.as_deref().map(Self::name_key).unwrap_or_default();
+            if let Some(k) = &nk {
+                if *k == xn || (!xr.is_empty() && *k == xr) {
+                    bail!("「{}」は、ほかのセッション（片付けたもの・ほかの事業を含む）の名前・役割と重なります。名前で宛てた連絡がまぎれるため、エージェントは付けられません。別の名前にしてください", clean_label(name.unwrap_or(""), 80));
+                }
+            }
+            if let Some(k) = &rk {
+                if *k == xn {
+                    bail!("役割「{}」が、ほかのセッションの名前と重なります。別の役割にしてください", clean_label(role.unwrap_or(""), 40));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn assert_not_reserved(name: &str, role: &str) -> Result<()> {
         for v in [name, role] {
             let x = clean_label(v, 80);
@@ -2282,8 +2367,10 @@ impl Hub {
 
     /// エージェント（MCP）からの送信。承認の語は常に拒否。Enter だけは、確認が出ていないときだけ。相手が停止中・起動の途中なら、預かる。
     /// 呼ぶ前に status.refresh を済ませておく（MCP の入口で行う）。
+    /// 送り主を確かめていない連絡（安全な側の既定）。確かめた送り主は send_from_agent_v(…, true)
+    #[cfg(test)]
     pub fn send_from_agent(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>) -> Result<Value> {
-        self.send_from_agent_v(id, text, enter, raw_text, from, true)
+        self.send_from_agent_v(id, text, enter, raw_text, from, false)
     }
     /// verified=false（共通の合言葉からの名乗り）：連絡の記録・預かり・オフィスには、送り主の ID を残さず、名前に「（名乗り・未確認）」を付ける
     pub fn send_from_agent_v(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool) -> Result<Value> {
@@ -2485,6 +2572,7 @@ impl Hub {
         let note = if warnings.is_empty() { "重なりはありません" } else { "他のセッションと重なっています。手を止めて、人に知らせてください" };
         Ok(json!({ "claimed": rec, "warnings": warnings, "note": note }))
     }
+    #[cfg(test)]
     pub fn release(&self, owner: Option<&str>, claim_id: Option<&str>) -> Value {
         self.release_v(owner, claim_id, false)
     }
@@ -3455,7 +3543,7 @@ mod tests {
         assert!(!events.lock().iter().any(|(ch, _)| ch == "ui:officeTalk"));
 
         // 預かり（queued）で ui:officeTalk が飛ぶ（chat_log=false でも）
-        hub.send_from_agent("s-to", "【送信元：開発】\nレビュー\nお願い", true, Some("レビュー\nお願い"), Some("s-from")).unwrap();
+        hub.send_from_agent_v("s-to", "【送信元：開発】\nレビュー\nお願い", true, Some("レビュー\nお願い"), Some("s-from"), true).unwrap();
         let talks: Vec<Value> = events.lock().iter().filter(|(ch, _)| ch == "ui:officeTalk").map(|(_, v)| v.clone()).collect();
         assert_eq!(talks.len(), 1);
         let item = &talks[0][0];
