@@ -366,7 +366,7 @@ impl PtyManager {
     }
 
     pub fn has_conversation(sess: &Session) -> bool {
-        transcript_path(&sess.cwd, &sess.id).exists()
+        !sess.cwd.is_empty() && transcript_path(&sess.cwd, &sess.id).exists()
     }
 
     pub fn is_running(&self, id: &str) -> bool {

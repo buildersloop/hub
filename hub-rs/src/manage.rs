@@ -334,13 +334,15 @@ impl Hub {
             Hub::assert_agent_text(prompt)?; // エージェントが作るプリセット（人がボタンで送る）にも、同じ検査
         }
         let by_s = if by == By::Human { "human" } else { "agent" };
+        // 探すときも、保存する名前（60 文字まで）で比べる（長い名前で登録し直すと、増えるため）
+        let key = slice_utf16(name, 60);
         let names = self.with_biz(business, |b| {
-            match b.presets.iter_mut().find(|p| p["name"] == json!(name)) {
+            match b.presets.iter_mut().find(|p| p["name"] == json!(key)) {
                 Some(p) => {
                     p["prompt"] = json!(prompt);
                     p["by"] = json!(by_s);
                 }
-                None => b.presets.push(json!({ "name": slice_utf16(name, 60), "prompt": prompt, "by": by_s })),
+                None => b.presets.push(json!({ "name": key, "prompt": prompt, "by": by_s })),
             }
             b.presets.iter().map(|p| p["name"].clone()).collect::<Vec<_>>()
         })?;
@@ -348,9 +350,10 @@ impl Hub {
         Ok(json!({ "business": business, "presets": names }))
     }
     pub fn preset_delete(&self, business: &str, name: &str) -> Result<Value> {
+        let key = slice_utf16(name, 60);
         let n = self.with_biz(business, |b| {
             let n = b.presets.len();
-            b.presets.retain(|p| p["name"] != json!(name));
+            b.presets.retain(|p| p["name"] != json!(key));
             n - b.presets.len()
         })?;
         self.changed();
@@ -361,10 +364,12 @@ impl Hub {
         if !is_allowed_url(url) || url == "about:blank" {
             bail!("http／https の URL のみ");
         }
+        // 探すときも、保存する名前（40 文字まで）で比べる
+        let key = slice_utf16(name, 40);
         let names = self.with_biz(business, |b| {
-            match b.links.iter_mut().find(|l| l["name"] == json!(name)) {
+            match b.links.iter_mut().find(|l| l["name"] == json!(key)) {
                 Some(l) => l["url"] = json!(url),
-                None => b.links.push(json!({ "name": slice_utf16(name, 40), "url": url })),
+                None => b.links.push(json!({ "name": key, "url": url })),
             }
             b.links.iter().map(|l| l["name"].clone()).collect::<Vec<_>>()
         })?;
@@ -372,9 +377,10 @@ impl Hub {
         Ok(json!({ "business": business, "links": names }))
     }
     pub fn link_delete(&self, business: &str, name: &str) -> Result<Value> {
+        let key = slice_utf16(name, 40);
         let n = self.with_biz(business, |b| {
             let n = b.links.len();
-            b.links.retain(|l| l["name"] != json!(name));
+            b.links.retain(|l| l["name"] != json!(key));
             n - b.links.len()
         })?;
         self.changed();
@@ -411,9 +417,11 @@ impl Hub {
             items.push(it);
         }
         let by_s = if by == By::Human { "human" } else { "agent" };
+        // 探すときも、保存する名前（60 文字まで）で比べる
+        let key = slice_utf16(name, 60);
         let out = {
             let mut d = self.store.data.lock();
-            match d.profiles.iter_mut().find(|p| p["name"] == json!(name)) {
+            match d.profiles.iter_mut().find(|p| p["name"] == json!(key)) {
                 Some(p) => {
                     if let Some(desc) = description.filter(|x| !x.is_empty()) {
                         p["description"] = json!(desc);
@@ -423,7 +431,7 @@ impl Hub {
                     p.clone()
                 }
                 None => {
-                    let p = json!({ "name": slice_utf16(name, 60), "description": slice_utf16(description.unwrap_or(""), 200), "sessions": items, "by": by_s });
+                    let p = json!({ "name": key, "description": slice_utf16(description.unwrap_or(""), 200), "sessions": items, "by": by_s });
                     d.profiles.push(p.clone());
                     p
                 }
@@ -433,10 +441,11 @@ impl Hub {
         Ok(out)
     }
     pub fn profile_delete(&self, name: &str) -> Value {
+        let key = slice_utf16(name, 60);
         let n = {
             let mut d = self.store.data.lock();
             let n = d.profiles.len();
-            d.profiles.retain(|p| p["name"] != json!(name));
+            d.profiles.retain(|p| p["name"] != json!(key));
             n - d.profiles.len()
         };
         self.changed();
@@ -445,7 +454,8 @@ impl Hub {
     /// 実行：動いている同名は、そのまま。停止中の同名は、続きから再開。なければ、新しく作る。
     /// by=Agent（MCP の profile_run）のときは、シェルを開かない・シェルやコマンドのセッションを再開しない（人が画面で行う）
     pub fn profile_run(self: &Arc<Self>, name: &str, by: By) -> Result<Value> {
-        let p = self.store.data.lock().profiles.iter().find(|x| x["name"] == json!(name)).cloned().ok_or_else(|| anyhow!("プロファイル {name} がありません"))?;
+        let key = slice_utf16(name, 60);
+        let p = self.store.data.lock().profiles.iter().find(|x| x["name"] == json!(key)).cloned().ok_or_else(|| anyhow!("プロファイル {name} がありません"))?;
         let human_made = p["by"] == json!("human");
         let mut res = Vec::new();
         for it in p["sessions"].as_array().cloned().unwrap_or_default() {

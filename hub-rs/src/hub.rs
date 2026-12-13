@@ -1444,7 +1444,7 @@ impl Hub {
 
     // ---- 共同作業ボード
     fn activity_of(&self, s: &Session) -> Value {
-        if s.kind != "claude" {
+        if s.kind != "claude" || s.cwd.is_empty() {
             return empty_activity();
         }
         self.activity.read(&transcript_path(&s.cwd, &s.id))
@@ -1487,6 +1487,15 @@ impl Hub {
         let orphan: Vec<Value> = claims.iter().filter(|c| !sess.iter().any(|s| c["owner"] == json!(s.id) || c["owner"] == json!(s.name))).cloned().collect();
         json!({ "at": now, "sessions": items, "claims": claims, "orphanClaims": orphan, "conflicts": conflicts })
     }
+    /// 宣言の所有者（owner）が指すセッション。ID も名前も書ける。一覧にない（外部のエージェントなど）ときは None。
+    fn claim_owner_in(sessions: &[Session], owner: &str) -> Option<Session> {
+        sessions.iter().find(|s| s.id == owner).or_else(|| sessions.iter().find(|s| !s.archived && s.name == owner)).cloned()
+    }
+    /// 宣言 c が owner の宣言か。セッションを指すときは、ID・名前のどちらで書いた宣言も自分のものとする。
+    fn owns_claim(c: &Value, owner: &str, me: Option<&Session>) -> bool {
+        let Some(co) = c.get("owner").and_then(|v| v.as_str()) else { return false };
+        co == owner || me.map(|m| co == m.id || (!m.name.is_empty() && co == m.name)).unwrap_or(false)
+    }
     pub fn claim(&self, owner: &str, areas: &[String], summary: &str) -> Result<Value> {
         if owner.is_empty() {
             bail!("owner（セッション ID または名前）が必要です");
@@ -1494,12 +1503,25 @@ impl Hub {
         if areas.is_empty() {
             bail!("areas（ファイル・フォルダ）が必要です");
         }
+        // 相対パス（src/a.js など）は、宣言したセッションの作業フォルダから見た絶対パスにする。
+        // 所有者が一覧にない・作業フォルダが無いときは、そのまま。
+        let me = Self::claim_owner_in(&self.store.data.lock().sessions, owner);
+        let cwd = me.as_ref().map(|m| m.cwd.as_str()).filter(|c| !c.is_empty());
+        let areas: Vec<String> = areas
+            .iter()
+            .map(|a| match cwd {
+                Some(base) if !a.is_empty() && !Path::new(a).is_absolute() && !Path::new(a).has_root() => {
+                    resolve(&Path::new(base).join(a).to_string_lossy())
+                }
+                _ => a.clone(),
+            })
+            .collect();
         let b = self.board();
         let mut warnings: Vec<Value> = Vec::new();
-        for area in areas {
+        for area in &areas {
             for c in b["claims"].as_array().cloned().unwrap_or_default() {
                 let theirs = c["areas"].as_array().cloned().unwrap_or_default();
-                if c["owner"] != json!(owner) && theirs.iter().any(|x| overlaps(x.as_str().unwrap_or(""), area)) {
+                if !Self::owns_claim(&c, owner, me.as_ref()) && theirs.iter().any(|x| overlaps(x.as_str().unwrap_or(""), area)) {
                     warnings.push(json!({ "kind": "claim", "with": c["owner"], "summary": c["summary"], "area": area, "since": c["since"] }));
                 }
             }
@@ -1528,10 +1550,12 @@ impl Hub {
     pub fn release(&self, owner: Option<&str>, claim_id: Option<&str>) -> Value {
         let mut d = self.store.data.lock();
         let before = d.claims.len();
-        d.claims.retain(|c| match claim_id {
-            Some(cid) => c["id"] != json!(cid),
-            None => c["owner"] != json!(owner.unwrap_or("")),
-        });
+        if let Some(cid) = claim_id.filter(|x| !x.is_empty()) {
+            d.claims.retain(|c| c["id"] != json!(cid));
+        } else if let Some(own) = owner.filter(|x| !x.is_empty()) {
+            let me = Self::claim_owner_in(&d.sessions, own);
+            d.claims.retain(|c| !Self::owns_claim(c, own, me.as_ref()));
+        }
         let n = before - d.claims.len();
         drop(d);
         self.store.save();
@@ -1540,7 +1564,7 @@ impl Hub {
     /// セッションの読み取り：会話の記録（確実）＋ 画面の末尾
     pub fn read_session(&self, id: &str, max_chars: usize) -> Result<String> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
-        let conv = if s.kind == "claude" { read_conversation(&transcript_path(&s.cwd, &s.id), (max_chars as f64 * 0.7) as usize) } else { String::new() };
+        let conv = if s.kind == "claude" && !s.cwd.is_empty() { read_conversation(&transcript_path(&s.cwd, &s.id), (max_chars as f64 * 0.7) as usize) } else { String::new() };
         let text = self.ptys.read_text(id, 1500);
         let lines: Vec<&str> = text.split('\n').filter(|l| !l.trim().is_empty()).collect();
         let screen = lines[lines.len().saturating_sub(25)..].join("\n");
@@ -1946,6 +1970,253 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("フォルダを指定してください"), "{err}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn mk_session(id: &str, name: &str, cwd: &str) -> Session {
+        Session {
+            id: id.into(),
+            business_id: "general".into(),
+            kind: "shell".into(),
+            name: name.into(),
+            cwd: cwd.into(),
+            command: None,
+            args: vec![],
+            role: None,
+            note: String::new(),
+            archived: false,
+            adopted: None,
+            created_at: now_ms(),
+            last_active_at: now_ms(),
+            inbox: None,
+            last_exit: None,
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn long_names_are_overwritten_and_deleted() {
+        let (hub, d) = test_hub();
+        let id = hub.store.data.lock().businesses[0].id.clone();
+        let long = "あ".repeat(70); // 上限（プリセット・プロファイル 60、リンク・登録フォルダ 40）より長い
+
+        hub.preset_upsert(&id, &long, "一回目", By::Human).unwrap();
+        hub.preset_upsert(&id, &long, "二回目", By::Human).unwrap();
+        {
+            let data = hub.store.data.lock();
+            let prompts: Vec<&str> = data.businesses[0].presets.iter().filter(|p| long.starts_with(p["name"].as_str().unwrap_or(""))).map(|p| p["prompt"].as_str().unwrap()).collect();
+            assert_eq!(prompts, vec!["二回目"], "プリセットは上書きされる");
+        }
+
+        hub.link_upsert(&id, &long, "https://example.com/1").unwrap();
+        hub.link_upsert(&id, &long, "https://example.com/2").unwrap();
+        {
+            let data = hub.store.data.lock();
+            let urls: Vec<&str> = data.businesses[0].links.iter().filter(|l| long.starts_with(l["name"].as_str().unwrap_or(""))).map(|l| l["url"].as_str().unwrap()).collect();
+            assert_eq!(urls, vec!["https://example.com/2"], "リンクは上書きされる");
+        }
+
+        let before = hub.store.data.lock().profiles.len();
+        hub.profile_upsert(&long, None, &[json!({ "business": id, "name": "A", "kind": "shell" })], By::Human).unwrap();
+        let p = hub.profile_upsert(&long, None, &[json!({ "business": id, "name": "B", "kind": "shell" })], By::Human).unwrap();
+        assert_eq!(hub.store.data.lock().profiles.len(), before + 1, "プロファイルは上書きされる");
+        assert_eq!(p["sessions"][0]["name"], "B");
+        // 長い名前のままで実行できる（Agent + shell なので起動せず飛ばして返る）
+        let run = hub.profile_run(&long, By::Agent).unwrap();
+        assert_eq!(run["sessions"][0]["name"], "B");
+
+        // 登録に使った長い名前のままで消せる
+        assert_eq!(hub.preset_delete(&id, &long).unwrap()["removed"], 1);
+        assert_eq!(hub.link_delete(&id, &long).unwrap()["removed"], 1);
+        assert_eq!(hub.profile_delete(&long)["removed"], 1);
+        assert_eq!(hub.store.data.lock().profiles.len(), before);
+
+        // 登録フォルダ（40 文字まで）も上書き・削除できる
+        let extra1 = std::env::temp_dir().join(format!("blh-long-d1-{}", crate::util::random_hex(4)));
+        let extra2 = std::env::temp_dir().join(format!("blh-long-d2-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&extra1).unwrap();
+        std::fs::create_dir_all(&extra2).unwrap();
+        let e1 = extra1.to_string_lossy().to_string();
+        let e2 = extra2.to_string_lossy().to_string();
+        hub.dir_upsert(&id, &long, &e1).unwrap();
+        let dirs = hub.dir_upsert(&id, &long, &e2).unwrap();
+        let matched: Vec<&str> = dirs.as_array().unwrap().iter().filter(|x| long.starts_with(x["label"].as_str().unwrap_or(""))).map(|x| x["path"].as_str().unwrap()).collect();
+        assert_eq!(matched, vec![e2.as_str()], "登録フォルダは上書きされる");
+        let after = hub.dir_delete(&id, &long).unwrap();
+        assert!(!after.as_array().unwrap().iter().any(|x| long.starts_with(x["label"].as_str().unwrap_or(""))), "長い名前のままで消せる");
+
+        let _ = std::fs::remove_dir_all(&extra1);
+        let _ = std::fs::remove_dir_all(&extra2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claim_resolves_relative_paths_from_owner_cwd() {
+        let (hub, d) = test_hub();
+        let x = d.join("x");
+        let y = d.join("y");
+        let xs = x.to_string_lossy().to_string();
+        let ys = y.to_string_lossy().to_string();
+        {
+            let mut data = hub.store.data.lock();
+            data.sessions.extend([mk_session("sa", "A", &xs), mk_session("sb", "B", &xs), mk_session("sc", "C", &ys), mk_session("snocwd", "NoCwd", "")]);
+        }
+        // A が相対パスで宣言 → 作業フォルダからの絶対パスになる
+        let a = hub.claim("sa", &["src/a.js".into()], "").unwrap();
+        assert_eq!(a["claimed"]["areas"], json!([resolve(&x.join("src/a.js").to_string_lossy())]));
+        // 同じフォルダの B が（名前で・絶対パスで）宣言 → 重なりの警告
+        let b = hub.claim("B", &[x.join("src").to_string_lossy().to_string()], "").unwrap();
+        assert!(b["warnings"].as_array().unwrap().iter().any(|w| w["with"] == "sa"));
+        // 別のフォルダの C の同じ相対パス → 重ならない
+        let c = hub.claim("sc", &["src/a.js".into()], "").unwrap();
+        assert_eq!(c["claimed"]["areas"], json!([resolve(&y.join("src/a.js").to_string_lossy())]));
+        assert!(c["warnings"].as_array().unwrap().is_empty());
+        // 一覧にない所有者・作業フォルダが無いセッションは、そのまま
+        assert_eq!(hub.claim("ext", &["docs".into()], "").unwrap()["claimed"]["areas"], json!(["docs"]));
+        assert_eq!(hub.claim("snocwd", &["src/a.js".into()], "").unwrap()["claimed"]["areas"], json!(["src/a.js"]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claim_and_release_match_owner_by_id_or_name() {
+        let (hub, d) = test_hub();
+        let xs = d.join("x").to_string_lossy().to_string();
+        {
+            let mut data = hub.store.data.lock();
+            data.sessions.extend([mk_session("sa", "A", &xs), mk_session("sb", "B", &xs)]);
+        }
+        // A が ID で宣言 → 同じ A が名前で重ねても警告しない
+        hub.claim("sa", &["src".into()], "").unwrap();
+        let a2 = hub.claim("A", &["src/a.js".into()], "").unwrap();
+        assert!(a2["warnings"].as_array().unwrap().is_empty());
+        // ほかのセッション（B）とは重なる
+        let b = hub.claim("B", &["src/a.js".into()], "").unwrap();
+        assert!(b["warnings"].as_array().unwrap().iter().any(|w| w["kind"] == "claim" && w["with"] == "sa"));
+        // 名前で解除しても ID で書いた宣言も消える（B は残る）
+        assert_eq!(hub.release(Some("A"), None)["released"], 2);
+        let owners: Vec<String> = hub.store.data.lock().claims.iter().map(|c| c["owner"].as_str().unwrap().to_string()).collect();
+        assert_eq!(owners, vec!["B"]);
+        // 一覧にない所有者は、書いた文字のとおり
+        hub.claim("ext", &["docs".into()], "").unwrap();
+        assert_eq!(hub.release(Some("Ext"), None)["released"], 0);
+        assert_eq!(hub.release(Some("ext"), None)["released"], 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn malformed_hub_json_shapes_are_cleaned_without_breaking_file() {
+        let d = std::env::temp_dir().join(format!("blh-shape-{}", crate::util::random_hex(4)));
+        let extra = std::env::temp_dir().join(format!("blh-shape-extra-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        let es = extra.to_string_lossy().to_string();
+        let now = now_ms();
+
+        // 1) claims・profiles の形が違う項目を除き、areas は文字にそろえる
+        let f1 = d.join("hub1.json");
+        std::fs::write(
+            &f1,
+            json!({
+                "businesses": [{ "id": "alpha", "name": "A", "cwd": d.join("a").to_string_lossy() }],
+                "claims": [null, "x", 3, { "owner": "o1", "areas": "G:\\p", "since": now }, { "owner": "o2", "areas": ["G:\\q", 5], "summary": "s", "since": now }],
+                "profiles": [null, "x", { "name": "bad", "sessions": "x" }, { "name": "ok", "by": "human", "sessions": [null, "y", { "business": "alpha", "name": "S", "kind": "claude" }] }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (store1, info1) = crate::store::Store::open(f1, Some(d.join("w1"))).unwrap();
+        assert!(!info1.fresh && info1.broken.is_none(), "全体は壊れた扱いにしない");
+        let (hub1, _rx1) = Hub::new(store1, Box::new(|_, _| {}));
+        {
+            let data = hub1.store.data.lock();
+            assert_eq!(data.claims.len(), 1);
+            assert_eq!(data.claims[0]["owner"], "o2");
+            assert_eq!(data.claims[0]["areas"], json!(["G:\\q", "5"]));
+        }
+        assert_eq!(hub1.board()["claims"].as_array().unwrap().len(), 1);
+        let warn = hub1.claim("o3", &["G:\\q\\a.js".into()], "").unwrap();
+        assert!(warn["warnings"].as_array().unwrap().iter().any(|w| w["with"] == "o2"));
+        let ov1 = hub1.overview(true);
+        assert_eq!(ov1["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(ov1["profiles"][0]["name"], "ok");
+        assert_eq!(ov1["profiles"][0]["sessions"], json!([{ "business": "alpha", "name": "S", "kind": "claude" }]));
+
+        // 2) 事業の links・presets・dirs の形が違う項目を除く（プリセットの by は残す）
+        let f2 = d.join("hub2.json");
+        std::fs::write(
+            &f2,
+            json!({
+                "businesses": [
+                    { "id": "none", "name": "無い", "cwd": d.join("b1").to_string_lossy() },
+                    { "id": "str", "name": "文字", "cwd": d.join("b2").to_string_lossy(), "links": "x", "presets": "y", "dirs": { "label": "x", "path": es } },
+                    { "id": "mix", "name": "混在", "cwd": d.join("b3").to_string_lossy(),
+                      "links": [null, 3, { "name": "L", "url": "https://example.com/" }],
+                      "presets": [null, "p", { "name": "P", "prompt": "読む", "by": "agent" }],
+                      "dirs": [null, 3, "p", { "label": "パス無し" }, { "label": "空", "path": " " }, { "label": "資料", "path": es }] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (store2, info2) = crate::store::Store::open(f2, Some(d.join("w2"))).unwrap();
+        assert!(!info2.fresh && info2.broken.is_none());
+        let (hub2, _rx2) = Hub::new(store2, Box::new(|_, _| {}));
+        let ov2 = hub2.overview(true);
+        let counts: Vec<(&str, usize, usize)> = ov2["businesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["id"].as_str().unwrap(), b["links"].as_array().unwrap().len(), b["presets"].as_array().unwrap().len()))
+            .collect();
+        assert_eq!(counts, vec![("none", 0, 0), ("str", 0, 0), ("mix", 1, 1)]);
+        assert_eq!(hub2.store.data.lock().businesses[2].presets[0]["by"], "agent");
+        let ov2_mcp = hub2.overview(false);
+        assert_eq!(ov2_mcp["businesses"][2]["presets"], json!(["P"]));
+        let dir_labels: Vec<Vec<&str>> = ov2["businesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["dirs"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect())
+            .collect();
+        assert_eq!(dir_labels, vec![vec!["作業フォルダ"], vec!["作業フォルダ"], vec!["作業フォルダ", "資料"]]);
+        for id in ["none", "str", "mix"] {
+            hub2.link_upsert(id, "管理", "https://example.com/admin").unwrap();
+            hub2.preset_upsert(id, "朝", "確認だけ", By::Human).unwrap();
+            assert_eq!(hub2.link_delete(id, "管理").unwrap()["removed"], 1);
+            assert_eq!(hub2.preset_delete(id, "朝").unwrap()["removed"], 1);
+            assert!(hub2.dir_upsert(id, "追加", &es).unwrap().as_array().unwrap().iter().any(|x| x["label"] == "追加"));
+            assert!(!hub2.dir_delete(id, "追加").unwrap().as_array().unwrap().iter().any(|x| x["label"] == "追加"));
+        }
+
+        // 3) 事業・セッションの cwd が文字でないとき
+        let f3 = d.join("hub3.json");
+        std::fs::write(
+            &f3,
+            json!({
+                "businesses": [{ "id": "num", "name": "数", "cwd": 123 }, { "id": "obj", "name": "オブジェクト", "cwd": { "p": 1 } }],
+                "sessions": [{ "id": "s-num", "businessId": "num", "name": "数", "cwd": 5 }, { "id": "s-obj", "businessId": "obj", "name": "オブジェクト", "cwd": ["x"] }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (store3, info3) = crate::store::Store::open(f3, Some(d.join("w3"))).unwrap();
+        assert!(!info3.fresh && info3.broken.is_none());
+        let (hub3, _rx3) = Hub::new(store3, Box::new(|_, _| {}));
+        {
+            let data = hub3.store.data.lock();
+            for b in &data.businesses {
+                assert!(!b.cwd.is_empty() && Path::new(&b.cwd).is_dir(), "専用のフォルダが作られる");
+            }
+            for s in &data.sessions {
+                assert!(s.cwd.is_empty(), "セッションは cwd 無しとして扱う");
+            }
+        }
+        hub3.overview(true);
+        hub3.board();
+        assert_eq!(hub3.claim("s-num", &["src/a.js".into()], "").unwrap()["claimed"]["areas"], json!(["src/a.js"]));
+        assert!(hub3.start_session("s-num", By::Human).unwrap_err().to_string().contains("見つかりません"));
+
+        let _ = std::fs::remove_dir_all(&extra);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

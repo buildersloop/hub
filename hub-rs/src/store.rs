@@ -51,6 +51,68 @@ fn lenient_kind<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     let v = Value::deserialize(d)?;
     Ok(v.as_str().map(String::from).unwrap_or_else(d_kind))
 }
+/// 配列の中のオブジェクトだけを残す（リンク・プリセット。プリセットの by はそのまま残る）
+fn lenient_objects<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items.into_iter().filter(|x| x.is_object()).collect())
+}
+fn value_to_string(v: Value) -> String {
+    match v {
+        Value::String(s) => s,
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+/// 共同作業の宣言：オブジェクトで、areas が配列のものだけ残し、areas の中は文字にそろえる
+fn lenient_claims<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items
+        .into_iter()
+        .filter_map(|x| {
+            let Value::Object(mut obj) = x else { return None };
+            let Value::Array(areas) = obj.remove("areas")? else { return None };
+            let areas: Vec<Value> = areas.into_iter().map(|a| Value::String(value_to_string(a))).collect();
+            obj.insert("areas".into(), Value::Array(areas));
+            Some(Value::Object(obj))
+        })
+        .collect())
+}
+/// プロファイル：オブジェクトで、sessions が配列のものだけ残し、sessions の中もオブジェクトだけにする
+fn lenient_profiles<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items
+        .into_iter()
+        .filter_map(|x| {
+            let Value::Object(mut obj) = x else { return None };
+            let Value::Array(sessions) = obj.remove("sessions")? else { return None };
+            let sessions: Vec<Value> = sessions.into_iter().filter(|s| s.is_object()).collect();
+            obj.insert("sessions".into(), Value::Array(sessions));
+            Some(Value::Object(obj))
+        })
+        .collect())
+}
+/// 登録フォルダ：オブジェクトで、path が空でない文字のものだけ残す
+fn lenient_dirs<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Dir>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(Vec::new()) };
+    Ok(items
+        .into_iter()
+        .filter_map(|x| {
+            let Value::Object(obj) = x else { return None };
+            let path = obj.get("path")?.as_str()?;
+            if path.trim().is_empty() {
+                return None;
+            }
+            let label = obj.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            Some(Dir { label, path: path.to_string() })
+        })
+        .collect())
+}
 fn d_port() -> u16 {
     17890
 }
@@ -72,9 +134,9 @@ pub struct Data {
     pub sessions: Vec<Session>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub businesses: Vec<Business>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_claims")]
     pub claims: Vec<Value>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_profiles")]
     pub profiles: Vec<Value>,
     #[serde(default, deserialize_with = "lenient")]
     pub claude_pending: Vec<Value>,
@@ -213,15 +275,15 @@ pub struct Business {
     pub color: String,
     #[serde(default, deserialize_with = "lenient")]
     pub cwd: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_dirs")]
     pub dirs: Vec<Dir>,
     #[serde(default, skip_serializing_if = "is_false", deserialize_with = "lenient")]
     pub archived: bool,
     #[serde(default, deserialize_with = "lenient")]
     pub note: String,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_objects")]
     pub links: Vec<Value>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "lenient_objects")]
     pub presets: Vec<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

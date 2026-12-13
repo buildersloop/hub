@@ -430,5 +430,7 @@ mod tests {
         let set = TOOLS.iter().find(|t| t["name"] == json!("settings_set")).unwrap();
         let props: Vec<&String> = set["inputSchema"]["properties"].as_object().unwrap().keys().collect();
         assert_eq!(props, vec!["coordination"]);
+        let claim = TOOLS.iter().find(|t| t["name"] == json!("work_claim")).unwrap();
+        assert!(claim["description"].as_str().unwrap().contains("相対パスは、自分の作業フォルダからの場所になる"));
     }
 }

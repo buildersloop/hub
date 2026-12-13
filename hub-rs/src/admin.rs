@@ -23,12 +23,14 @@ impl Hub {
             bail!("フォルダを指定してください");
         }
         self.assert_safe_folder(p)?;
+        // 探すときも、保存する名前（40 文字まで）で比べる（長い名前で登録し直すと、増えるため）
+        let key = slice_utf16(label, 40);
         let dirs = {
             let mut d = self.store.data.lock();
             let b = d.businesses.iter_mut().find(|b| b.id == business).ok_or_else(|| anyhow!("事業 {business} がありません"))?;
-            match b.dirs.iter_mut().find(|x| x.label == label) {
+            match b.dirs.iter_mut().find(|x| x.label == key) {
                 Some(x) => x.path = p.to_string(),
-                None => b.dirs.push(Dir { label: slice_utf16(label, 40), path: p.to_string() }),
+                None => b.dirs.push(Dir { label: key, path: p.to_string() }),
             }
             Hub::dirs_of(b)
         };
@@ -51,10 +53,11 @@ impl Hub {
     }
 
     pub fn dir_delete(&self, business: &str, label: &str) -> Result<Value> {
+        let key = slice_utf16(label, 40);
         let dirs = {
             let mut d = self.store.data.lock();
             let b = d.businesses.iter_mut().find(|b| b.id == business).ok_or_else(|| anyhow!("事業 {business} がありません"))?;
-            b.dirs.retain(|x| x.label != label);
+            b.dirs.retain(|x| x.label != key);
             Hub::dirs_of(b)
         };
         self.store.save();
