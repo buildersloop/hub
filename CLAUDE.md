@@ -49,11 +49,12 @@ node test/hubctl.js <tool> '<json>'      # 動いている Hub を、MCP で操�
 14. **アプリ内ブラウザは、ページからの権限の要求を、既定で断る**（`browser.js` の `guardPermissions`。許すのは全画面と、クリップボードへの書き込みだけ）。端末の OSC 52（コピーの依頼）は、Claude Code のセッションで、人が直前に操作したときだけ受け付け、記録の再生中は受け付けない。
 15. セットアップ担当の事前の許可（`SETUP_TOOLS`）に、セッションを起動・入力するツール（`profile_run`・`session_*` の書き込み）を入れない。
 16. **経営の、人の仕事は、画面だけ**：目標（`GOALS.md`）の保存・確認・承認・却下・承認として記録・緊急停止（事業・全体）・仕組みの導入・全体・戦略の指定（`settings.hqBusiness`）・部門の割り当て（`session:dept`）・社長と秘書の起動（`company:startLead`・`company:startSecretary`）は、IPC（`company:*`・`session:dept`）だけ。MCP は読むだけ（`company_overview`・`company_get`。単体試験が検査する）。社長・全体・戦略部門・秘書は、AI からは付けない・起動しない・起こさない・戻さない（`HUMAN_DEPTS`）。
+17. **送り主を確かめる（なりすましを防ぐ）**：Hub が起動する Claude Code のセッションには、セッションごとの MCP の合言葉を渡す（`--mcp-config` の `${BLH_HUB_TOKEN}`。起動のたびに作り直し、前のものは無効。共通の合言葉は渡さない）。MCP は合言葉から呼び出し元のセッションを割り出し、`session_send`・`session_create`・`setup_agent_start` の `from`、`work_claim`・`work_release` の `owner` が呼び出し元と違えば断る。見出しは、確かめた送り主で付ける。共通の合言葉（Hub の外の claude・試験の道具）からの名乗りには、見出しの末尾に「（名乗り・未確認）」を付ける。**見出しの頭「【送信元：」は変えない**（会話の記録と、AI の見分け〔自己紹介〕は、この頭で「AI からの文」と判断する。変えると、AI の文が人の発言に見える）。同じ利用者のほかのプロセスが、セッションの環境変数を読むことまでは防げない（強い境界ではなく、名乗りの偽りを防ぐもの）。
 
 ## 版（V2 以降）
 - `package.json` の `hubVersion`（V8 など）が、版の名前。`version` は `<n>.<小さな修正>.0`（V8 → `8.0.0`、V8 の修正 → `8.1.0`）。
 - 版つきの Hub は、自分のデータの置き場（`%APPDATA%\buildersloop-hub-v<n>`）と MCP のポート（17890＋n）を持つ。**初回だけ**、直前の版（無ければ、それより前の版・版のない旧版）の hub.json をコピーして、新しい合言葉を作る（`store.findInheritSource`）。旧版と同時に動かせる。同じ会話（セッション）を、2 つの Hub で同時に再開しない。
-- 名簿と自己紹介：起動・再開のたびに、`identity/<id>.md` を書いて渡す（名前・役割・ID・同じ事業の仲間・組織のルール）。MCP の `whoami`・`directory`、`session_send` の `from` と名前指定。`from` は自己申告（MCP は全セッション共通の入口で、呼び出し元を確かめられない）。
+- 名簿と自己紹介：起動・再開のたびに、`identity/<id>.md` を書いて渡す（名前・役割・ID・同じ事業の仲間・組織のルール）。MCP の `whoami`・`directory`、`session_send` の `from` と名前指定。Hub が起動したセッションからの呼び出しは、セッションごとの合言葉で呼び出し元を確かめる（不変条件 17。`from` は省いてよく、違う `from` は断る）。共通の合言葉（Hub の外の claude・`test/hubctl.js`）からの `from` は、自己申告のまま（見出しに「（名乗り・未確認）」）。Claude Code は、`--mcp-config` で渡した同じ名前のサーバー（`buildersloop-hub`）を、利用者の範囲の登録より優先し、`${…}` を環境変数から展開する（Claude Code 2.1.346 で確かめた。資料には書かれていないので、版が変わったら確かめ直す。効かなくなっても、共通の合言葉で「名乗り・未確認」になるだけで、安全な側に倒れる）。
 
 ## 改良の回し方（Issue → 版）
 1. 要望・不具合は、GitHub の Issue にする（テンプレートあり）。版ごとのマイルストーン（V9・V10…）に振り分ける。

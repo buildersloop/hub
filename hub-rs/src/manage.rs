@@ -575,6 +575,11 @@ impl Hub {
 
     // ---- セットアップ担当：初期設定を行う Claude Code を起動する（設定用のツールだけを、事前に許可）
     pub fn start_setup_agent(self: &Arc<Self>, task: Option<&str>, from: Option<&str>, by: By) -> Result<Value> {
+        self.start_setup_agent_v(task, from, false, by)
+    }
+
+    /// from_verified：from を、Hub がセッションごとの合言葉で確かめた（MCP の呼び出し元）
+    pub fn start_setup_agent_v(self: &Arc<Self>, task: Option<&str>, from: Option<&str>, from_verified: bool, by: By) -> Result<Value> {
         let file = self.store.dir().join("setup-agent-role.md");
         let org = self.store.data.lock().settings.org_rules.clone();
         let role = format!("{SETUP_ROLE}{}", org_rules_block(&org));
@@ -592,7 +597,7 @@ impl Hub {
         }
         if let (Some(t), By::Agent) = (task, by) {
             Hub::assert_agent_text(t)?;
-            first = format!("{}{first}", self.sender_tag(from)); // 見出しは、いちばん先頭に
+            first = format!("{}{first}", self.sender_tag_v(from, from_verified)); // 見出しは、いちばん先頭に
         }
         let biz = {
             let d = self.store.data.lock();

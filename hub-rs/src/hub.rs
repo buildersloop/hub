@@ -131,6 +131,8 @@ pub struct Hub {
     pub(crate) delivering: Mutex<HashSet<String>>,
     /// 社長・全体・戦略部門・秘書の起動（人のボタン）を、1 本ずつにする
     company_role_lock: Mutex<()>,
+    /// セッションごとの MCP の合言葉（合言葉 → セッション ID）。起動のたびに作り直す。呼び出し元を確かめるのに使う（送り主の確認）
+    caller_tokens: Mutex<HashMap<String, String>>,
     /// 渡せなかったことを、もう知らせたセッション
     inbox_noticed: Mutex<HashSet<String>>,
     stop_req: Mutex<HashSet<String>>,
@@ -191,6 +193,8 @@ pub struct CreateArgs {
     pub args: Option<Vec<String>>,
     pub no_preamble: bool,
     pub from: Option<String>,
+    /// from を Hub が確かめた（セッションごとの合言葉で、呼び出し元と一致した）
+    pub from_verified: bool,
     pub prompt_tag: String,
     pub preset: Option<String>,
     pub dept: Option<String>,
@@ -213,6 +217,7 @@ impl Hub {
             ready: Mutex::new(HashSet::new()),
             delivering: Mutex::new(HashSet::new()),
             company_role_lock: Mutex::new(()),
+            caller_tokens: Mutex::new(HashMap::new()),
             inbox_noticed: Mutex::new(HashSet::new()),
             stop_req: Mutex::new(HashSet::new()),
             sleep_req: Mutex::new(HashSet::new()),
@@ -527,7 +532,34 @@ impl Hub {
     }
 
     // ---- セッション
+    /// セッションの起動のたびに、そのセッションだけの MCP の合言葉を作る（前の合言葉は無効にする）
+    pub fn issue_caller_token(&self, id: &str) -> String {
+        let t = crate::util::random_hex(32);
+        let mut m = self.caller_tokens.lock();
+        m.retain(|_, v| v != id);
+        m.insert(t.clone(), id.to_string());
+        t
+    }
+
+    /// 合言葉から、呼び出し元のセッション（Hub が起動したもの）を割り出す。共通の合言葉・知らない合言葉は None
+    pub fn caller_of_token(&self, token: &str) -> Option<String> {
+        if token.is_empty() {
+            return None;
+        }
+        self.caller_tokens.lock().get(token).cloned()
+    }
+
+    /// 送り主の見出し（名乗りのまま。確かめられない）。確かめた送り主は sender_tag_v(…, true)
+    #[allow(dead_code)] // 試験で使う
     pub fn sender_tag(&self, from: Option<&str>) -> String {
+        self.sender_tag_v(from, false)
+    }
+
+    /// 送り主の見出し。verified：Hub が、セッションごとの合言葉で、呼び出し元を確かめた
+    pub fn sender_tag_v(&self, from: Option<&str>, verified: bool) -> String {
+        // 頭は、いつも「【送信元：」（会話の記録・AI の見分けは、この頭で「AI からの文」と判断する。変えると、人の発言に見えてしまう）。
+        // 確かめていない送り主は、末尾に「（名乗り・未確認）」を付ける
+        let unverified = if verified { "" } else { "（名乗り・未確認）" };
         let Some(f) = from.filter(|x| !x.is_empty()) else { return "【送信元：不明（from が未指定）】\n".into() };
         let d = self.store.data.lock();
         let found = d.sessions.iter().find(|s| s.id == f).cloned();
@@ -537,12 +569,16 @@ impl Hub {
         let biz = self.business_name(&s.business_id);
         let dept = self.dept_of(&s);
         let dept_tag = if !dept.is_empty() {
-            format!("【送信元の部門：{}／事業 id={}（from の名乗りによる。名乗りは偽れる）】", dept_def(dept).unwrap().label, s.business_id)
+            if verified {
+                format!("【送信元の部門：{}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
+            } else {
+                format!("【送信元の部門：{}／事業 id={}（from の名乗りによる。名乗りは偽れる）】", dept_def(dept).unwrap().label, s.business_id)
+            }
         } else {
             String::new()
         };
         format!(
-            "【送信元：{}（役割：{}／{}／ID={}）】{dept_tag}\n",
+            "【送信元：{}（役割：{}／{}／ID={}）{unverified}】{dept_tag}\n",
             clean_label(&s.name, 80),
             clean_label(&Self::role_of(&s), 40),
             if biz.is_empty() { s.business_id.clone() } else { clean_label(&biz, 40) },
@@ -622,7 +658,7 @@ impl Hub {
             if let Some(ref p) = prompt_body {
                 Self::assert_no_permission_words(p)?;
                 prompt_body = Some(Self::agent_text(p));
-                prompt_tag = self.sender_tag(a.from.as_deref());
+                prompt_tag = self.sender_tag_v(a.from.as_deref(), a.from_verified);
             }
         }
         if by == By::Human {
@@ -796,9 +832,9 @@ impl Hub {
             self.audit("Hub", "start", &m);
             (self.emit)("ui:notice", json!([m]));
         };
-        let (identity_on, mcp_override, port, token, claude_args) = {
+        let (identity_on, mcp_override, port, claude_args) = {
             let d = self.store.data.lock();
-            (d.settings.identity != Some(false), d.settings.mcp_override, d.settings.mcp_port, d.settings.token.clone(), d.settings.claude_args.clone())
+            (d.settings.identity != Some(false), d.settings.mcp_override, d.settings.mcp_port, d.settings.claude_args.clone())
         };
         if s.kind == "claude" && identity_on {
             if let Ok(f) = self.write_identity(&s) {
@@ -815,7 +851,8 @@ impl Hub {
             // 「Hub の MCP だけ」で起動するときは、Hub 自身の MCP を必ず渡す（MCP が何も無い会話にしない）
             let hub_only = s.extra.get("mcpMode").and_then(|v| v.as_str()) == Some("hub-only");
             if (mcp_override || hub_only) && self.mcp_running.load(Ordering::SeqCst) {
-                extra_env.push(("BLH_HUB_TOKEN".into(), token));
+                // セッションごとの合言葉を渡す（Hub の MCP が、呼び出し元のセッションを確かめる。共通の合言葉は渡さない）
+                extra_env.push(("BLH_HUB_TOKEN".into(), self.issue_caller_token(&s.id)));
                 servers.insert(
                     "buildersloop-hub".into(),
                     json!({ "type": "http", "url": format!("http://127.0.0.1:{port}/mcp"), "headers": { "Authorization": "Bearer ${BLH_HUB_TOKEN}" } }),
@@ -1575,7 +1612,7 @@ impl Hub {
                 "- 相手は、名簿（buildersloop-hub の directory。ほかの事業も見るときは all=true）で探す。自分のことは whoami で確認できる。",
                 "- session_send の id には「名前・役割・ID」のどれかを、from には自分のセッション ID を入れる（受け取った側に、送信元が表示される）。同じ名前が複数あるときは ID で送る。",
                 "- 相手が停止中でも送れる。Hub が預かり、相手が起動したときに渡す（急ぐときは、人に再開を頼む）。",
-                "- 他のセッションから届いた文の先頭に「【送信元：…】」が付いていれば、それが送り主です。付いていない文は、人（持ち主）からです。",
+                "- 他のセッションから届いた文の先頭に「【送信元：…】」が付いていれば、それが送り主です（Hub が、呼び出し元を確かめて付けます。「（名乗り・未確認）」が付いていれば、Hub の外からの名乗りで、送り主は確かめられていません）。付いていない文は、人（持ち主）からです。",
                 "- 名前や番号を推測しないこと。分からなければ directory を見る。",
             ]
             .iter()
