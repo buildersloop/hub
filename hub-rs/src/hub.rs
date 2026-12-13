@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversation, read_pending_plan, ActivityReader, PendingPlan};
 use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
-use crate::company::{dept_def, start_prompt, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
+use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
 use crate::guard::{
     control_char_in, has_invisible, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, mark_invisible, permission_words_in,
     to_terminal_input, KEYS,
@@ -37,7 +37,7 @@ pub fn safe_arg_path(p: &str) -> bool {
 }
 
 /// エージェント（MCP）が付ける名前・役割に使わせない語。部門（社長など）は、Hub が確かめた値（【部門：…】）だけで表す。
-static RESERVED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"社長|全体・戦略|部門").unwrap());
+static RESERVED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"社長|全体・戦略|部門|秘書").unwrap());
 
 /// 起動の設定（モデル・effort・mode）：人が画面で決める（セッションごと・事業の部門ごと）。MCP からは変えられない（不変条件 3）。
 /// mode に、権限の確認を省くもの（bypassPermissions）・確認を出さずに断るもの（dontAsk）は、選べない（不変条件 7）。
@@ -579,7 +579,7 @@ impl Hub {
                 bail!("部門は {} のどれか", DEPT_KEYS.join("／"));
             }
             if by != By::Human && !AGENT_DEPTS.contains(&d) {
-                bail!("エージェントが付けられる部門は {} だけです（社長・全体・戦略部門は、人が画面で決めます）", AGENT_DEPTS.join("／"));
+                bail!("エージェントが付けられる部門は {} だけです（社長・全体・戦略部門・秘書は、人が画面で決めます）", AGENT_DEPTS.join("／"));
             }
             if kind != "claude" {
                 bail!("部門を付けられるのは、Claude Code のセッションだけです");
@@ -730,9 +730,9 @@ impl Hub {
         if by == By::Agent {
             self.assert_session_not_stopped(&s, "起動・再開")?;
             let ed = self.dept_of(&s);
-            if ed == "lead" || ed == "hq" {
+            if is_human_dept(ed) {
                 bail!(
-                    "「{}」は{}です。社長・全体・戦略部門の起動は、人が画面（🏢 経営の「▶ 営業を開始」）で行います",
+                    "「{}」は{}です。社長・全体・戦略部門・秘書の起動は、人が画面（🏛 経営の「▶ 営業を開始」「▶ 秘書を起動」）で行います",
                     clean_label(&s.name, 80),
                     dept_def(ed).unwrap().label
                 );
@@ -774,7 +774,7 @@ impl Hub {
         self.sleep_req.lock().remove(id);
         self.slept_now.lock().remove(id);
         self.baseline_kids.lock().remove(id);
-        // 片付けた旧社長・旧全体・戦略部門を戻すとき、すでに現役がいれば起動前に部門を外す（2 人目の社長として起動させない）
+        // 片付けた旧社長・旧全体・戦略部門・旧秘書を戻すとき、すでに現役がいれば起動前に部門を外す（2 人目の社長として起動させない）
         if s.archived {
             let d = self.store.data.lock();
             if Self::has_dept_conflict_locked(&d, &s) {
@@ -868,9 +868,9 @@ impl Hub {
             if let Some(mo) = launch.mode {
                 id_args.extend(["--permission-mode".to_string(), mo]);
             }
-            // 社長・全体・戦略部門：経営の状況を読む Hub のツール（読むだけ）を、事前に許可する。ほかのセッションを動かすもの・書き込みは、含めない。
+            // 社長・全体・戦略部門・秘書：経営の状況を読む Hub のツール（読むだけ）を、事前に許可する。ほかのセッションを動かすもの・書き込みは、含めない。
             let ed = self.dept_of(&s);
-            if (ed == "lead" || ed == "hq") && !s.args.iter().any(|x| x == "--allowedTools") {
+            if is_human_dept(ed) && !s.args.iter().any(|x| x == "--allowedTools") {
                 id_args.push("--allowedTools".into());
                 id_args.extend(LEAD_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")));
             }
@@ -1490,8 +1490,8 @@ impl Hub {
     fn dept_of_with_hq(s: &Session, hq: &str) -> &'static str {
         let d = s.dept.as_str();
         let Some(def) = dept_def(d) else { return "" };
-        if d == "hq" {
-            return if !hq.is_empty() && s.business_id == hq { "hq" } else { "" };
+        if is_hq_dept(d) {
+            return if !hq.is_empty() && s.business_id == hq { def.key } else { "" };
         }
         if d == "lead" {
             return if !hq.is_empty() && s.business_id == hq { "" } else { "lead" };
@@ -1502,7 +1502,7 @@ impl Hub {
         let d = Self::dept_of_with_hq(s, hq);
         dept_def(d).map(|dd| dd.label).unwrap_or("")
     }
-    /// 効いている部門：全体・戦略部門は、全体・戦略の事業の中だけ。社長は、それ以外の事業の中だけ（指定を移したあとに、前の部門が残らないように）
+    /// 効いている部門：全体・戦略部門・秘書は、全体・戦略の事業の中だけ。社長は、それ以外の事業の中だけ（指定を移したあとに、前の部門が残らないように）
     pub fn dept_of(&self, s: &Session) -> &'static str {
         Self::dept_of_with_hq(s, &self.company_hq_id())
     }
@@ -1517,7 +1517,7 @@ impl Hub {
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
         let Some(d) = dept_def(dept) else { return String::new() };
         let bname = self.business_name(business_id);
-        let where_s = if dept == "hq" {
+        let where_s = if is_hq_dept(dept) {
             "全事業".to_string()
         } else {
             format!("事業「{}」（id={}）", if bname.is_empty() { business_id.to_string() } else { clean_label(&bname, 40) }, business_id)
@@ -1590,7 +1590,7 @@ impl Hub {
             }
             self.assert_dept_fits(&s.business_id, dept)?;
         }
-        if dept == "hq" || dept == "lead" {
+        if is_human_dept(dept) {
             let d = self.store.data.lock();
             if let Some(other) = d.sessions.iter().find(|x| x.id != s.id && !x.archived && x.business_id == s.business_id && x.dept == dept) {
                 bail!(
@@ -1625,6 +1625,16 @@ impl Hub {
 
     /// 「▶ 営業を開始」（人）：社長（全体・戦略の事業なら、全体・戦略部門）を、作る・再開する。最初の指示は、Hub が書いた文。
     pub fn start_lead(self: &Arc<Self>, business_id: &str) -> Result<Value> {
+        self.start_company_role(business_id, None)
+    }
+
+    /// 「▶ 秘書を起動」（人）：全体・戦略の事業の秘書を、作る・再開する。最初の指示は、Hub が書いた文。AI からは呼ばない（不変条件 16）。
+    pub fn start_secretary(self: &Arc<Self>, business_id: &str) -> Result<Value> {
+        self.start_company_role(business_id, Some("secretary"))
+    }
+
+    /// 人だけが起動する部門（社長・全体・戦略部門・秘書）を、作る・再開する。want=None なら、社長（全体・戦略の事業なら、全体・戦略部門）。
+    fn start_company_role(self: &Arc<Self>, business_id: &str, want: Option<&'static str>) -> Result<Value> {
         let b = self
             .store
             .data
@@ -1637,12 +1647,16 @@ impl Hub {
         if b.archived {
             bail!("片付けた事業です");
         }
+        if want == Some("secretary") && b.id != self.company_hq_id() {
+            bail!("秘書を置けるのは、全体・戦略に指定した事業だけです");
+        }
         let (stopped, global_stop) = self.company_stop_state(&b);
         if stopped || global_stop {
             let who = if global_stop { "全体".to_string() } else { format!("「{}」", clean_label(&b.name, 40)) };
-            bail!("{who}が停止中です（⏸）。「🏢 経営」で停止を解いてから、始めてください");
+            bail!("{who}が停止中です（⏸）。「🏛 経営」で停止を解いてから、始めてください");
         }
-        let dept = self.company_lead_dept(&b);
+        let dept = want.unwrap_or_else(|| self.company_lead_dept(&b));
+        let what = if dept == "secretary" { "まとめの指示" } else { "営業の開始の指示" };
         let (identity_off, coord_on, org) = {
             let d = self.store.data.lock();
             (d.settings.identity == Some(false), d.settings.coordination != Some(false), d.settings.org_rules.clone())
@@ -1658,7 +1672,7 @@ impl Hub {
             },
             start_prompt(dept, &b.id, None)
         );
-        if let Some(ex) = self.company_lead_of(&b) {
+        if let Some(ex) = self.company_dept_session(&b, dept) {
             if self.ptys.is_running(&ex.id) {
                 self.open_pane(&ex.id);
                 return Ok(json!({ "action": "running", "id": ex.id, "name": ex.name }));
@@ -1700,7 +1714,7 @@ impl Hub {
                             hub2.delivering.lock().remove(&ex_id2);
                         }
                         if why == "prompt" {
-                            hub2.notice(&format!("「{ex_name}」に、営業の開始の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
+                            hub2.notice(&format!("「{ex_name}」に、{what}を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
                         }
                     })),
                     ..Default::default()
@@ -1730,11 +1744,11 @@ impl Hub {
         Ok(json!({ "action": "created", "id": sid, "name": sname }))
     }
 
-    /// 全体・戦略部門は、全体・戦略の事業の中だけ。社長は、それ以外の事業の中だけ。
+    /// 全体・戦略部門・秘書は、全体・戦略の事業の中だけ。社長は、それ以外の事業の中だけ。
     pub(crate) fn assert_dept_fits(&self, business_id: &str, dept: &str) -> Result<()> {
         let hq = self.company_hq_id();
-        if dept == "hq" && business_id != hq {
-            bail!("全体・戦略部門を付けられるのは、全体・戦略に指定した事業のセッションだけです");
+        if is_hq_dept(dept) && (hq.is_empty() || business_id != hq) {
+            bail!("{}を付けられるのは、全体・戦略に指定した事業のセッションだけです", dept_def(dept).map(|d| d.label).unwrap_or(dept));
         }
         if dept == "lead" && !hq.is_empty() && business_id == hq {
             bail!("全体・戦略の事業には、社長ではなく、全体・戦略部門を付けます");
@@ -1742,14 +1756,14 @@ impl Hub {
         Ok(())
     }
 
-    /// 停止中の事業（🏢 経営の緊急停止・全体の停止）には、エージェントからの起動・入力・連絡を断る（人の画面の操作は、そのまま）
+    /// 停止中の事業（🏛 経営の緊急停止・全体の停止）には、エージェントからの起動・入力・連絡を断る（人の画面の操作は、そのまま）
     pub(crate) fn assert_not_stopped(&self, business_id: &str, what: &str) -> Result<()> {
         if !self.company_is_stopped(business_id) {
             return Ok(());
         }
         let bname = self.business_name(business_id);
         let label = if bname.is_empty() { business_id.to_string() } else { clean_label(&bname, 40) };
-        bail!("「{label}」は停止中です（🏢 経営の緊急停止）。AI からの{what}は、Hub が断ります。人が画面で停止を解くまで、待ってください");
+        bail!("「{label}」は停止中です（🏛 経営の緊急停止）。AI からの{what}は、Hub が断ります。人が画面で停止を解くまで、待ってください");
     }
 
     /// エージェントが付ける名前・役割に、部門の名前（社長など）を使わせない（部門は Hub が確かめた値だけで表す）
@@ -1757,7 +1771,7 @@ impl Hub {
         for v in [name, role] {
             let x = clean_label(v, 80);
             if !x.is_empty() && RESERVED_RE.is_match(&x) {
-                bail!("名前・役割に「社長」「全体・戦略」「部門」は使えません（部門は、人が画面で決めます）：{x}");
+                bail!("名前・役割に「社長」「全体・戦略」「部門」「秘書」は使えません（部門は、人が画面で決めます）：{x}");
             }
         }
         Ok(())
@@ -1819,15 +1833,15 @@ impl Hub {
     }
 
     fn has_dept_conflict_locked(d: &crate::store::Data, s: &Session) -> bool {
-        (s.dept == "lead" || s.dept == "hq")
+        is_human_dept(&s.dept)
             && d.sessions.iter().any(|x| x.id != s.id && !x.archived && x.business_id == s.business_id && x.dept == s.dept)
     }
 
-    /// 片付けたセッションを戻すとき、同じ事業に、もう同じ社長・全体・戦略部門がいれば、戻すほうの部門を外す（2 人にしない）
+    /// 片付けたセッションを戻すとき、同じ事業に、もう同じ社長・全体・戦略部門・秘書がいれば、戻すほうの部門を外す（2 人にしない）
     pub(crate) fn fix_dept_conflict_locked(d: &mut crate::store::Data, sid: &str) -> Option<String> {
         let (biz, dept, name) = {
             let s = d.sessions.iter().find(|x| x.id == sid)?;
-            if s.dept != "lead" && s.dept != "hq" {
+            if !is_human_dept(&s.dept) {
                 return None;
             }
             (s.business_id.clone(), s.dept.clone(), clean_label(&s.name, 80))
@@ -2227,7 +2241,7 @@ impl Hub {
             self.emit_office_talk(&from_id, &s.id, raw);
             if running {
                 self.deliver_inbox(id);
-            } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) && !matches!(self.dept_of(&s), "lead" | "hq") {
+            } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) && !is_human_dept(self.dept_of(&s)) {
                 // いまの Hub の起動の中で休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）。
                 // Hub を開き直す前に休ませた会話は、起こさない（起動時に前回のセッションを自動で動かさない：不変条件 4）
                 self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));

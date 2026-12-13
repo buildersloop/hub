@@ -196,7 +196,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value) -> Result<Value> {
             hub.set_business_note(req(a, "business")?, req(a, "note")?)?;
             text("保存しました")
         }
-        // ---- 経営（全体・戦略部門と、事業ごとの管理）。**読むだけ**。目標の編集・承認・却下・停止・仕組みの導入・全体の指定は、人が画面（🏢 経営）で行う。
+        // ---- 経営（全体・戦略部門と、事業ごとの管理）。**読むだけ**。目標の編集・承認・却下・停止・仕組みの導入・全体の指定は、人が画面（🏛 経営）で行う。
         "company_overview" => text(hub.company_overview(false)),
         "company_get" => {
             let reports = a.get("reports").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(1);
@@ -466,6 +466,8 @@ mod tests {
             "company_report",
             "company_open_target",
             "start_lead",
+            "start_secretary",
+            "start_company_role",
             "create_depts",
             "set_dept",
             "stop_sessions_of",

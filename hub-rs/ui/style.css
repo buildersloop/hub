@@ -89,6 +89,35 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .cl-k-summary { background:#2e2e2e; color:#aaa; }
 .cl-text { flex:1; min-width:0; white-space:pre-wrap; word-break:break-word; line-height:1.5; }
 
+/* 経営（全体・戦略部門・秘書と、事業ごとの管理） */
+.card.cowide { width:1000px; }
+#top button.attn { border-color:#dcdcaa; color:#dcdcaa; }
+.bizco { font-size:11px; color:#dcdcaa; cursor:pointer; }
+.cochips { display:flex; flex-wrap:wrap; gap:4px; margin:0 0 10px; }
+.cochip.on { background:var(--acc); color:#10231f; border-color:var(--acc); }
+.cobadge { margin-left:6px; font-size:11px; color:#dcdcaa; } .cochip.on .cobadge { color:#10231f; }
+.cobox { border:1px solid #444; border-radius:6px; padding:8px 10px; margin:8px 0; background:#202020; }
+.cobox.warn { border-color:#dcdcaa; background:#2b2a1e; } .cobox.stop { border-color:var(--warn); }
+.corow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:4px 0; } .corow .grow { flex:1; }
+.codim { color:var(--dim); font-size:12px; }
+.costop { color:#f0a0a0; font-size:12px; margin:4px 0; }
+.card code.copath { display:inline-block; margin:0; padding:2px 6px; font-size:11px; max-width:380px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; user-select:text; }
+.copre { white-space:pre-wrap; word-break:break-word; background:#141414; border:1px solid #333; border-radius:4px; padding:8px; max-height:320px; overflow:auto; font:12px Consolas,"Yu Gothic UI",monospace; margin:6px 0; }
+.cotable { width:100%; border-collapse:collapse; margin:8px 0; font-size:12px; }
+.cotable th { text-align:left; color:var(--dim); font-weight:400; border-bottom:1px solid #444; padding:4px 6px; }
+.cotable td { border-bottom:1px solid #2e2e2e; padding:5px 6px; } .corow-click { cursor:pointer; } .corow-click:hover { background:#2a2a2a; }
+.coattn { color:#dcdcaa; font-weight:700; } .cowarn { color:#f0a0a0; }
+.coh { margin:14px 0 4px; color:var(--dim); font-size:12px; }
+.coitem { display:flex; gap:8px; align-items:flex-start; padding:6px 8px; margin:4px 0; border:1px solid #3a3a3a; border-radius:5px; }
+.coitem.warn { border-color:#dcdcaa; background:#2b2a1e; } .coitem.ok { border-color:#2f4f45; }
+.cotext { flex:1; min-width:0; line-height:1.6; word-break:break-word; } .coacts { display:flex; gap:4px; flex:none; }
+.cotag { display:inline-block; font-size:11px; padding:0 6px; margin-right:6px; border-radius:8px; background:#37373d; }
+.coprio { display:inline-block; font-size:11px; padding:0 5px; margin-right:6px; border-radius:3px; background:#333; } .coprio.P1 { background:#7a2e22; color:#fff; } .coprio.P2 { background:#5a4a1e; }
+.cosec { border-top:1px solid #333; padding:6px 0; } .cosec > summary { cursor:pointer; color:var(--acc); font-weight:700; padding:4px 0; }
+.cosub { color:var(--dim); font-size:12px; margin:8px 0 2px; } .coline { padding:3px 2px; line-height:1.6; word-break:break-word; border-bottom:1px dashed #2e2e2e; }
+.coline.warn { background:#2b2a1e; }
+.card textarea.cogoals { height:240px; font:12px Consolas,"Yu Gothic UI",monospace; }
+
 /* オフィス表示（上から見たドット絵の事務所） */
 #office { flex:1; min-height:0; min-width:0; position:relative; overflow:hidden; background:#181a20; display:flex; flex-direction:column; }
 #office.off-skin-wood { background:#1d1712; }

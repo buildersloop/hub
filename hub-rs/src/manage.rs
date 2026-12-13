@@ -524,8 +524,8 @@ impl Hub {
                     res.push(json!({ "name": it_name, "action": "飛ばした（停止中の事業のフォルダ）", "id": ex.id }));
                     continue;
                 }
-                if by == By::Agent && matches!(self.dept_of(&ex), "lead" | "hq") {
-                    res.push(json!({ "name": it_name, "action": "飛ばした（社長・全体・戦略部門は、人が画面で起動する）", "id": ex.id }));
+                if by == By::Agent && crate::company::is_human_dept(self.dept_of(&ex)) {
+                    res.push(json!({ "name": it_name, "action": "飛ばした（社長・全体・戦略部門・秘書は、人が画面で起動する）", "id": ex.id }));
                     continue;
                 }
                 if by == By::Agent && ex.kind != "claude" {
@@ -651,8 +651,8 @@ impl Hub {
         if let Some(ex) = existing {
             if by == By::Agent {
                 self.assert_session_not_stopped(&ex, "会話の取り込み")?;
-                if ex.archived && (ex.dept == "lead" || ex.dept == "hq" || matches!(self.dept_of(&ex), "lead" | "hq")) {
-                    bail!("片付けた社長・全体・戦略部門のセッションは、エージェントからは戻せません。人が画面で行ってください");
+                if ex.archived && (crate::company::is_human_dept(&ex.dept) || crate::company::is_human_dept(self.dept_of(&ex))) {
+                    bail!("片付けた社長・全体・戦略部門・秘書のセッションは、エージェントからは戻せません。人が画面で行ってください");
                 }
             }
             let conflict_note = {

@@ -379,7 +379,7 @@ pub struct Session {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub role: Option<String>,
-    /// 経営：部門（hq／lead／dev／qa／security／marketing）
+    /// 経営：部門（hq／lead／secretary／dev／qa／security／marketing）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub dept: String,
     /// 経営：部門を付けた人（human／agent）

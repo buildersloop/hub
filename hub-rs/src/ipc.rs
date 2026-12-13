@@ -310,11 +310,12 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             let _ = std::fs::create_dir_all(dir);
             json!(platform::open_folder(&dir.to_string_lossy()))
         }
-        // ---- 経営（全体・戦略部門と、事業ごとの管理）。目標・承認・却下・停止・仕組みの導入・全体の指定・部門の割り当て・社長の起動は、人（画面）だけ。MCP は読むだけ（不変条件 16）。
+        // ---- 経営（全体・戦略部門と、事業ごとの管理）。目標・承認・却下・停止・仕組みの導入・全体の指定・部門の割り当て・社長と秘書の起動は、人（画面）だけ。MCP は読むだけ（不変条件 16）。
         "company:overview" => hub.company_overview(true),
         "company:badge" => hub.company_badge(),
         "company:get" => hub.company_get(&s(a, 0)?, 1, true)?,
-        "company:report" => json!(hub.company_report(&s(a, 0)?, &opt_s(a, 1))?),
+        // 日報は AI が書いた文：見えない文字を、見える印（⟦?⟧）にして見せる
+        "company:report" => json!(crate::guard::mark_invisible(&hub.company_report(&s(a, 0)?, &opt_s(a, 1))?)),
         "company:setGoals" => {
             // 中身が無い（届いていない）ときは、空で上書きしない
             let text = a.get(1).and_then(|v| v.as_str()).ok_or_else(|| anyhow!("目標の内容（文字列）が必要です"))?;
@@ -337,6 +338,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             r
         }
         "company:startLead" => hub.start_lead(&s(a, 0)?)?,
+        // 秘書の起動（人の画面だけ。全体・戦略の事業の中だけ）
+        "company:startSecretary" => hub.start_secretary(&s(a, 0)?)?,
         "company:createDepts" => hub.create_depts(&s(a, 0)?, None)?,
         "company:openDir" => json!(platform::open_folder(&hub.company_open_target(&s(a, 0)?)?)),
         "session:dept" => hub.set_dept(&s(a, 0)?, &opt_s(a, 1))?,
@@ -364,6 +367,7 @@ mod tests {
         assert!(allowed("company:approve"));
         assert!(allowed("session:dept"));
         assert!(allowed("session:launchGet"));
+        assert!(allowed("company:startSecretary"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
         assert!(!allowed("evil:x"));

@@ -58,13 +58,15 @@ function renderSide() {
       const list = S.sessions.filter((s) => s.businessId === b.id);
       const head = el('div', { className: 'biz' + (S.current === b.id ? ' cur' : ''), onclick: () => { S.current = b.id; api('ui:set', { currentBusiness: b.id }); renderSide(); renderAcct(); } },
         el('span', { className: 'caret', textContent: collapsed.has('biz:' + b.id) ? '▸' : '▾', title: 'セッションの一覧を開閉', style: 'width:12px;color:#888', onclick: (e) => { e.stopPropagation(); toggleCollapsed('biz:' + b.id); } }), el('span', { className: 'dot', style: `background:${b.color}` }), el('span', { textContent: b.name, style: 'flex:1' }),
+        ...bizCompanyBadge(b),
         el('span', { textContent: list.filter((s) => s.status === 'running').length ? `● ${list.filter((s) => s.status === 'running').length}` : '', style: 'color:#4ec9b0;font-size:11px' }));
       const hide = collapsed.has('biz:' + b.id);
-      const rows = hide ? [] : list.map((s) => el('div', { className: 'sess' + (S.ui.open?.includes(s.id) ? ' open' : ''), title: (s.role ? `役割：${s.role}\n` : '') + `ID：${s.id}\n` + (s.note || s.cwd) + (s.inbox ? `\n預かっている連絡：${s.inbox} 件` : ''), onclick: () => (S.ui.view === 'office' ? openFromOffice(s.id) : api('session:openPane', s.id)), ondblclick: () => rename(s) },
-        el('span', { className: 'dot ' + dotClass(s) }), el('span', { className: 'nm', textContent: (s.kind === 'shell' ? '⌨ ' : '') + s.name }),
+      const rows = hide ? [] : list.map((s) => el('div', { className: 'sess' + (S.ui.open?.includes(s.id) ? ' open' : ''), title: (s.role ? `役割：${s.role}\n` : '') + (s.dept ? `部門：${deptName(s.dept)}\n` : '') + (s.launch ? `起動の設定：${launchText(s.launch)}\n` : '') + `ID：${s.id}\n` + (s.note || s.cwd) + (s.inbox ? `\n預かっている連絡：${s.inbox} 件` : ''), onclick: () => (S.ui.view === 'office' ? openFromOffice(s.id) : api('session:openPane', s.id)), ondblclick: () => rename(s) },
+        el('span', { className: 'dot ' + dotClass(s) }), el('span', { className: 'nm', textContent: (s.kind === 'shell' ? '⌨ ' : '') + (S.company && S.company.planSessions && S.company.planSessions[s.id] ? '📝 ' : '') + (DEPT_ICON[s.dept] || '') + s.name }),
         ...(s.inbox ? [el('span', { className: 'inbox', textContent: '📨' + s.inbox, title: `預かっている連絡：${s.inbox} 件（起動して、入力を受けられるようになると渡します）。押すと中身を見られます`, onclick: (e) => { e.stopPropagation(); openInbox(s); } })] : []),
         el('span', { className: 'acts' },
-          ...(s.kind === 'claude' ? [el('button', { textContent: '🔌' + ((s.mcp || []).length ? (s.mcp || []).length : ''), title: 'MCP の接続（このセッションで使うサービスを選ぶ）', onclick: (e) => { e.stopPropagation(); openSessionMcp(s); } })] : []),
+          ...(s.kind === 'claude' ? [el('button', { textContent: '🔌' + ((s.mcp || []).length ? (s.mcp || []).length : ''), title: 'MCP の接続（このセッションで使うサービスを選ぶ）', onclick: (e) => { e.stopPropagation(); openSessionMcp(s); } }),
+            el('button', { textContent: '⚙', title: '起動の設定（モデル・effort・mode）' + (s.launch ? '：' + launchText(s.launch) : ''), onclick: (e) => { e.stopPropagation(); openSessionLaunch(s); } })] : []),
           el('button', { textContent: '🏷', title: '役割を設定（名簿に出る。他の AI が、あなたの役割を知るために使う）', onclick: (e) => { e.stopPropagation(); const r = prompt('役割（例：セキュリティ）', s.role || ''); if (r !== null) api('session:role', s.id, r); } }),
           s.status === 'running' ? el('button', { textContent: '■', title: '停止', onclick: (e) => { e.stopPropagation(); api('session:stop', s.id); } })
             : el('button', { textContent: '▶', title: '再開（続きから）', onclick: (e) => { e.stopPropagation(); api('session:start', s.id); } }),
@@ -756,6 +758,333 @@ async function openChatLog() {
   load();
 }
 
+// ---------------------------------------------------------------- 経営（全体・戦略部門・秘書と、事業ごとの管理）
+// 形は、各事業の作業フォルダの company/（GOALS・BACKLOG・DECISIONS・APPROVALS・reports・STOP）。社長（Claude Code）が読み書きする。
+// 人（オーナー）の仕事（目標を書く・承認／却下・緊急停止・日報を読む・社長と秘書の起動）を、ここで行う。エージェント（MCP）からは、読むだけ。
+// AI が書いた文（やること・判断の記録・承認待ち・日報・計画の本文）は、Hub が見えない文字を ⟦?⟧ の印にして渡す。ここでは textContent でだけ出す。
+const DEPT_OPTS = [['', '（部門なし）'], ['lead', '社長'], ['hq', '全体・戦略部門'], ['secretary', '秘書'], ['dev', '開発部'], ['qa', '品質保証部'], ['security', 'セキュリティ部'], ['marketing', 'マーケティング部']];
+const DEPT_ICON = { lead: '👔 ', hq: '★ ', secretary: '✎ ' };
+const HQ_ONLY_DEPTS = ['hq', 'secretary'];   // 全体・戦略の事業の中だけに置ける部門
+const INV_MARK = '⟦?⟧';
+const deptName = (d) => (DEPT_OPTS.find((x) => x[0] === d) || ['', ''])[1];
+let coScope = 'all';
+const coDraft = {};   // 目標の書きかけ（事業 id → { text, base }）。画面を描き直しても残す
+async function refreshCompanyBadge() {
+  if (document.hidden) return;
+  const r = await window.hub.invoke('company:badge');
+  if (!r.ok) return;
+  const changed = JSON.stringify(S.company) !== JSON.stringify(r.value);
+  S.company = r.value;
+  const p = r.value.pending, u = r.value.unverified;
+  const parts = [...(r.value.globalStop ? ['⏸ 全体停止中'] : []), ...(r.value.plans ? ['📝 計画 ' + r.value.plans] : []), ...(p ? ['承認待ち ' + p] : []), ...(u ? ['⚠ ' + u] : [])];
+  const b = $('#btnCompany');
+  b.textContent = '🏛 経営' + (parts.length ? `（${parts.join('・')}）` : '');
+  b.classList.toggle('attn', parts.length > 0);
+  if (changed && $('#modal').classList.contains('hidden')) renderSide();
+}
+// 左の一覧の事業の行に出す、経営の印（計画・承認待ち・記録の無い [x]・停止）
+function bizCompanyBadge(b) {
+  const cb = S.company && S.company.by && S.company.by[b.id];
+  const t = cb ? `${cb.plans ? '📝' + cb.plans : ''}${cb.pending ? '📋' + cb.pending : ''}${cb.unverified ? '⚠' : ''}${cb.stopped ? '⏸' : ''}` : '';
+  if (!t) return [];
+  return [el('span', { className: 'bizco', textContent: t,
+    title: `経営：${cb.plans ? `計画の承認待ち ${cb.plans} 件・` : ''}承認待ち ${cb.pending} 件${cb.unverified ? `・画面の承認の記録が無い [x] ${cb.unverified} 件` : ''}${cb.stopped ? '・停止中' : ''}（押すと「🏛 経営」）`,
+    onclick: (e) => { e.stopPropagation(); openCompany(b.id); } })];
+}
+const coH = (t) => el('h4', { className: 'coh', textContent: t });
+const coSection = (title, open, ...kids) => el('details', { className: 'cosec', open: !!open }, el('summary', { textContent: title }), ...kids.filter((k) => k !== ''));
+const hasMark = (t) => String(t || '').includes(INV_MARK);
+const markNote = (what) => el('div', { className: 'costop', textContent: `⚠ ${what}に、見えない文字（幅のない文字・文字の向きの制御）があります（${INV_MARK} の所）。見た目と中身が違うおそれがあります。` });
+// 画面の操作を 1 つ行い、結果を出して、経営の画面を開き直す
+async function coDo(ch, args, okMsg, reopen) {
+  const r = await window.hub.invoke(ch, ...args);
+  if (!r.ok) { toast(r.error); return null; }
+  if (okMsg) toast(okMsg);
+  refreshCompanyBadge();
+  openCompany(reopen || coScope);
+  return r.value;
+}
+function approvalRow(bid, bname, x, showBiz) {
+  return el('div', { className: 'coitem' + (x.invisible ? ' warn' : '') },
+    el('div', { className: 'cotext' }, showBiz ? el('span', { className: 'cotag', textContent: bname }) : '', el('span', { className: 'codim', textContent: x.date ? x.date + '　' : '' }), el('span', { textContent: x.text }),
+      x.invisible ? el('div', { className: 'costop', textContent: `⚠ 見えない文字（幅のない文字・文字の向きの制御）があります（${INV_MARK} の所）。見た目と中身が違うおそれがあるので、承認できません。却下して、社長に書き直してもらってください。` }) : ''),
+    el('div', { className: 'coacts' },
+      el('button', { className: 'on', textContent: '承認', disabled: !!x.invisible, onclick: () => { if (confirm(`次を承認します。社長は、これを実行してよくなります。\n\n${x.text}\n\nよいですか？`)) coDo('company:approve', [bid, x.key], '承認しました（Hub に記録しました）'); } }),
+      el('button', { textContent: '却下', onclick: () => { if (confirm(`次を却下します（APPROVALS.md から、この行を消します）。\n\n${x.text}\n\nよいですか？`)) coDo('company:reject', [bid, x.key], '却下しました'); } })));
+}
+function unverifiedRow(bid, bname, x, showBiz) {
+  return el('div', { className: 'coitem warn' },
+    el('div', { className: 'cotext' }, showBiz ? el('span', { className: 'cotag', textContent: bname }) : '', '⚠ ', el('span', { className: 'codim', textContent: x.date ? x.date + '　' : '' }), el('span', { textContent: x.text }),
+      el('div', { className: 'codim', textContent: '[x] になっていますが、使える承認の記録がありません（手で [x] にした・以前からある・承認なしで実行済みにした・同じ承認を 2 回以上使った・使わないまま期限（14 日）が過ぎた・AI が書き換えた、のどれかです）。社長は、記録の無いものを実行しません。' }),
+      x.invisible ? el('div', { className: 'costop', textContent: `⚠ 見えない文字があります（${INV_MARK} の所）。見た目と中身が違うおそれがあります。` }) : ''),
+    el('div', { className: 'coacts' },
+      el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。社長は、これを実行してよくなります。\n\n${x.text}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } })));
+}
+const runText = (who) => (who ? `${who.name}（${who.status === 'running' ? '動作中' : '停止中'}）` : '');
+function leadBtn(b) {
+  const stopped = !!(b.stopped || b.globalStop);
+  return el('button', { className: 'on', textContent: b.hq ? '▶ 全体・戦略部門を動かす' : '▶ 営業を開始', disabled: stopped, style: stopped ? 'opacity:.45;cursor:not-allowed' : '',
+    title: stopped ? '停止中です。停止を解いてから始めます' : (b.hq ? '全体・戦略部門' : '社長') + 'を起動（いなければ作る）して、Hub が書いた「始めてください」の指示を渡します。動いていれば、前に出すだけです。',
+    onclick: async () => {
+      const r = await window.hub.invoke('company:startLead', b.id);
+      if (!r.ok) return toast(r.error);
+      closeModal();
+      toast(r.value.action === 'running' ? `「${r.value.name}」は、もう動いています` : r.value.action === 'resumed' ? `「${r.value.name}」を再開して、始めるよう頼みました` : `「${r.value.name}」を作って、始めるよう頼みました`);
+    } });
+}
+// 秘書（オーナー付きの補佐）：全体・戦略の事業だけ。人の画面だけが起動する（AI からは起動しない）。
+function secretaryBtn(b) {
+  const stopped = !!(b.stopped || b.globalStop);
+  return el('button', { className: 'on', textContent: '▶ 秘書を起動', disabled: stopped, style: stopped ? 'opacity:.45;cursor:not-allowed' : '',
+    title: stopped ? '停止中です。停止を解いてから起動します' : '秘書を起動します（いなければ作る・いれば続きから再開）。Hub が書いた「まとめを作ってください」の指示を渡します。動いていれば、前に出すだけです。秘書は、全事業の日報・承認待ち・計画の承認待ちを読んで、あなたが読む「まとめ」を作ります。承認・却下・停止はしません。',
+    onclick: async () => {
+      const r = await window.hub.invoke('company:startSecretary', b.id);
+      if (!r.ok) return toast(r.error);
+      closeModal();
+      toast(r.value.action === 'running' ? `「${r.value.name}」は、もう動いています` : r.value.action === 'resumed' ? `「${r.value.name}」を再開して、まとめを頼みました` : `「${r.value.name}」を作って、まとめを頼みました`);
+    } });
+}
+const STOP_HELP = '緊急停止：停止中は、AI からの、セッションの起動・入力・連絡を、Hub が断ります（人の画面の操作は、そのまま）。社長・全体・戦略部門・秘書は、停止を見たら、作業をせずに終えます。';
+const askKill = (what) => confirm(`いま動いている、${what}の Claude Code のセッションも止めますか？\n\nOK：止める（会話は保存され、あとで再開できます）\nキャンセル：動かしたままにする（AI からの入力は、Hub が断ります）`);
+function stopBtn(b) {
+  const on = !!b.stopped;
+  return el('button', { className: on ? 'on' : '', textContent: on ? '▶ 停止を解く' : '⏸ 停止', title: STOP_HELP,
+    onclick: () => {
+      if (on) return coDo('company:setStop', [b.id, false, false], '再開しました');
+      if (!confirm(`「${b.name}」を停止します。この事業への、AI からのセッションの起動・入力・連絡を、Hub が断ります。よいですか？`)) return;
+      coDo('company:setStop', [b.id, true, askKill('この事業')], '停止しました');
+    } });
+}
+function globalStopBtn(on) {
+  return el('button', { className: on ? 'on' : '', textContent: on ? '▶ 全体の停止を解く' : '⏸ 全体を停止', title: STOP_HELP,
+    onclick: () => {
+      if (on) return coDo('company:setGlobalStop', [false, false], '全体を再開しました');
+      if (!confirm('全体（すべての事業）を停止します。すべての事業で、AI からのセッションの起動・入力・連絡を、Hub が断ります。よいですか？')) return;
+      coDo('company:setGlobalStop', [true, askKill('すべての事業')], '全体を停止しました');
+    } });
+}
+// 全体・戦略に指定する：その事業に社長がいれば、全体・戦略部門に移すか、部門を外すかを聞く
+async function setHqFlow(id) {
+  const g = await window.hub.invoke('company:get', id);
+  const lead = g.ok && (g.value.departments || []).find((x) => x.dept === 'lead');
+  const leadTo = lead && confirm(`この事業には「社長」（${lead.name}）がいます。全体・戦略の事業には、社長ではなく「全体・戦略部門」を置きます。\n\nOK：${lead.name} を、全体・戦略部門に移す\nキャンセル：${lead.name} の部門を外す`) ? 'hq' : '';
+  coDo('company:setHq', [id, leadTo], '決めました', 'all');
+}
+function installBtn(b) {
+  return el('button', { className: 'on', textContent: '仕組みを入れる', title: '作業フォルダの company/ に、GOALS・BACKLOG・DECISIONS・APPROVALS・reports を作ります（あるファイルは、そのまま）',
+    onclick: () => {
+      if (!confirm(`「${b.name}」の作業フォルダに company/ を作り、管理のファイル（GOALS・BACKLOG・DECISIONS・APPROVALS・reports）を入れます。あるファイルは、上書きしません。よいですか？\n\n${b.dir}`)) return;
+      coDo('company:install', [b.id], '入れました', b.id);
+    } });
+}
+async function openCompany(scope = coScope) {
+  const r = await window.hub.invoke('company:overview');
+  if (!r.ok) return toast(r.error);
+  const ov = r.value;
+  if (scope !== 'all' && !ov.businesses.some((b) => b.id === scope)) scope = 'all';
+  coScope = scope;
+  const chip = (id, label, extra) => el('button', { className: 'cochip' + (scope === id ? ' on' : ''), onclick: () => openCompany(id) }, label, ...(extra ? [el('span', { className: 'cobadge', textContent: extra })] : []));
+  const chips = el('div', { className: 'cochips' }, chip('all', '🏛 全体'),
+    ...ov.businesses.map((b) => chip(b.id, (b.hq ? '★ ' : '') + b.name, [(b.pendingItems || []).length ? `承認 ${b.pendingItems.length}` : '', b.stopped || b.globalStop ? '⏸' : ''].filter(Boolean).join(' '))));
+  const body = scope === 'all' ? await coAll(ov) : await coBiz(scope);
+  modal([el('h3', { textContent: '🏛 経営' }), chips, ...body,
+    el('div', { className: 'btns' }, el('button', { textContent: '更新', onclick: () => openCompany(coScope) }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))], true);
+  $('#modal .card').classList.add('cowide');
+}
+async function coAll(ov) {
+  const live = ov.businesses;
+  const hq = live.find((b) => b.hq);
+  const out = [el('p', { textContent: 'あなた（オーナー）の仕事は、目標を書く・承認する・日報を読む、の 3 つです。各事業の社長（Claude Code）は、作業フォルダの company/ のファイルを使って、部門（開発・品質保証・セキュリティ・マーケティング）に仕事を振ります。全体・戦略部門は、全事業を見て、方針を社長に伝えます。秘書は、あなた付きの補佐で、全事業の日報・承認待ちを読んで「まとめ」を作ります（承認・却下・停止はしません）。' }),
+    el('div', { className: 'cobox' + (ov.globalStop ? ' stop' : '') }, el('div', { className: 'corow' }, el('b', { textContent: ov.globalStop ? '⏸ 全体を停止しています' : '全体の緊急停止' }),
+      el('span', { className: 'codim', textContent: 'すべての事業で、AI からのセッションの起動・入力・連絡を、Hub が断ります（人の画面の操作は、そのまま）。' }), el('span', { className: 'grow' }), globalStopBtn(ov.globalStop)))];
+  if (!hq) {
+    const sel = el('select', { style: 'width:auto' }, ...live.map((b) => el('option', { value: b.id, textContent: b.name })));
+    out.push(el('div', { className: 'cobox warn' },
+      el('div', { textContent: '「全体・戦略」にする事業が、まだ決まっていません。全体の目標・日報・承認は、その事業の作業フォルダの company/ に置きます（ほかの事業と同じ形）。全体・戦略部門と秘書は、この事業に置きます。' }),
+      el('div', { className: 'corow' }, sel, el('button', { className: 'on', textContent: '全体・戦略にする', onclick: () => { if (sel.value) setHqFlow(sel.value); } }), el('button', { textContent: '＋ 事業を追加', onclick: openBizEditorNew }))));
+  } else {
+    out.push(el('div', { className: 'cobox' + (ov.globalStop ? ' stop' : '') },
+      el('div', { className: 'corow' }, el('b', { textContent: `★ 全体・戦略：${hq.name}` }),
+        el('span', { className: 'codim', textContent: '全体・戦略部門：' + (runText(hq.lead) || 'まだいません') + '　秘書：' + (runText(hq.secretary) || 'まだいません') }), el('span', { className: 'grow' }),
+        ...(hq.installed ? [leadBtn(hq), secretaryBtn(hq)] : [installBtn(hq)]),
+        el('button', { textContent: '全体の目標・日報', onclick: () => openCompany(hq.id) }),
+        el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）')) coDo('company:setHq', [''], '外しました', 'all'); } })),
+      hq.goals ? el('pre', { className: 'copre', textContent: hq.goals.slice(0, 700) }) : el('div', { className: 'codim', textContent: '全体の目標（GOALS.md）が、まだありません。「全体の目標・日報」から書けます。' })));
+  }
+  const th = (t) => el('th', { textContent: t });
+  const rows = live.map((b) => el('tr', { className: 'corow-click', title: 'クリックで、この事業の管理を開く', onclick: () => openCompany(b.id) },
+    el('td', {}, el('span', { className: 'dot', style: `background:${b.color};display:inline-block;margin-right:6px` }), (b.hq ? '★ ' : '') + b.name),
+    ...(b.error ? [el('td', { colSpan: 6, className: 'cowarn', textContent: '読めません：' + b.error })]
+      : !b.installed ? [el('td', { colSpan: 6, className: 'codim', textContent: 'まだ仕組みがありません（company/ なし）' })]
+        : [el('td', { textContent: b.counts.doing }), el('td', { textContent: b.counts.todo }), el('td', { className: b.counts.blocked ? 'cowarn' : '', textContent: b.counts.blocked || '' }),
+          el('td', { className: b.pendingItems.length || b.unverifiedItems.length ? 'coattn' : '', textContent: (b.pendingItems.length || '') + (b.unverifiedItems.length ? ` ⚠${b.unverifiedItems.length}` : '') }),
+          el('td', { textContent: b.latestReport ? b.latestReport.replace(/\.md$/, '') : '—' }),
+          el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
+    el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}` : '—' })));
+  out.push(el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows));
+  const pl = await window.hub.invoke('company:plans', null);
+  if (pl.ok && pl.value.length) out.push(coH(`📝 計画の承認待ち（全事業：${pl.value.length} 件）`), ...pl.value.map((p) => planBox(p, true)));
+  const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => approvalRow(b.id, b.name, x, true)));
+  out.push(coH(`承認待ち（全事業：${pend.length} 件）`), ...(pend.length ? pend : [el('div', { className: 'codim', textContent: 'いまは、ありません。' })]));
+  const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => unverifiedRow(b.id, b.name, x, true)));
+  if (unv.length) out.push(coH(`⚠ 画面の承認の記録が無い [x]（${unv.length} 件）`), ...unv);
+  const gch = live.filter((b) => b.goalsVerified === false);
+  if (gch.length) out.push(coH('⚠ 目標が、画面の外で変わった事業'), ...gch.map((b) => el('div', { className: 'coitem warn' }, el('div', { className: 'cotext', textContent: `${b.name}：GOALS.md が、最後に画面で保存した内容と違います。` }), el('div', { className: 'coacts' }, el('button', { textContent: '見る', onclick: () => openCompany(b.id) })))));
+  return out;
+}
+async function coBiz(id) {
+  const r = await window.hub.invoke('company:get', id);
+  if (!r.ok) return [el('div', { className: 'cobox warn', textContent: r.error })];
+  const c = r.value;
+  if (c.error) return [el('div', { className: 'cobox warn', textContent: '読めません：' + c.error })];
+  const out = [el('div', { className: 'cobox' + (c.stopped || c.globalStop ? ' stop' : '') },
+    el('div', { className: 'corow' }, el('b', { textContent: (c.hq ? '★ 全体・戦略　' : '') + c.name }), el('code', { className: 'copath', textContent: c.dir, title: c.dir }), el('span', { className: 'grow' }),
+      ...(c.installed ? [leadBtn(c), ...(c.hq ? [secretaryBtn(c)] : [])] : [installBtn(c)]), stopBtn(c), el('button', { textContent: 'フォルダを開く', onclick: () => api('company:openDir', c.id) })),
+    el('div', { className: 'codim', textContent: (c.hq ? '全体・戦略部門' : '社長') + '：' + (runText(c.lead) || 'まだいません（「▶」で作ります）') + (c.hq ? '　秘書：' + (runText(c.secretary) || 'まだいません（「▶ 秘書を起動」で作ります）') : '') }),
+    c.globalStop ? el('div', { className: 'costop', textContent: '⏸ 全体が停止中です。AI からの起動・入力・連絡を、Hub が断っています。' }) : c.stopped ? el('div', { className: 'costop', textContent: '⏸ この事業は停止中です。AI からの起動・入力・連絡を、Hub が断っています。' }) : '')];
+  const pl = await window.hub.invoke('company:plans', c.id);
+  if (pl.ok && pl.value.length) out.push(coSection(`📝 計画の承認待ち（${pl.value.length}）`, true, ...pl.value.map((p) => planBox(p))));
+  if (!c.installed) {
+    out.push(el('p', { textContent: 'この事業には、まだ経営のファイル（company/）がありません。「仕組みを入れる」で作ると、社長が使えるようになります。' }), coDepts(c));
+    return out;
+  }
+  // 承認
+  const pend = c.approvals.filter((x) => x.section === 'pending' && !x.checked);
+  const unv = c.approvals.filter((x) => x.checked && !x.approvedInHub);
+  const ok = c.approvals.filter((x) => x.checked && x.approvedInHub);
+  out.push(coSection(`承認待ち（${pend.length}）${unv.length ? `・⚠ 記録なし ${unv.length}` : ''}`, true,
+    ...(pend.length ? pend.map((x) => approvalRow(c.id, c.name, x)) : [el('div', { className: 'codim', textContent: '承認待ちは、ありません。' })]),
+    ...unv.map((x) => unverifiedRow(c.id, c.name, x)),
+    ...(ok.length ? [el('div', { className: 'cosub', textContent: '画面で承認したもの（新しい 10 件）' })] : []),
+    ...ok.slice(-10).reverse().map((x) => el('div', { className: 'coitem ok' }, el('div', { className: 'cotext' }, `✔ ${x.section === 'done' ? '実行済み' : '実行待ち'}　`, el('span', { className: 'codim', textContent: x.date ? x.date + '　' : '' }), el('span', { textContent: x.text }))))));
+  // 目標（書きかけは、画面を描き直しても残す。書きかけのあとにファイルが変わったら、保存させない）
+  const dr = coDraft[c.id];
+  const goals = el('textarea', { className: 'cogoals', value: dr ? dr.text : c.goals, spellcheck: false });
+  goals.oninput = () => { coDraft[c.id] = { text: goals.value, base: coDraft[c.id] ? coDraft[c.id].base : c.goals }; };
+  const saveGoals = async () => {
+    const r = await window.hub.invoke('company:setGoals', c.id, goals.value, coDraft[c.id] ? coDraft[c.id].base : c.goals);
+    if (!r.ok) return toast(r.error);
+    delete coDraft[c.id]; toast('保存しました'); refreshCompanyBadge(); openCompany(c.id);
+  };
+  out.push(coSection('目標（GOALS.md：オーナーが書く）', !!dr || c.goalsVerified === false || !c.goals.trim(),
+    c.goalsVerified === false ? el('div', { className: 'costop', textContent: '⚠ 目標が、最後に画面で保存・確認した内容と違います（画面の外で変わりました）。中身を確かめてください。' }) : '',
+    dr && dr.base !== c.goals ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、目標のファイルが変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
+      : dr ? el('div', { className: 'codim', textContent: '（保存していない書きかけがあります）' }) : '',
+    goals,
+    el('div', { className: 'corow' }, el('button', { className: 'on', textContent: '目標を保存', onclick: saveGoals }),
+      dr ? el('button', { textContent: '書きかけを捨てる', onclick: () => { delete coDraft[c.id]; openCompany(c.id); } }) : '',
+      c.goalsVerified === false && !dr ? el('button', { textContent: 'いまの内容を確かめた', title: '上に出ている内容を、あなたが確かめた目標として記録します', onclick: () => coDo('company:ackGoals', [c.id, c.goals], '記録しました') }) : '')));
+  // バックログ（社長が書いた文。見えない文字は ⟦?⟧ の印）
+  const lines = (label, list) => (list.length ? [el('div', { className: 'cosub', textContent: `${label}（${list.length}）` }),
+    ...list.map((x) => el('div', { className: 'coline' + (hasMark(x.text) ? ' warn' : '') }, x.dept ? el('span', { className: 'cotag', textContent: x.dept }) : '', x.prio ? el('span', { className: 'coprio ' + x.prio, textContent: x.prio }) : '', el('span', { textContent: x.text })))] : []);
+  const tDept = el('select', { style: 'width:auto' }, ...['', 'dev', 'qa', 'security', 'marketing'].map((v) => el('option', { value: v, textContent: v || '（部門なし）' })));
+  const tPrio = el('select', { style: 'width:auto' }, ...['P1', 'P2', 'P3'].map((v) => el('option', { value: v, textContent: v, selected: v === 'P2' })));
+  const tText = el('input', { placeholder: 'タスクの内容（1 行）', style: 'flex:1;width:auto;min-width:220px' });
+  out.push(coSection(`バックログ（進行中 ${c.counts.doing}・未着手 ${c.counts.todo}・ブロック ${c.counts.blocked}・完了 ${c.counts.done}）`, true,
+    ...lines('進行中', c.backlog.doing), ...lines('未着手', c.backlog.todo), ...lines('ブロック中', c.backlog.blocked), ...lines('完了（最近）', c.backlog.done.slice().reverse()),
+    el('div', { className: 'corow', style: 'margin-top:8px' }, tDept, tPrio, tText,
+      el('button', { textContent: '＋ 未着手に足す', onclick: () => { if (!tText.value.trim()) return toast('内容を書いてください'); coDo('company:addTask', [c.id, { dept: tDept.value, prio: tPrio.value, text: tText.value }], '足しました'); } }))));
+  // 判断の記録・日報（AI が書いた文。見えない文字は ⟦?⟧ の印）
+  out.push(coSection(`判断の記録（DECISIONS.md・新しい順 ${c.decisions.length} 件）`, false,
+    ...(c.decisions.some(hasMark) ? [markNote('判断の記録')] : []),
+    ...(c.decisions.length ? c.decisions.map((d) => el('div', { className: 'coline' + (hasMark(d) ? ' warn' : ''), textContent: d })) : [el('div', { className: 'codim', textContent: 'まだありません。' })])));
+  const repText = c.latest[0] ? c.latest[0].text : 'まだ日報がありません。';
+  const repBox = el('pre', { className: 'copre', textContent: repText });
+  const repWarn = markNote('この日報');
+  repWarn.classList.toggle('hidden', !hasMark(repText));
+  const repSel = el('select', { style: 'width:auto' }, ...c.reports.map((n) => el('option', { value: n, textContent: n.replace(/\.md$/, '') })));
+  repSel.onchange = async () => {
+    const x = await window.hub.invoke('company:report', c.id, repSel.value);
+    repBox.textContent = x.ok ? x.value : x.error;
+    repWarn.classList.toggle('hidden', !(x.ok && hasMark(x.value)));
+  };
+  out.push(coSection(`日報（reports/・${c.reports.length} 件）${c.hq ? '：秘書のまとめは「…-secretary」' : ''}`, false, c.reports.length ? repSel : '', repWarn, repBox));
+  out.push(coDepts(c));
+  return out;
+}
+function coDepts(c) {
+  const rows = (c.departments || []).filter((x) => x.kind === 'claude').map((x) => {
+    // 全体・戦略の事業：社長は置かない。ほかの事業：全体・戦略部門・秘書は置かない（いまの値は、そのまま出す）
+    const opts = DEPT_OPTS.filter(([v]) => v === x.dept || (c.hq ? v !== 'lead' : !HQ_ONLY_DEPTS.includes(v)));
+    const sel = el('select', { style: 'width:auto' }, ...opts.map(([v, l]) => el('option', { value: v, textContent: l, selected: v === x.dept })));
+    sel.onchange = () => coDo('session:dept', [x.id, sel.value], '部門を変えました（次の起動・再開から効きます）');
+    return el('div', { className: 'corow' }, el('span', { className: 'dot ' + (x.status === 'running' ? 'st-running' : 'st-stopped') }), el('span', { style: 'flex:1', textContent: (DEPT_ICON[x.dept] || '') + x.name }),
+      el('span', { className: 'codim', textContent: launchText(x.launch) }), el('button', { textContent: '⚙', title: '起動の設定（モデル・effort・mode）', onclick: () => openSessionLaunch(sessOf(x.id) || { id: x.id, name: x.name }) }), sel);
+  });
+  return coSection(`部門（この事業の Claude Code：${rows.length}）`, !rows.some((r) => r.querySelector('select').value),
+    el('p', { textContent: '部門を決めると、Hub が、そのセッションの自己紹介に、部門の決まり（社長の「1 サイクルの流れ」・開発部の報告の形・秘書のまとめの形 など）を入れます。次の起動・再開から効きます。社長は、部門に session_send で仕事を振ります。社長・全体・戦略部門・秘書は、人がここで決めます（AI からは付けられません）。' + (c.hq ? '秘書は、全体・戦略の事業にだけ置けます。' : '') }),
+    ...rows,
+    el('div', { className: 'cosub', textContent: '部門ごとの既定（モデル・effort・mode）：社長が部門のセッションを作る・起こすと、この設定で起動します。セッションの ⚙ の設定が、これより優先します。AI（社長など）が部門を付けたセッションには、mode は plan だけが効きます（ほかの mode は、人が作った・人が部門を付けたセッションだけ）。' }),
+    deptLaunchTable(c),
+    el('div', { className: 'corow', style: 'margin-top:6px' }, el('button', { textContent: '足りない部門を作る（開発・品質保証・セキュリティ・マーケティング）',
+      onclick: () => { if (confirm('この事業に、まだいない部門のセッションを作ります（起動はしません。社長が仕事を振るときに起こします）。よいですか？')) coDo('company:createDepts', [c.id], '作りました'); } })));
+}
+
+// ---------------------------------------------------------------- 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認
+// どちらも、人の画面だけ。起動の設定は、事業の部門ごとの既定に、セッションごとの設定を重ねる。次の起動・再開から効く。
+const MODEL_OPTS = [['', '（既定のまま）'], ['opus', 'opus'], ['sonnet', 'sonnet'], ['haiku', 'haiku'], ['fable', 'fable']];
+const EFFORT_OPTS = [['', '（既定のまま）'], ['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'xhigh'], ['max', 'max']];
+const MODE_OPTS = [['', '（既定のまま）'], ['plan', 'plan：計画を見て、承認してから動く'], ['manual', 'manual：毎回、確認する'], ['acceptEdits', 'acceptEdits：ファイルの編集は確認なし'], ['auto', 'auto：安全かを AI が判断して進める']];
+const launchText = (L) => [L && L.model, L && L.effort && `effort ${L.effort}`, L && L.mode].filter(Boolean).join('・') || '既定のまま';
+function launchPicker(cur = {}, compact = false) {
+  const mk = (opts, v) => el('select', { style: 'width:auto' }, ...opts.map(([k, l]) => el('option', { value: k, textContent: l, selected: k === (v || '') })));
+  const model = mk([...MODEL_OPTS, ...(cur.model && !MODEL_OPTS.some(([k]) => k === cur.model) ? [[cur.model, cur.model]] : []), ['__other', 'その他（名前を入れる）…']], cur.model);
+  model.onchange = () => {
+    if (model.value !== '__other') return;
+    const n = (prompt('モデルの名前（例：claude-opus-5-5）') || '').trim();
+    if (!n) { model.value = cur.model || ''; return; }
+    model.insertBefore(el('option', { value: n, textContent: n }), model.lastChild);
+    model.value = n;
+  };
+  const effort = mk(EFFORT_OPTS, cur.effort), mode = mk(MODE_OPTS, cur.mode);
+  const lbl = (t) => el('span', { className: 'codim', textContent: t });
+  const row = el('div', { className: 'corow' }, ...(compact ? [model, effort, mode] : [lbl('モデル'), model, lbl('effort'), effort, lbl('mode'), mode]));
+  return { row, selects: [model, effort, mode], get: () => ({ model: model.value === '__other' ? '' : model.value, effort: effort.value, mode: mode.value }) };
+}
+async function openSessionLaunch(s) {
+  const info = await api('session:launchGet', s.id);
+  const p = launchPicker(info.session);
+  modal([el('h3', { textContent: `起動の設定：${s.name}` }),
+    el('p', { textContent: 'このセッションの Claude Code を、どのモデル・effort・mode で起動するかを決めます。「既定のまま」の項目は、部門の既定（🏛 経営 → 部門）を使い、それも無ければ Claude Code の既定を使います。次の起動・再開から効きます。' }),
+    info.deptLabel ? el('p', { className: 'codim', textContent: `部門（${info.deptLabel}）の既定：${launchText(info.dept)}` }) : '',
+    p.row,
+    el('p', { className: 'codim', textContent: `いま効いている設定：${launchText(info.effective)}。mode を plan にすると、計画を立てて、あなたの承認を待ってから動きます（計画は「🏛 経営」で読めます。答えは、端末で選びます）。権限の確認を省く mode は、Hub からは選べません。` }),
+    el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: closeModal }),
+      el('button', { className: 'on', textContent: '保存', onclick: async () => {
+        const r = await window.hub.invoke('session:launchSet', s.id, p.get());
+        if (!r.ok) return toast(r.error);
+        closeModal();
+        if (r.value.running && confirm('いますぐ、このセッションを再起動しますか？（会話は、続きから再開されます）')) { await api('session:stop', s.id); setTimeout(() => api('session:start', s.id).catch(() => {}), 2500); }
+        else toast('保存しました（次の起動・再開から効きます）');
+      } }))]);
+}
+// 計画の承認待ち：計画の本文を読む。答え（進める・直してもらう）は、端末の選択肢で、人が選ぶ（Hub は、代わりに選ばない）。
+function planBox(p, showBiz) {
+  return el('div', { className: 'cobox' + (p.invisible || p.truncated ? ' warn' : '') },
+    el('div', { className: 'corow' }, showBiz ? el('span', { className: 'cotag', textContent: bizOf(p.businessId).name }) : '', el('b', { textContent: `📝 ${p.name}` }),
+      p.dept ? el('span', { className: 'codim', textContent: p.dept }) : '', el('span', { className: 'grow' }),
+      el('button', { className: 'on', textContent: '端末を開いて答える', onclick: () => { closeModal(); if (S.ui.view === 'office') openFromOffice(p.id); else api('session:openPane', p.id); } })),
+    p.invisible ? el('div', { className: 'costop', textContent: `⚠ 計画の本文に、見えない文字があります（${INV_MARK} の所）。人と AI で、見え方が違うおそれがあります。端末の表示でも確かめてください。` }) : '',
+    p.truncated ? el('div', { className: 'costop', textContent: '⚠ 計画が長いので、途中までを出しています。続きは、端末で確かめてください。' }) : '',
+    el('pre', { className: 'copre', textContent: p.plan }),
+    el('div', { className: 'codim', textContent: '答え（進める・直してもらう）は、端末に出ている選択肢で選んでください。Hub は、代わりに選びません。' }));
+}
+// 部門ごとの既定（モデル・effort・mode）。社長が部門のセッションを作る・起こすと、この設定で起動する。
+function deptLaunchTable(c) {
+  const depts = [...(c.hq ? ['hq', 'secretary'] : ['lead']), 'dev', 'qa', 'security', 'marketing'];
+  const rows = depts.map((d) => {
+    const p = launchPicker((c.deptLaunch || {})[d] || {}, true);
+    p.selects.forEach((sel) => sel.addEventListener('change', () => {
+      if (sel.value === '__other') return;
+      const L = p.get();
+      if (sel === p.selects[2] && (L.mode === 'auto' || L.mode === 'acceptEdits') && !confirm(`${deptName(d)}の既定の mode を ${L.mode} にします。この部門のセッションは、${L.mode === 'auto' ? 'AI の判断で、確認を減らして' : 'ファイルの編集を、確認なしで'}動きます。\n\n送信元（from）は名乗りなので、ほかの AI も、この部門に仕事を頼めます。効くのは、人が作った・人が部門を付けたセッションだけです（AI が部門を付けたセッションには、plan だけ）。よいですか？`)) { sel.value = ((c.deptLaunch || {})[d] || {}).mode || ''; return; }
+      coDo('company:setDeptLaunch', [c.id, d, L], `${deptName(d)}の既定を保存しました（次の起動・再開から効きます）`);
+    }));
+    return el('tr', {}, el('td', { textContent: deptName(d) }), el('td', {}, p.row));
+  });
+  return el('table', { className: 'cotable' }, el('tr', {}, el('th', { textContent: '部門' }), el('th', { textContent: 'モデル・effort・mode' })), ...rows);
+}
+
 // ---------------------------------------------------------------- ログ
 function addLog(e) {
   const box = $('#log');
@@ -805,6 +1134,9 @@ async function init() {
   $('#btnBoard').onclick = openBoard;
   setInterval(refreshBoard, 5000);
   refreshBoard();
+  $('#btnCompany').onclick = () => openCompany();
+  setInterval(refreshCompanyBadge, 15000);
+  refreshCompanyBadge();
   $('#btnLog').onclick = () => { $('#log').classList.toggle('hidden'); fitAll(); };
   // 左の一覧（サイドバー）を、たたむ／開く。この PC の画面だけに覚える。
   const setSide = (hidden) => {
@@ -842,6 +1174,7 @@ async function init() {
     refreshState();
     refreshBoard();
     refreshMemory();
+    refreshCompanyBadge();
   });
   fitAll();
 }
