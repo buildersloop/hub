@@ -80,7 +80,9 @@ fn sender_of(hub: &Arc<Hub>, caller: Option<&str>, given: Option<&str>, what: &s
     let given = given.map(str::trim).filter(|f| !f.is_empty());
     let Some(c) = caller else { return Ok((given.map(String::from), false)) };
     if let Some(f) = given {
-        let same = f == c || hub.resolve_ref(f, Some(c)).map(|s| s.id == c).unwrap_or(false);
+        // 自分の ID・自分の名前なら通す（名前の解決は、同じ事業の自分以外を先に探すため、先に自分の名前と比べる）
+        let own_name = hub.resolve_ref(c, None).ok().map(|s| s.name);
+        let same = f == c || own_name.as_deref() == Some(f) || hub.resolve_ref(f, Some(c)).map(|s| s.id == c).unwrap_or(false);
         if !same {
             bail!("{what}（{}）が、呼び出し元のセッションと違います。{what} は、自分のセッション ID（環境変数 BL_HUB_SESSION）にするか、省いてください（Hub が呼び出し元を確かめて付けます）", crate::util::clean_label(f, 60));
         }
@@ -130,7 +132,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
         "session_read" => {
             let id = hub.resolve_ref(req(a, "id")?, None)?.id;
             let max = a.get("max_chars").and_then(|v| v.as_u64()).map(|n| n.clamp(200, 20000) as usize).unwrap_or(6000);
-            text(hub.read_session(&id, max)?)
+            text(hub.mask_tokens(&hub.read_session(&id, max)?))
         }
         "session_send" => {
             let (from, verified) = sender_of(hub, caller, sv(a, "from"), "from")?;
@@ -139,7 +141,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let body = sv(a, "text").unwrap_or("");
             hub.refresh_status(true); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
             let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag_v(from, verified), Hub::agent_text(body)) };
-            let r = hub.send_from_agent(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body), from)?;
+            let r = hub.send_from_agent_v(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body), from, verified)?;
             if r.get("queued") == Some(&json!(true)) {
                 let n = r["count"].as_u64().unwrap_or(0);
                 if r["woke"] == json!(true) {
@@ -188,8 +190,11 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             text(hub.claim(owner.as_deref().unwrap_or(""), &areas, sv(a, "summary").unwrap_or(""))?)
         }
         "work_release" => {
-            let owner = if sv(a, "owner").map(|o| !o.trim().is_empty()).unwrap_or(false) { sender_of(hub, caller, sv(a, "owner"), "owner")?.0 } else { None };
-            text(hub.release(owner.as_deref(), sv(a, "claim_id")))
+            let has_owner = sv(a, "owner").map(|o| !o.trim().is_empty()).unwrap_or(false);
+            let has_claim = sv(a, "claim_id").map(|o| !o.trim().is_empty()).unwrap_or(false);
+            let owner = if has_owner || (caller.is_some() && has_claim) { sender_of(hub, caller, sv(a, "owner"), "owner")?.0 } else { None };
+            // 呼び出し元が分かるときは、claim_id を指定しても、自分の宣言だけを消す
+            text(hub.release_v(owner.as_deref(), sv(a, "claim_id"), caller.is_some()))
         }
         "session_interrupt" => {
             let s = hub.resolve_ref(req(a, "id")?, None)?;
@@ -208,11 +213,23 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             text("停止しました")
         }
         "session_rename" => {
-            hub.rename_session(req(a, "id")?, req(a, "name")?, By::Agent)?;
+            let id = req(a, "id")?;
+            if let Some(c) = caller {
+                if id != c {
+                    bail!("エージェントが変えられるのは、自分のセッションの名前だけです（ほかのセッションの名前は、人が画面で変えます）");
+                }
+            }
+            hub.rename_session(id, req(a, "name")?, By::Agent)?;
             text("変更しました")
         }
         "session_note" => {
-            hub.set_session_note(req(a, "id")?, req(a, "note")?)?;
+            let id = req(a, "id")?;
+            if let Some(c) = caller {
+                if id != c {
+                    bail!("エージェントが書けるのは、自分のセッションのメモだけです");
+                }
+            }
+            hub.set_session_note(id, req(a, "note")?)?;
             text("保存しました")
         }
         "session_archive" => {
@@ -408,7 +425,10 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                 let json_resp = |code: u16, body: String| {
                     tiny_http::Response::from_string(body).with_status_code(code).with_header(tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap())
                 };
-                let session_ok = |t: &str| hub.caller_of_token(t).is_some();
+                // 呼び出し元：セッションごとの合言葉なら、そのセッション（共通の合言葉なら None）。
+                // 1 回だけ引き、その結果で入口も判断する（あいだに合言葉が替わっても、「通ったのに呼び出し元が無い」にならない）
+                let caller: Option<String> = auth.as_deref().and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| hub.caller_of_token(t));
+                let session_ok = |_t: &str| caller.is_some();
                 if let Some((code, why)) = check_request(host.as_deref(), origin.as_deref(), auth.as_deref(), &path, &method, port, &token, &session_ok) {
                     let _ = rq.respond(json_resp(code, json!({ "error": why }).to_string()));
                     return;
@@ -418,8 +438,6 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                     let _ = rq.respond(json_resp(413, json!({ "error": "too large" }).to_string()));
                     return;
                 }
-                // 呼び出し元：セッションごとの合言葉なら、そのセッション（共通の合言葉なら None）
-                let caller: Option<String> = auth.as_deref().and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| hub.caller_of_token(t));
                 let caller = caller.as_deref();
                 let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
                     let _ = rq.respond(json_resp(400, json!({ "error": "bad json" }).to_string()));
@@ -509,6 +527,48 @@ mod tests {
         assert_eq!(hub.caller_of_token(""), None);
         let tok = hub.store.data.lock().settings.token.clone();
         assert_eq!(hub.caller_of_token(&tok), None, "共通の合言葉は、呼び出し元にならない");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn caller_limits_rename_note_release_and_tokens_are_revoked_and_masked() {
+        let (hub, d, a, b) = mk_hub2();
+        // 名前・メモ：呼び出し元が分かるときは、自分のセッションだけ
+        assert_eq!(call_tool(&hub, "session_rename", &json!({ "id": b, "name": "別名" }), Some(&a))["isError"], json!(true));
+        assert_eq!(call_tool(&hub, "session_note", &json!({ "id": b, "note": "x" }), Some(&a))["isError"], json!(true));
+        assert_ne!(call_tool(&hub, "session_note", &json!({ "id": a, "note": "自分のメモ" }), Some(&a))["isError"], json!(true));
+        // 同じ事業の、ほかのセッションと同じ名前にはできない
+        let r = call_tool(&hub, "session_rename", &json!({ "id": a, "name": "レビュー" }), Some(&a));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert_ne!(call_tool(&hub, "session_rename", &json!({ "id": a, "name": "開発2" }), Some(&a))["isError"], json!(true));
+        // 自分の名前を from に入れても通る
+        assert_eq!(sender_of(&hub, Some(&a), Some("開発2"), "from").unwrap(), (Some(a.clone()), true));
+
+        // 宣言の解除：claim_id を指定しても、ほかのセッションの宣言は消せない
+        let r = call_tool(&hub, "work_claim", &json!({ "areas": ["src/b.rs"] }), Some(&b));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let cid = hub.store.data.lock().claims.iter().find(|c| c["owner"] == json!(b)).map(|c| c["id"].as_str().unwrap_or("").to_string()).unwrap();
+        let r = call_tool(&hub, "work_release", &json!({ "claim_id": cid }), Some(&a));
+        assert_eq!(serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap()).unwrap()["released"], json!(0), "{r}");
+        let r = call_tool(&hub, "work_release", &json!({ "claim_id": cid }), Some(&b));
+        assert_eq!(serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap()).unwrap()["released"], json!(1), "{r}");
+
+        // 名乗り（共通の合言葉）からの連絡：部門の見出し・送り主の ID を残さない
+        let r = call_tool(&hub, "session_send", &json!({ "id": b, "from": a, "text": "名乗りの連絡" }), None);
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let last = hub.store.data.lock().sessions.iter().find(|s| s.id == b).and_then(|s| s.inbox.clone()).and_then(|v| v.last().cloned()).unwrap();
+        assert!(last.text.contains("（名乗り・未確認）】") && !last.text.contains("送信元の部門"), "{}", last.text);
+        assert!(last.from_id.as_deref().unwrap_or("").is_empty(), "確かめていない送り主の ID は残さない");
+        assert!(last.from.as_deref().unwrap_or("").contains("名乗り・未確認"));
+
+        // 合言葉：読み取りでは伏せる。片付けたら効かない
+        let t = hub.issue_caller_token(&b);
+        let masked = hub.mask_tokens(&format!("BLH_HUB_TOKEN={t}"));
+        assert!(!masked.contains(&t) && masked.contains("伏せ字"));
+        let g = hub.store.data.lock().settings.token.clone();
+        assert!(!hub.mask_tokens(&g).contains(&g));
+        hub.archive_session(&b).unwrap();
+        assert_eq!(hub.caller_of_token(&t), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

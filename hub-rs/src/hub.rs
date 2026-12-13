@@ -541,6 +541,25 @@ impl Hub {
         t
     }
 
+    /// セッションの合言葉を消す（止めた・片付けたあとに、残った子のプロセスが、確かめた送り主として動けないように）
+    pub fn revoke_caller_token(&self, id: &str) {
+        self.caller_tokens.lock().retain(|_, v| v != id);
+    }
+
+    /// 文字に出た合言葉（セッションごと・共通）を伏せる。AI が、ほかのセッションの画面・記録から合言葉を拾って名乗れないように
+    pub fn mask_tokens(&self, s: &str) -> String {
+        let global = self.store.data.lock().settings.token.clone();
+        let mut keys: Vec<String> = self.caller_tokens.lock().keys().cloned().collect();
+        keys.push(global);
+        let mut out = s.to_string();
+        for t in keys.iter().filter(|t| t.len() >= 16) {
+            if out.contains(t.as_str()) {
+                out = out.replace(t.as_str(), "＊＊（合言葉・伏せ字）＊＊");
+            }
+        }
+        out
+    }
+
     /// 合言葉から、呼び出し元のセッション（Hub が起動したもの）を割り出す。共通の合言葉・知らない合言葉は None
     pub fn caller_of_token(&self, token: &str) -> Option<String> {
         if token.is_empty() {
@@ -568,12 +587,9 @@ impl Hub {
         let Some(s) = s else { return "【送信元：不明（from が見つかりません）】\n".into() };
         let biz = self.business_name(&s.business_id);
         let dept = self.dept_of(&s);
-        let dept_tag = if !dept.is_empty() {
-            if verified {
-                format!("【送信元の部門：{}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
-            } else {
-                format!("【送信元の部門：{}／事業 id={}（from の名乗りによる。名乗りは偽れる）】", dept_def(dept).unwrap().label, s.business_id)
-            }
+        // 部門の見出しは、Hub が呼び出し元を確かめたときだけ付ける（経営の部門は、この見出しで依頼を受けるため。名乗りだけでは付けない）
+        let dept_tag = if !dept.is_empty() && verified {
+            format!("【送信元の部門：{}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
         } else {
             String::new()
         };
@@ -1137,6 +1153,13 @@ impl Hub {
         }
         if by == By::Agent {
             Self::assert_not_reserved(&n, "")?;
+            // 同じ事業の、ほかのセッションと同じ名前にはしない（名前で宛てた連絡を横取りさせない・見出しの名前をまぎらわしくしない）
+            let d = self.store.data.lock();
+            if let Some(me) = d.sessions.iter().find(|s| s.id == id) {
+                if d.sessions.iter().any(|x| x.id != me.id && !x.archived && x.business_id == me.business_id && x.name == n) {
+                    bail!("同じ事業に、同じ名前のセッションがあります：{n}");
+                }
+            }
         }
         self.with_session(id, |s| s.name = n)?;
         self.store.save();
@@ -1162,6 +1185,7 @@ impl Hub {
             bail!("セッションがありません");
         }
         self.stop_session(id);
+        self.revoke_caller_token(id);
         {
             let mut d = self.store.data.lock();
             if let Some(s) = d.sessions.iter_mut().find(|s| s.id == id) {
@@ -1261,6 +1285,10 @@ impl Hub {
     }
 
     fn on_exit(&self, id: &str, code: i64, ms: i64) {
+        // 終わったセッションの合言葉は消す（すでに起動し直していれば、新しい合言葉は残す）
+        if !self.ptys.is_running(id) {
+            self.revoke_caller_token(id);
+        }
         self.ready.lock().remove(id);
         self.baseline_kids.lock().remove(id);
         let slept = self.sleep_req.lock().remove(id);
@@ -2255,6 +2283,10 @@ impl Hub {
     /// エージェント（MCP）からの送信。承認の語は常に拒否。Enter だけは、確認が出ていないときだけ。相手が停止中・起動の途中なら、預かる。
     /// 呼ぶ前に status.refresh を済ませておく（MCP の入口で行う）。
     pub fn send_from_agent(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>) -> Result<Value> {
+        self.send_from_agent_v(id, text, enter, raw_text, from, true)
+    }
+    /// verified=false（共通の合言葉からの名乗り）：連絡の記録・預かり・オフィスには、送り主の ID を残さず、名前に「（名乗り・未確認）」を付ける
+    pub fn send_from_agent_v(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool) -> Result<Value> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         Self::assert_agent_input_ok(&s)?;
         self.assert_session_not_stopped(&s, "入力・連絡")?;
@@ -2282,7 +2314,7 @@ impl Hub {
             if !enter {
                 bail!("「{}」は、{}です。enter:false（打つだけ）の送信は、預かれません", clean_label(&s.name, 80), if running { "起動の途中" } else { "停止中" });
             }
-            let (from_name, from_id) = self.resolve_from_sender(from);
+            let (from_name, from_id) = self.resolve_from_sender_v(from, verified);
             let mut r = self.queue(id, text, if running { "starting" } else { "stopped" }, &from_name, &from_id, raw)?;
             self.record_send_log(&s, &from_name, &from_id, "queued", raw);
             self.emit_office_talk(&from_id, &s.id, raw);
@@ -2303,7 +2335,7 @@ impl Hub {
         self.assert_not_waiting(id)?;
         let ok = self.type_and_submit(id, text, enter, None);
         if ok {
-            let (from_name, from_id) = self.resolve_from_sender(from);
+            let (from_name, from_id) = self.resolve_from_sender_v(from, verified);
             self.record_send_log(&s, &from_name, &from_id, "sent", raw);
             self.emit_office_talk(&from_id, &s.id, raw);
         }
@@ -2454,10 +2486,20 @@ impl Hub {
         Ok(json!({ "claimed": rec, "warnings": warnings, "note": note }))
     }
     pub fn release(&self, owner: Option<&str>, claim_id: Option<&str>) -> Value {
+        self.release_v(owner, claim_id, false)
+    }
+    /// only_own：claim_id を指定しても、owner（Hub が確かめた呼び出し元）の宣言だけを消す
+    pub fn release_v(&self, owner: Option<&str>, claim_id: Option<&str>, only_own: bool) -> Value {
         let mut d = self.store.data.lock();
         let before = d.claims.len();
         if let Some(cid) = claim_id.filter(|x| !x.is_empty()) {
-            d.claims.retain(|c| c["id"] != json!(cid));
+            if only_own {
+                let own = owner.unwrap_or("").to_string();
+                let me = Self::claim_owner_in(&d.sessions, &own);
+                d.claims.retain(|c| !(c["id"] == json!(cid) && !own.is_empty() && Self::owns_claim(c, &own, me.as_ref())));
+            } else {
+                d.claims.retain(|c| c["id"] != json!(cid));
+            }
         } else if let Some(own) = owner.filter(|x| !x.is_empty()) {
             let me = Self::claim_owner_in(&d.sessions, own);
             d.claims.retain(|c| !Self::owns_claim(c, own, me.as_ref()));
@@ -2652,6 +2694,13 @@ impl Hub {
         })
     }
     /// 送り主（from：自己申告）を解決する。分かれば名前と ID、分からなければそのままの名前
+    fn resolve_from_sender_v(&self, from: Option<&str>, verified: bool) -> (String, String) {
+        let (name, id) = self.resolve_from_sender(from);
+        if verified || name.is_empty() {
+            return (name, id);
+        }
+        (format!("{name}（名乗り・未確認）"), String::new())
+    }
     fn resolve_from_sender(&self, from: Option<&str>) -> (String, String) {
         let Some(f) = from.map(str::trim).filter(|x| !x.is_empty()) else {
             return (String::new(), String::new());

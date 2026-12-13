@@ -285,7 +285,7 @@
  },
  {
   "name": "work_release",
-  "description": "【共同作業】宣言を解除する（作業が終わったとき）。owner を指定すると、その所有者の全宣言を、claim_id を指定すると、その 1 件を解除する。",
+  "description": "【共同作業】宣言を解除する（作業が終わったとき）。owner を指定すると、その所有者の全宣言を、claim_id を指定すると、その 1 件を解除する（Hub が起動したセッションからは、自分の宣言だけ）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -368,7 +368,7 @@
  },
  {
   "name": "session_rename",
-  "description": "セッションの名前を変える。",
+  "description": "セッションの名前を変える（エージェントが変えられるのは、自分のセッションだけ。同じ事業のほかのセッションと同じ名前にはできない）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -391,7 +391,7 @@
  },
  {
   "name": "session_note",
-  "description": "セッションのメモを書く（人にも見える）。",
+  "description": "セッションのメモを書く（人にも見える。エージェントが書けるのは、自分のセッションだけ）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
