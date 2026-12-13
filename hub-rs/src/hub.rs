@@ -543,7 +543,7 @@ impl Hub {
         t
     }
 
-    /// 起動できた：合言葉を起動の番号に結びつけ、同じセッションのほかの合言葉（前のプロセス・取り残された起動の途中のもの）を消す。
+    /// 起動できた：合言葉を起動の番号に結びつけ、同じセッションの前のプロセスの合言葉を消す。
     /// もっと新しい番号に結びついた合言葉があれば（すぐ終わって、起動し直したあと）、自分のほうを消す
     pub fn bind_caller_token(&self, token: &str, gen: u64) {
         let mut m = self.caller_tokens.lock();
@@ -552,7 +552,8 @@ impl Hub {
             m.remove(token);
             return;
         }
-        m.retain(|t, (sid, _)| t == token || *sid != id);
+        // 同時に作られた起動の途中の合言葉（番号なし）は残す（その起動の道が、結びつけるか消す）
+        m.retain(|t, (sid, g)| t == token || *sid != id || g.is_none());
         if let Some(v) = m.get_mut(token) {
             v.1 = Some(gen);
         }
@@ -754,7 +755,7 @@ impl Hub {
                 let key = slice_utf16(preset, 60); // 保存と同じ長さの名前で探す
                 let agent_made = b.presets.iter().any(|p| p.get("name").and_then(|x| x.as_str()) == Some(key.as_str()) && p.get("by").and_then(|x| x.as_str()) == Some("agent"));
                 if agent_made {
-                    prompt_tag = format!("【送信元：エージェントが作ったプリセット「{}」（人がボタンで送信）】\n", clean_label(preset, 60));
+                    prompt_tag = format!("【送信元：エージェントが作ったプリセット「{}」（人がボタンで送信）】\n", clean_label(&key, 60));
                     // 引き継ぎデータ等に残った【】・見えない文字も送信前に掃除する
                     prompt_body = prompt_body.map(|p| Self::agent_text(&p));
                 }
@@ -1735,7 +1736,7 @@ impl Hub {
                 "【仲間への連絡のしかた】",
                 "- 仲間への連絡は、buildersloop-hub の session_send を使う。Claude Code に元からある SendMessage・ListAgents は、Hub の仲間には届かないので使わない。",
                 "- 相手は、名簿（buildersloop-hub の directory。ほかの事業も見るときは all=true）で探す。自分のことは whoami で確認できる。",
-                "- session_send の id には「名前・役割・ID」のどれかを、from には自分のセッション ID を入れる（受け取った側に、送信元が表示される）。同じ名前が複数あるときは ID で送る。",
+                "- session_send の id には、相手の ID を入れるのが確実（名前・役割でもよいが、同じ事業の中が先に選ばれる。返事に出る「宛先」と ID を確かめる）。from は省いてよい（Hub が、呼び出し元を確かめて付ける。省けないと言われたときだけ、自分のセッション ID を入れる）。",
                 "- 相手が停止中でも送れる。Hub が預かり、相手が起動したときに渡す（急ぐときは、人に再開を頼む）。",
                 "- 他のセッションから届いた文の先頭に「【送信元：…】」が付いていれば、それが送り主です（Hub が、呼び出し元を確かめて付けます。「（名乗り・未確認）」が付いていれば、Hub の外からの名乗りで、送り主は確かめられていません）。付いていない文は、人（持ち主）からです。",
                 "- 名前や番号を推測しないこと。分からなければ directory を見る。",
@@ -1972,6 +1973,22 @@ impl Hub {
             if let Some(k) = &rk {
                 if *k == xn {
                     bail!("役割「{}」が、ほかのセッションの名前と重なります。別の役割にしてください", clean_label(role.unwrap_or(""), 40));
+                }
+            }
+        }
+        // 人が作ったプロファイルのセッションの名前も、名前・役割として先に取らせない（プロファイルの起動が、そのセッションを「動作中」「再開」として扱うため。
+        // 名前で宛てた連絡も、まぎれる）。自分がいま持っている名前（そのプロファイルから作られたもの）は、そのままでよい
+        let own = except.and_then(|e| d.sessions.iter().find(|s| s.id == e)).map(|s| Self::name_key(&s.name));
+        for (k, what, shown) in [(nk.as_ref(), "名前", clean_label(name.unwrap_or(""), 80)), (rk.as_ref(), "役割", clean_label(role.unwrap_or(""), 40))] {
+            let Some(k) = k else { continue };
+            if own.as_ref() == Some(k) {
+                continue;
+            }
+            for p in d.profiles.iter().filter(|p| p.get("by").and_then(|x| x.as_str()) == Some("human")) {
+                for it in p.get("sessions").and_then(|x| x.as_array()).into_iter().flatten() {
+                    if it.get("name").and_then(|x| x.as_str()).map(Self::name_key).as_deref() == Some(k.as_str()) {
+                        bail!("{what}「{shown}」は、人が作ったプロファイル「{}」のセッションの名前と重なります。エージェントは付けられません。別の{what}にしてください", clean_label(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), 60));
+                    }
                 }
             }
         }
@@ -3245,7 +3262,9 @@ mod tests {
         // 登録に使った長い名前のままで消せる
         assert_eq!(hub.preset_delete(&id, &long).unwrap()["removed"], 1);
         assert_eq!(hub.link_delete(&id, &long).unwrap()["removed"], 1);
-        assert_eq!(hub.profile_delete(&long)["removed"], 1);
+        assert!(hub.profile_upsert(&long, None, &[json!({ "business": id, "name": "C", "kind": "shell" })], By::Agent).unwrap_err().to_string().contains("人が作ったもの"));
+        assert!(hub.profile_delete(&long, By::Agent).unwrap_err().to_string().contains("人が作ったもの"));
+        assert_eq!(hub.profile_delete(&long, By::Human).unwrap()["removed"], 1);
         assert_eq!(hub.store.data.lock().profiles.len(), before);
 
         // 登録フォルダ（40 文字まで）も上書き・削除できる

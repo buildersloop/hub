@@ -46,6 +46,16 @@ pub fn version_highlights(md: &str, ver: &str, max_len: usize) -> Vec<String> {
     out
 }
 
+/// 組み立ての版の番号から、版の名前を作る（「9.1.0」→「V9.1」、「9.0.0」→「V9」）
+pub fn release_name(ver: &str) -> String {
+    let mut it = ver.split('.');
+    let major = it.next().unwrap_or("");
+    match it.next() {
+        Some(m) if !m.is_empty() && m != "0" => format!("V{major}.{m}"),
+        _ => format!("V{major}"),
+    }
+}
+
 /// 起動時のお知らせの 1 行。取り出せる項目が無ければ空（お知らせを出さない）。
 pub fn version_notice(md: &str, ver: &str, max: usize) -> String {
     let items = version_highlights(md, ver, 40);
@@ -79,6 +89,11 @@ mod tests {
         assert_eq!(version_notice(&md, "V1", 3), "V1 の主な変更：一つ目を足した／二つ目／入れ子も拾う（ほか 1 件）。くわしくは CHANGELOG.md を見てください。「入れ替えるとき」の注意もあります。");
         assert_eq!(version_notice(&md, "V0", 3), "V0 の主な変更：古い。くわしくは CHANGELOG.md を見てください。");
         assert_eq!(version_notice(&md, "V9", 3), "");
+        assert_eq!(release_name("9.1.0"), "V9.1");
+        assert_eq!(release_name("9.0.0"), "V9");
+        assert_eq!(release_name("10.2.0"), "V10.2");
+        // 「## V9.1（…）」は、V9 の節に入らない
+        assert!(!version_section("## V9.1（9.1.0）\n- **a**\n## V9（9.0.0）\n- **b**", "V9").contains("**a**"));
         assert_eq!(version_notice("", "V1", 3), "");
     }
 

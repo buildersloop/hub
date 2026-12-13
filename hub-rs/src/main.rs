@@ -63,7 +63,7 @@ fn app_data() -> PathBuf {
 }
 
 fn main() {
-    let title = format!("BuildersLoop Hub {HUB_VERSION}");
+    let title = format!("BuildersLoop Hub {}", changelog::release_name(env!("CARGO_PKG_VERSION")));
     // データの置き場：版ごと（buildersloop-hub-v9）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
     let custom = std::env::var_os("BL_HUB_USERDATA").map(PathBuf::from);
     let data_dir = custom.clone().unwrap_or_else(|| app_data().join(format!("buildersloop-hub-{}", HUB_VERSION.to_lowercase())));
@@ -127,6 +127,23 @@ fn main() {
         }
     }
 
+    // 同じ版の中の更新（V9 → V9.1 など。データの置き場は同じ）：前に動かしたものと番号が違えば、この版の主な変更を 1 行で知らせる（新しく始めたときは出さない）
+    {
+        let cur = env!("CARGO_PKG_VERSION");
+        let prev = store.data.lock().extra.get("appVersion").and_then(|v| v.as_str()).map(String::from);
+        if prev.as_deref() != Some(cur) {
+            store.data.lock().extra.insert("appVersion".into(), json!(cur));
+            let _ = store.save_now();
+            let rel = changelog::release_name(cur);
+            let started_fresh = open_info.fresh || (first_run && inherited_from.is_empty());
+            if rel != HUB_VERSION && !started_fresh {
+                let m = changelog::version_notice(changelog::CHANGELOG, &rel, 3);
+                if !m.is_empty() {
+                    notices.push(m);
+                }
+            }
+        }
+    }
     if let Some(b) = &open_info.broken {
         notices.push(format!("データ（hub.json）を読めなかったため、新しく始めました。元のファイルは {} に残しています。", b.display()));
     }
@@ -173,7 +190,7 @@ fn main() {
     let hub_for_browser = hub.clone();
     let test = std::env::var("BL_HUB_TEST").as_deref() == Ok("1");
     let app = tauri::Builder::default()
-        .manage(AppState { hub: hub.clone(), info: UiInfo { version: HUB_VERSION.into(), notices } })
+        .manage(AppState { hub: hub.clone(), info: UiInfo { version: changelog::release_name(env!("CARGO_PKG_VERSION")), notices } })
         .invoke_handler(tauri::generate_handler![hub_invoke, hub_write])
         .setup(move |app| {
             let _ = APP.set(app.handle().clone());
