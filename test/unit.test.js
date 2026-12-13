@@ -324,6 +324,64 @@ function mkHub(prefix = 'hubcfg-') {
   const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus });
   return { hub, store, ptys, dir: d, waitingIds };
 }
+check('保存：hub.json の claims・profiles の形が違っても、一覧・概要で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  def.businesses = JSON.parse(JSON.stringify(FIXTURE_BUSINESSES));
+  def.ui.currentBusiness = 'alpha';
+  const store = new Store(path.join(d, 'data', 'hub.json'), def, { workRoot: path.join(d, 'work') });
+  const now = Date.now();
+  store.data.claims = [null, 'x', 3, { owner: 'o1', areas: 'G:\\p', since: now }, { owner: 'o2', areas: ['G:\\q', 5], summary: 's', since: now }];
+  store.data.profiles = [null, 'x', { name: 'bad', sessions: 'x' }, { name: 'ok', by: 'human', sessions: [null, 'y', { business: 'alpha', name: 'S', kind: 'claude' }] }];
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 宣言：オブジェクトで、areas が配列のものだけ残す（areas の中は文字にそろえる）
+  assert.deepStrictEqual(store.data.claims.map((c) => c.owner), ['o2']);
+  assert.deepStrictEqual(store.data.claims[0].areas, ['G:\\q', '5']);
+  const b = hub.board();
+  assert.strictEqual(b.claims.length, 1);
+  assert.ok(hub.claim({ owner: 'o3', areas: ['G:\\q\\a.js'] }).warnings.some((w) => w.with === 'o2'));
+  // プロファイル：オブジェクトで、sessions が配列のものだけ。sessions の中も、オブジェクトだけ
+  const ov = hub.overview(true);
+  assert.deepStrictEqual(ov.profiles.map((p) => p.name), ['ok']);
+  assert.deepStrictEqual(ov.profiles[0].sessions, [{ business: 'alpha', name: 'S', kind: 'claude' }]);
+});
+check('共同作業：宣言の相対パスは、宣言したセッションの作業フォルダから見た場所にする', () => {
+  const { hub, dir } = mkHub();
+  const x = path.join(dir, 'x'), y = path.join(dir, 'y');
+  const mk = (id, name, cwd) => ({ id, businessId: 'alpha', kind: 'shell', name, cwd, command: null, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now() });
+  hub.d.sessions.push(mk('sa', 'A', x), mk('sb', 'B', x), mk('sc', 'C', y));
+  // A が相対で宣言 → 作業フォルダの中の絶対パスで残る
+  const a = hub.claim({ owner: 'sa', areas: ['src/a.js'] });
+  assert.deepStrictEqual(a.claimed.areas, [path.resolve(x, 'src/a.js')]);
+  // 同じフォルダの B が、同じ場所を（名前で・絶対パスで）宣言 → 重なりの警告
+  assert.ok(hub.claim({ owner: 'B', areas: [path.join(x, 'src')] }).warnings.some((w) => w.with === 'sa'));
+  // 別のフォルダの C の、同じ名前の相対パス → 重なっていない
+  const c = hub.claim({ owner: 'sc', areas: ['src/a.js'] });
+  assert.deepStrictEqual(c.claimed.areas, [path.resolve(y, 'src/a.js')]);
+  assert.strictEqual(c.warnings.length, 0);
+  // セッション一覧にない所有者（外部のエージェントなど）は、そのまま
+  assert.deepStrictEqual(hub.claim({ owner: 'ext', areas: ['docs'] }).claimed.areas, ['docs']);
+});
+check('共同作業：同じセッションが ID と名前で宣言しても、自分と重なると警告せず、どちらでも解除できる', () => {
+  const { hub, dir } = mkHub();
+  const x = path.join(dir, 'x');
+  const mk = (id, name) => ({ id, businessId: 'alpha', kind: 'shell', name, cwd: x, command: null, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now() });
+  hub.d.sessions.push(mk('sa', 'A'), mk('sb', 'B'));
+  // A が ID で宣言 → 同じ A が名前で同じ場所を宣言しても、自分の宣言とは重ならない
+  hub.claim({ owner: 'sa', areas: ['src'] });
+  assert.strictEqual(hub.claim({ owner: 'A', areas: ['src/a.js'] }).warnings.length, 0);
+  // ほかのセッション（B）とは、いままでどおり重なる
+  assert.ok(hub.claim({ owner: 'B', areas: ['src/a.js'] }).warnings.some((w) => w.kind === 'claim' && w.with === 'sa'));
+  // A の解除は、名前でも ID で書いた宣言も解除する（B の宣言は残す）
+  assert.strictEqual(hub.release({ owner: 'A' }).released, 2);
+  assert.deepStrictEqual(hub.d.claims.map((c) => c.owner), ['B']);
+  // 一覧にない所有者は、書いた文字のとおり
+  hub.claim({ owner: 'ext', areas: ['docs'] });
+  assert.strictEqual(hub.release({ owner: 'Ext' }).released, 0);
+  assert.strictEqual(hub.release({ owner: 'ext' }).released, 1);
+});
 check('設定：事業の追加・更新（不正な id・存在しないフォルダは拒否）', () => {
   const { hub, dir } = mkHub();
   const b = hub.businessUpsert({ id: 'newbiz', name: '新事業', cwd: fs.mkdtempSync(path.join(dir, 'nb-')), color: '#112233' }, 'agent');
@@ -1059,6 +1117,111 @@ check('保存：settings・ui・sessions・businesses の形が違っても、�
   assert.deepStrictEqual(s.data.sessions.map((x) => x.id), ['s1']);
   assert.strictEqual(s.data.ui.currentBusiness, 'mine');
 });
+check('保存：事業の links・presets が無い・形が違っても、概要とリンク・プリセットの操作で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubshape-'));
+  const f = path.join(d, 'hub.json');
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ businesses: [
+    { id: 'none', name: '無い', cwd: path.join(d, 'a') },
+    { id: 'str', name: '文字', cwd: path.join(d, 'b'), links: 'x', presets: 'y' },
+    { id: 'mix', name: '混在', cwd: path.join(d, 'c'), links: [null, 3, { name: 'L', url: 'https://example.com/' }], presets: [null, 'p', { name: 'P', prompt: '読む', by: 'agent' }] },
+  ] }));
+  const store = new Store(f, def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 配列にそろえ、オブジェクトでない項目だけ除く（プリセットの by＝エージェントが作った印は、そのまま）
+  const ov = hub.overview(true);
+  assert.deepStrictEqual(ov.businesses.map((b) => [b.id, b.links.length, b.presets.length]), [['none', 0, 0], ['str', 0, 0], ['mix', 1, 1]]);
+  assert.strictEqual(hub.business('mix').presets[0].by, 'agent');
+  assert.deepStrictEqual(hub.overview().businesses.find((b) => b.id === 'mix').presets, ['P']);
+  // リンク・プリセットの追加と削除も動く
+  for (const id of ['none', 'str', 'mix']) {
+    hub.linkUpsert({ business: id, name: '管理', url: 'https://example.com/admin' });
+    hub.presetUpsert({ business: id, name: '朝', prompt: '確認だけ' }, 'human');
+    assert.strictEqual(hub.linkDelete({ business: id, name: '管理' }).removed, 1);
+    assert.strictEqual(hub.presetDelete({ business: id, name: '朝' }).removed, 1);
+  }
+});
+check('保存：事業の登録フォルダ（dirs）が形が違っても、概要とフォルダの登録・削除で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubdirs-'));
+  const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'hubdirs-extra-'));   // データのフォルダの外に、登録するフォルダ
+  const f = path.join(d, 'hub.json');
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ businesses: [
+    { id: 'none', name: '無い', cwd: path.join(d, 'a') },
+    { id: 'obj', name: 'オブジェクト', cwd: path.join(d, 'b'), dirs: { label: 'x', path: extra } },
+    { id: 'mix', name: '混在', cwd: path.join(d, 'c'), dirs: [null, 3, 'p', { label: 'パス無し' }, { label: '空', path: ' ' }, { label: '資料', path: extra }] },
+  ] }));
+  const store = new Store(f, def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 配列にそろえ、パス（文字）を持つオブジェクトだけ残す（作業フォルダは、いつも先頭）
+  const ov = hub.overview(true);
+  assert.deepStrictEqual(ov.businesses.map((b) => [b.id, b.dirs.map((x) => x.label)]), [['none', ['作業フォルダ']], ['obj', ['作業フォルダ']], ['mix', ['作業フォルダ', '資料']]]);
+  // 登録と削除も動く
+  for (const id of ['none', 'obj', 'mix']) {
+    assert.ok(hub.dirUpsert({ business: id, label: '追加', path: extra }).some((x) => x.label === '追加'));
+    assert.ok(!hub.dirDelete({ business: id, label: '追加' }).some((x) => x.label === '追加'));
+  }
+});
+check('保存：事業・セッションの作業フォルダ（cwd）が文字でなくても、概要・共同作業の一覧・宣言で落ちない', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hubcwd-'));
+  const f = path.join(d, 'hub.json');
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  fs.writeFileSync(f, JSON.stringify({ businesses: [{ id: 'num', name: '数', cwd: 123 }, { id: 'obj', name: 'オブジェクト', cwd: { p: 1 } }],
+    sessions: [{ id: 's-num', businessId: 'num', name: '数', cwd: 5 }, { id: 's-obj', businessId: 'obj', name: 'オブジェクト', cwd: ['x'] }] }));
+  const store = new Store(f, def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  // 事業は、作業フォルダが空のときと同じく、専用のフォルダを作って使う
+  for (const b of store.data.businesses) {
+    assert.strictEqual(typeof b.cwd, 'string');
+    assert.ok(fs.existsSync(b.cwd), '専用のフォルダが作られる');
+  }
+  // セッションは、作業フォルダ無しとして扱う（再開は、いままでどおり「見つかりません」で止まる）
+  for (const s of store.data.sessions) assert.strictEqual(s.cwd, undefined);
+  hub.overview(true);
+  hub.board();
+  // 宣言の相対パスは、作業フォルダが無いので、そのまま
+  assert.deepStrictEqual(hub.claim({ owner: 's-num', areas: ['src/a.js'] }).claimed.areas, ['src/a.js']);
+});
+check('設定：長い名前のプリセット・リンク・プロファイルは、登録し直しても増えず、同じ名前で消せる', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-'));
+  const def = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config', 'default.json'), 'utf8'));
+  const store = new Store(path.join(d, 'hub.json'), def, { workRoot: path.join(d, 'w') });
+  const ptys = new PtyManager();
+  ptys.isRunning = () => false;
+  const hub = new Hub({ store, ptys, getBrowser: () => null, getWindow: () => null, claudeStatus: { refresh: () => Promise.resolve(), waiting: () => false } });
+  const id = store.data.businesses[0].id;
+  const long = 'あ'.repeat(70);   // 保存の上限（プリセット・プロファイル 60、リンク 40 文字）より長い
+  const mine = (xs) => xs.filter((x) => long.startsWith(x.name));
+  hub.presetUpsert({ business: id, name: long, prompt: '一回目' }, 'human');
+  hub.presetUpsert({ business: id, name: long, prompt: '二回目' }, 'human');
+  assert.deepStrictEqual(mine(hub.business(id).presets).map((p) => p.prompt), ['二回目'], 'プリセットは上書きされる');
+  hub.linkUpsert({ business: id, name: long, url: 'https://example.com/1' });
+  hub.linkUpsert({ business: id, name: long, url: 'https://example.com/2' });
+  assert.deepStrictEqual(mine(hub.business(id).links).map((l) => l.url), ['https://example.com/2'], 'リンクは上書きされる');
+  const before = store.data.profiles.length;
+  hub.profileUpsert({ name: long, sessions: [{ business: id, name: 'A', kind: 'shell' }] }, 'human');
+  const p = hub.profileUpsert({ name: long, sessions: [{ business: id, name: 'B', kind: 'shell' }] }, 'human');
+  assert.strictEqual(store.data.profiles.length, before + 1, 'プロファイルは上書きされる');
+  assert.strictEqual(p && p.sessions[0].name, 'B', '上書きしたプロファイルを返す');
+  // 登録に使った長い名前のままで、消せる
+  assert.strictEqual(hub.presetDelete({ business: id, name: long }).removed, 1);
+  assert.strictEqual(hub.linkDelete({ business: id, name: long }).removed, 1);
+  hub.profileDelete({ name: long });
+  assert.strictEqual(store.data.profiles.length, before);
+  // 登録フォルダ（名前は 40 文字まで）も、登録し直しても増えず、同じ名前で消せる
+  const extra = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-dir-'));
+  const extra2 = fs.mkdtempSync(path.join(os.tmpdir(), 'hublong-dir2-'));
+  hub.dirUpsert({ business: id, label: long, path: extra });
+  const dirs = hub.dirUpsert({ business: id, label: long, path: extra2 });
+  assert.deepStrictEqual(dirs.filter((x) => long.startsWith(x.label)).map((x) => x.path), [extra2], '登録フォルダは上書きされる');
+  assert.ok(!hub.dirDelete({ business: id, label: long }).some((x) => long.startsWith(x.label)), '長い名前のままで消せる');
+});
 check('版の引き継ぎ：中身がオブジェクトでない hub.json の版は飛ばして、その前の版から', () => {
   const ad = fs.mkdtempSync(path.join(os.tmpdir(), 'hubinherit3-'));
   const mk = (name, body) => { fs.mkdirSync(path.join(ad, name), { recursive: true }); fs.writeFileSync(path.join(ad, name, 'hub.json'), body); };
@@ -1089,6 +1252,28 @@ check('版の主な変更：CHANGELOG の節から、太字の項目を取り出
   assert.strictEqual(versionNotice(md, 'V9'), '', '節が無ければ出さない');
   assert.strictEqual(versionNotice('', 'V1'), '');
 });
+check('版の主な変更：同じ版の修正版（V8.1 など）の直しも入っていることを添える', () => {
+  const { versionSection, versionNotice, patchVersions } = require('../src/changelog');
+  const md = [
+    '# 変更の記録', '',
+    '## V8.10（8.10.0）— 十番目の直し', '- 直し', '',
+    '## V8.3（8.3.0）— 直し', '**入れ替えるとき**', '- 置き換えるだけ', '',
+    '## V8.2', '- 直し', '',
+    '## V8.1（8.1.0）', '- 直し', '',
+    '## V8（8.0.0）— 本体', '- **大きな変更。**', '',
+    '## V80（80.0.0）', '- **別の版**', '',
+    '## V80.1', '- 別の版の直し', '',
+    '## V7', '- **古い**',
+  ].join('\r\n');
+  assert.deepStrictEqual(patchVersions(md, 'V8'), ['V8.1', 'V8.2', 'V8.3', 'V8.10'], '数の順に並べる・V80.1 を含めない');
+  assert.deepStrictEqual(patchVersions(md, 'V7'), []);
+  assert.deepStrictEqual(patchVersions('', 'V8'), []);
+  assert.ok(!versionSection(md, 'V8').includes('十番目'), 'V8 の節に、修正版の節を含めない');
+  assert.strictEqual(versionNotice(md, 'V8'), 'V8 の主な変更：大きな変更。修正版（V8.1〜V8.10）の直しも入っています。くわしくは CHANGELOG.md を見てください。');
+  const two = md.replace('## V8.10', '## X8.10').replace('## V8.3', '## X8.3');
+  assert.strictEqual(versionNotice(two, 'V8'), 'V8 の主な変更：大きな変更。修正版（V8.1・V8.2）の直しも入っています。くわしくは CHANGELOG.md を見てください。', '2 つまでは並べる');
+  assert.strictEqual(versionNotice(md, 'V7'), 'V7 の主な変更：古い。くわしくは CHANGELOG.md を見てください。', '修正版が無ければ、添えない');
+});
 check('同梱の CHANGELOG.md に、いまの版（hubVersion）の節と、太字の主な変更がある', () => {
   // 版を上げて、CHANGELOG の節を書き忘れると、起動時のお知らせが黙って出なくなる。それを、ここで落として気づく。
   const { versionSection, versionHighlights, versionNotice } = require('../src/changelog');
@@ -1098,6 +1283,13 @@ check('同梱の CHANGELOG.md に、いまの版（hubVersion）の節と、太�
   assert.ok(versionSection(real, ver), `CHANGELOG.md に「## ${ver}（…）」の節を書いてください（docs/RELEASING.md の「版の準備」）`);
   assert.ok(versionHighlights(real, ver).length > 0, `CHANGELOG.md の ${ver} の節に、「- **主な変更**」の形の項目を 1 つ以上書いてください（起動時のお知らせに使います）`);
   assert.ok(versionNotice(real, ver).startsWith(ver + ' の主な変更：'), '同梱の CHANGELOG.md から、お知らせが作れる');
+  // 修正版（package.json の version が 8.3.0 なら V8.3）を出したなら、その節があり、お知らせに出る。
+  const minor = Number(String(require('../package.json').version).split('.')[1]) || 0;
+  if (minor > 0) {
+    const { patchVersions } = require('../src/changelog');
+    assert.ok(patchVersions(real, ver).includes(`${ver}.${minor}`), `CHANGELOG.md に「## ${ver}.${minor}（…）」の節を書いてください`);
+    assert.ok(versionNotice(real, ver).includes(`${ver}.${minor}）の直しも入っています`), 'お知らせに、いまの修正版までが出る');
+  }
 });
 
 // ---- 子のプロセスの起動

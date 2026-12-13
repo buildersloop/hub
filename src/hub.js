@@ -79,8 +79,12 @@ class Hub extends EventEmitter {
     this.getBrowser = getBrowser;
     this.getWindow = getWindow;
     this.auditLog = [];
-    if (!Array.isArray(store.data.claims)) store.data.claims = [];
-    if (!Array.isArray(store.data.profiles)) store.data.profiles = [];
+    // hub.json の宣言・プロファイルも、形が違えば（手で直した書き間違いなど）使える形にそろえる。
+    // オブジェクトでない項目や、areas・sessions が配列でない項目があると、共同作業の一覧や概要（起動の画面）で落ちるため。
+    const isObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+    const objs = (x) => (Array.isArray(x) ? x.filter(isObj) : []);
+    store.data.claims = objs(store.data.claims).filter((c) => Array.isArray(c.areas)).map((c) => ({ ...c, areas: c.areas.map(String) }));
+    store.data.profiles = objs(store.data.profiles).filter((p) => Array.isArray(p.sessions)).map((p) => ({ ...p, sessions: objs(p.sessions) }));
     this._actCache = new Map();
     this._ready = new Set();          // 起動してから、入力を受けられる状態を一度通ったセッション
     this._delivering = new Set();     // 預かった送信を、いま渡しているセッション
@@ -633,8 +637,9 @@ class Hub extends EventEmitter {
     if (!st.isDirectory()) throw new Error('フォルダを指定してください');
     this._assertSafeFolder(p);
     b.dirs = b.dirs || [];
-    const d = b.dirs.find((x) => x.label === label);
-    if (d) d.path = p; else b.dirs.push({ label: String(label).slice(0, 40), path: p });
+    const key = String(label).slice(0, 40);   // 探すときも、保存する名前（40 文字まで）で比べる（長い名前で登録し直すと、増えるため）
+    const d = b.dirs.find((x) => x.label === key);
+    if (d) d.path = p; else b.dirs.push({ label: key, path: p });
     this.store.save();
     this.emit('ui:update');
     return this.dirsOf(b);
@@ -653,7 +658,8 @@ class Hub extends EventEmitter {
   dirDelete({ business, label }) {
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
-    b.dirs = (b.dirs || []).filter((x) => x.label !== label);
+    const key = String(label).slice(0, 40);
+    b.dirs = (b.dirs || []).filter((x) => x.label !== key);
     this.store.save();
     this.emit('ui:update');
     return this.dirsOf(b);
@@ -839,8 +845,10 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     if (!name || !prompt) throw new Error('name と prompt が必要です');
     if (String(prompt).length > 3000) throw new Error('prompt は 3000 文字まで');
     if (by !== 'human') this._assertNoPermissionWords(prompt);   // エージェントが作るプリセット（人がボタンで送る）にも、同じ検査
-    const p = b.presets.find((x) => x.name === name);
-    if (p) { p.prompt = String(prompt); p.by = by; } else b.presets.push({ name: String(name).slice(0, 60), prompt: String(prompt), by });
+    // 探すときも、保存する名前（60 文字まで）で比べる（長い名前で登録し直すと、上書きされずに増えるため）
+    const key = String(name).slice(0, 60);
+    const p = b.presets.find((x) => x.name === key);
+    if (p) { p.prompt = String(prompt); p.by = by; } else b.presets.push({ name: key, prompt: String(prompt), by });
     this.store.save();
     this.emit('ui:update');
     return { business, presets: b.presets.map((x) => x.name) };
@@ -849,7 +857,8 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
     const n = b.presets.length;
-    b.presets = b.presets.filter((x) => x.name !== name);
+    const key = String(name).slice(0, 60);
+    b.presets = b.presets.filter((x) => x.name !== key);
     this.store.save();
     this.emit('ui:update');
     return { removed: n - b.presets.length };
@@ -858,8 +867,9 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
     if (!isAllowedUrl(url)) throw new Error('http／https の URL のみ');
-    const l = b.links.find((x) => x.name === name);
-    if (l) l.url = url; else b.links.push({ name: String(name).slice(0, 40), url });
+    const key = String(name).slice(0, 40);   // 探すときも、保存する名前（40 文字まで）で比べる
+    const l = b.links.find((x) => x.name === key);
+    if (l) l.url = url; else b.links.push({ name: key, url });
     this.store.save();
     this.emit('ui:update');
     return { business, links: b.links.map((x) => x.name) };
@@ -868,7 +878,8 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     const b = this.business(business);
     if (!b) throw new Error(`事業 ${business} がありません`);
     const n = b.links.length;
-    b.links = b.links.filter((x) => x.name !== name);
+    const key = String(name).slice(0, 40);
+    b.links = b.links.filter((x) => x.name !== key);
     this.store.save();
     this.emit('ui:update');
     return { removed: n - b.links.length };
@@ -884,15 +895,17 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
       if (!['claude', 'shell'].includes(kind)) throw new Error('profile の kind は claude／shell');
       return { business: s.business, name: cleanLabel(s.name) || cleanLabel(this.business(s.business).name, 40), kind, prompt: s.prompt ? String(s.prompt).slice(0, 3000) : undefined };
     });
-    const p = this.d.profiles.find((x) => x.name === name);
-    if (p) { p.description = description || p.description; p.sessions = items; p.by = by; } else this.d.profiles.push({ name: String(name).slice(0, 60), description: String(description || '').slice(0, 200), sessions: items, by });
+    const key = String(name).slice(0, 60);   // 探すときも、保存する名前（60 文字まで）で比べる
+    const p = this.d.profiles.find((x) => x.name === key);
+    if (p) { p.description = description || p.description; p.sessions = items; p.by = by; } else this.d.profiles.push({ name: key, description: String(description || '').slice(0, 200), sessions: items, by });
     this.store.save();
     this.emit('ui:update');
-    return this.d.profiles.find((x) => x.name === name);
+    return this.d.profiles.find((x) => x.name === key);
   }
   profileDelete({ name }) {
     const n = this.d.profiles.length;
-    this.d.profiles = this.d.profiles.filter((p) => p.name !== name);
+    const key = String(name).slice(0, 60);
+    this.d.profiles = this.d.profiles.filter((p) => p.name !== key);
     this.store.save();
     this.emit('ui:update');
     return { removed: n - this.d.profiles.length };
@@ -900,7 +913,7 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
   // 実行：既に動いている同名のセッションは、そのまま。停止中の同名は、続きから再開。なければ、新しく作る。
   // by='agent'（MCP の profile_run）のときは、シェルを開かない・シェルやコマンドのセッションを再開しない（人が画面で行う）。
   profileRun({ name }, by = 'agent') {
-    const p = this.d.profiles.find((x) => x.name === name);
+    const p = this.d.profiles.find((x) => x.name === String(name).slice(0, 60));   // 登録と同じ名前（60 文字まで）で探す
     if (!p) throw new Error(`プロファイル ${name} がありません`);
     const res = [];
     for (const it of p.sessions) {
@@ -977,20 +990,34 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
     return { at: now, sessions: items.map(({ edited, ...r }) => r), claims, orphanClaims: orphan, conflicts };
   }
   // 宣言：この場所を、いまから編集する。重なる宣言・最近の編集があれば、警告を返す（拒否はしない＝判断は、人と各セッション）。
+  // 宣言の所有者（owner）が指すセッション。owner には ID も名前も書ける。一覧にない（外部のエージェントなど）ときは null。
+  _claimOwner(owner) {
+    return this.d.sessions.find((s) => s.id === owner) || this.d.sessions.find((s) => !s.archived && s.name === owner) || null;
+  }
+  // 宣言 c が、owner の宣言か。owner がセッションを指すときは、そのセッションの ID・名前のどちらで書いた宣言も、自分のものとする
+  // （1 回目は ID・2 回目は名前で宣言したとき、自分と重なると警告せず、どちらで解除しても消えるように）。
+  _ownsClaim(c, owner, me) {
+    return c.owner === owner || (!!me && (c.owner === me.id || c.owner === me.name));
+  }
   claim({ owner, areas, summary }) {
     if (!owner) throw new Error('owner（セッション ID または名前）が必要です');
     if (!Array.isArray(areas) || !areas.length) throw new Error('areas（ファイル・フォルダ）が必要です');
+    // 相対パス（src/a.js など）は、宣言したセッションの作業フォルダから見た場所にする。編集の記録は絶対パスなので、相対のままでは
+    // 他のセッションの編集と重なっても警告されず、別のフォルダの同じ名前（別の事業の src など）とは、重なっていないのに警告されるため。
+    // 所有者がセッション一覧にない（外部のエージェントなど）・作業フォルダが無いときは、そのまま。
+    const me = this._claimOwner(owner);
+    areas = areas.map((a) => String(a)).map((a) => (me && me.cwd && a && !path.isAbsolute(a) ? path.resolve(me.cwd, a) : a));
     const b = this.board();
     const warnings = [];
     for (const area of areas) {
-      for (const c of b.claims) if (c.owner !== owner && c.areas.some((x) => activity.overlaps(x, area))) warnings.push({ kind: 'claim', with: c.owner, summary: c.summary, area, since: new Date(c.since).toISOString() });
+      for (const c of b.claims) if (!this._ownsClaim(c, owner, me) && c.areas.some((x) => activity.overlaps(x, area))) warnings.push({ kind: 'claim', with: c.owner, summary: c.summary, area, since: new Date(c.since).toISOString() });
       for (const s of b.sessions) {
         if (s.id === owner || s.name === owner) continue;
         const hit = s.editing.filter((e) => activity.overlaps(e.path, area) && (e.minutesAgo == null || e.minutesAgo < 60));
         if (hit.length) warnings.push({ kind: 'editing', with: s.name, files: hit.map((h) => h.path), minutesAgo: hit[0].minutesAgo });
       }
     }
-    const rec = { id: crypto.randomUUID(), owner, areas: areas.map(String), summary: String(summary || '').slice(0, 300), since: Date.now() };
+    const rec = { id: crypto.randomUUID(), owner, areas, summary: String(summary || '').slice(0, 300), since: Date.now() };
     this.d.claims.push(rec);
     this.store.save();
     this.emit('board:update');
@@ -998,7 +1025,8 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
   }
   release({ owner, claim_id }) {
     const before = this.d.claims.length;
-    this.d.claims = this.d.claims.filter((c) => !(claim_id ? c.id === claim_id : c.owner === owner));
+    const me = !claim_id && owner ? this._claimOwner(owner) : null;
+    this.d.claims = this.d.claims.filter((c) => !(claim_id ? c.id === claim_id : this._ownsClaim(c, owner, me)));
     this.store.save();
     this.emit('board:update');
     return { released: before - this.d.claims.length };

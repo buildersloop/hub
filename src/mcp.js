@@ -52,7 +52,7 @@ function buildServer(hub, ctx) {
     async (a) => { const id = hub.resolveRef(a.id).id; await hub.claudeStatus.refresh(); hub.sendKey(id, a.key, a.times || 1, 'agent'); return text(`${a.key} を送りました`); });
   tool('work_board', '【共同作業】全セッションが、いま何をしているか（直近の指示・編集中のファイル・実行したコマンド・宣言）と、**競合**（同じファイル／同じフォルダを別のセッションが触っている）。作業を始める前に必ず見る。', {},
     async () => text(hub.board()));
-  tool('work_claim', '【共同作業】これから編集する場所（ファイル・フォルダ）を宣言する。重なる宣言や、他のセッションの最近の編集があれば、警告が返る（その場合は手を止めて、人に知らせる）。owner には、環境変数 BL_HUB_SESSION の値（Hub のセッション ID）か、自分の名前。',
+  tool('work_claim', '【共同作業】これから編集する場所（ファイル・フォルダ）を宣言する。相対パスは、自分の作業フォルダからの場所になる。重なる宣言や、他のセッションの最近の編集があれば、警告が返る（その場合は手を止めて、人に知らせる）。owner には、環境変数 BL_HUB_SESSION の値（Hub のセッション ID）か、自分の名前。',
     { owner: z.string(), areas: z.array(z.string()).min(1), summary: z.string().optional() }, async (a) => text(hub.claim(a)));
   tool('work_release', '【共同作業】宣言を解除する（作業が終わったとき）。owner を指定すると、その所有者の全宣言を、claim_id を指定すると、その 1 件を解除する。',
     { owner: z.string().optional(), claim_id: z.string().optional() }, async (a) => text(hub.release(a)));
