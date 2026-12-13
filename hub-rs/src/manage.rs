@@ -454,6 +454,10 @@ impl Hub {
         let by_s = if by == By::Human { "human" } else { "agent" };
         // 探すときも、保存する名前（60 文字まで）で比べる
         let key = slice_utf16(name, 60);
+        // 人が作ったプロファイルは、エージェントは変えられない（変えると、人のものとしての守り〔名前・見出し〕が外れるため）
+        if by != By::Human && Self::profile_is_human(&self.store.data.lock(), &key) {
+            bail!("プロファイル「{}」は、人が作ったものです。エージェントは変えられません（別の名前で作ってください）", clean_label(&key, 60));
+        }
         let out = {
             let mut d = self.store.data.lock();
             match d.profiles.iter_mut().find(|p| p["name"] == json!(key)) {
@@ -475,16 +479,23 @@ impl Hub {
         self.changed();
         Ok(out)
     }
-    pub fn profile_delete(&self, name: &str) -> Value {
+    fn profile_is_human(d: &crate::store::Data, key: &str) -> bool {
+        d.profiles.iter().any(|p| p["name"] == json!(key) && p.get("by").and_then(|x| x.as_str()) == Some("human"))
+    }
+
+    pub fn profile_delete(&self, name: &str, by: By) -> Result<Value> {
         let key = slice_utf16(name, 60);
         let n = {
             let mut d = self.store.data.lock();
+            if by != By::Human && Self::profile_is_human(&d, &key) {
+                bail!("プロファイル「{}」は、人が作ったものです。エージェントは消せません", clean_label(&key, 60));
+            }
             let n = d.profiles.len();
             d.profiles.retain(|p| p["name"] != json!(key));
             n - d.profiles.len()
         };
         self.changed();
-        json!({ "removed": n })
+        Ok(json!({ "removed": n }))
     }
     /// 実行：動いている同名は、そのまま。停止中の同名は、続きから再開。なければ、新しく作る。
     /// by=Agent（MCP の profile_run）のときは、シェルを開かない・シェルやコマンドのセッションを再開しない（人が画面で行う）

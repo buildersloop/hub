@@ -300,7 +300,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let sessions = a.get("sessions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             text(hub.profile_upsert(req(a, "name")?, sv(a, "description"), &sessions, By::Agent)?)
         }
-        "profile_delete" => text(hub.profile_delete(req(a, "name")?)),
+        "profile_delete" => text(hub.profile_delete(req(a, "name")?, By::Agent)?),
         "profile_run" => text(hub.profile_run(req(a, "name")?, By::Agent)?),
         "settings_get" => text(hub.settings_get()),
         "settings_set" => text(hub.settings_set(&a.as_object().cloned().unwrap_or_default())?),

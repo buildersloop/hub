@@ -1519,7 +1519,8 @@ impl Hub {
         let Some(g) = goals else {
             return (None, None);
         };
-        (Some(rec.hash == sha(g)), Some(rec.at))
+        // 見えない文字があれば、確かめたものとして扱わない（V9.0 で確かめた記録があっても）
+        (Some(rec.hash == sha(g) && !has_invisible(g)), Some(rec.at))
     }
 
     fn company_reports(&self, b: &Business) -> Vec<String> {
@@ -1708,6 +1709,8 @@ impl Hub {
             })
             .collect();
         let hq_info = hq_biz.map(|hb| json!({ "business": hq, "name": hb.name, "leadId": hq_lead.map(|l| l.id).unwrap_or_default() })).unwrap_or(Value::Null);
+        // 見えない文字の判定は、切る前の全文で行う
+        let goals_invisible = snap.goals.as_deref().map(has_invisible).unwrap_or(false);
         let goals_out = if ui || snap.gv_ok {
             let raw = snap.goals.unwrap_or_default();
             if raw.encode_utf16().count() > FILE_MAX {
@@ -1721,7 +1724,7 @@ impl Hub {
         if let Value::Object(ref mut o) = s {
             o.remove("goals");
             o.remove("next");
-            o.insert("goalsInvisible".into(), json!(has_invisible(&goals_out)));
+            o.insert("goalsInvisible".into(), json!(goals_invisible));
             o.insert("goals".into(), json!(goals_out));
             o.insert("backlog".into(), json!({ "doing": cl(&snap.bl.doing), "todo": cl(&snap.bl.todo), "blocked": cl(&snap.bl.blocked), "done": cl(done_tail), "other": cl(&snap.bl.other) }));
             o.insert("decisions".into(), Value::Array(decs_out));

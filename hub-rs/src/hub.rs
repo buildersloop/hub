@@ -1976,12 +1976,18 @@ impl Hub {
                 }
             }
         }
-        // 人が作ったプロファイルのセッションの名前も、先に取らせない（プロファイルの起動が、そのセッションを「動作中」「再開」として扱うため）
-        if let Some(k) = &nk {
+        // 人が作ったプロファイルのセッションの名前も、名前・役割として先に取らせない（プロファイルの起動が、そのセッションを「動作中」「再開」として扱うため。
+        // 名前で宛てた連絡も、まぎれる）。自分がいま持っている名前（そのプロファイルから作られたもの）は、そのままでよい
+        let own = except.and_then(|e| d.sessions.iter().find(|s| s.id == e)).map(|s| Self::name_key(&s.name));
+        for (k, what, shown) in [(nk.as_ref(), "名前", clean_label(name.unwrap_or(""), 80)), (rk.as_ref(), "役割", clean_label(role.unwrap_or(""), 40))] {
+            let Some(k) = k else { continue };
+            if own.as_ref() == Some(k) {
+                continue;
+            }
             for p in d.profiles.iter().filter(|p| p.get("by").and_then(|x| x.as_str()) == Some("human")) {
                 for it in p.get("sessions").and_then(|x| x.as_array()).into_iter().flatten() {
                     if it.get("name").and_then(|x| x.as_str()).map(Self::name_key).as_deref() == Some(k.as_str()) {
-                        bail!("「{}」は、人が作ったプロファイル「{}」のセッションの名前と重なります。エージェントは付けられません。別の名前にしてください", clean_label(name.unwrap_or(""), 80), clean_label(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), 60));
+                        bail!("{what}「{shown}」は、人が作ったプロファイル「{}」のセッションの名前と重なります。エージェントは付けられません。別の{what}にしてください", clean_label(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), 60));
                     }
                 }
             }
@@ -3256,7 +3262,9 @@ mod tests {
         // 登録に使った長い名前のままで消せる
         assert_eq!(hub.preset_delete(&id, &long).unwrap()["removed"], 1);
         assert_eq!(hub.link_delete(&id, &long).unwrap()["removed"], 1);
-        assert_eq!(hub.profile_delete(&long)["removed"], 1);
+        assert!(hub.profile_upsert(&long, None, &[json!({ "business": id, "name": "C", "kind": "shell" })], By::Agent).unwrap_err().to_string().contains("人が作ったもの"));
+        assert!(hub.profile_delete(&long, By::Agent).unwrap_err().to_string().contains("人が作ったもの"));
+        assert_eq!(hub.profile_delete(&long, By::Human).unwrap()["removed"], 1);
         assert_eq!(hub.store.data.lock().profiles.len(), before);
 
         // 登録フォルダ（40 文字まで）も上書き・削除できる

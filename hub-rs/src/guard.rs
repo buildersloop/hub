@@ -204,11 +204,12 @@ pub fn is_allowed_url(u: &str) -> bool {
 
 // 見えない文字：書式の制御（\p{Cf}：幅のない文字・文字の向きの制御・タグ文字など）・異体字の選択・見えない埋め字。
 // 人の画面と AI で見え方が違ってしまうので、名前（clean_label）・承認の文・AI に渡す文・計画の本文で、同じ判定を使う。
-// 絵文字の中の異体字の選択（FE0E・FE0F）と、絵文字どうしのつなぎ（ZWJ）は、見えない文字として扱わない（⚠️・👨‍💻・1️⃣ など）。
+// 絵文字の中の異体字の選択（FE0E・FE0F）・肌の色・絵文字どうしのつなぎ（ZWJ）・旗のタグの並び、漢字のあとの異体字の選択（IVS）は、
+// 見えない文字として扱わない（⚠️・👨‍💻・👩🏽‍💻・1️⃣・🏴󠁧󠁢󠁥󠁮󠁧󠁿・葛󠄀 など）。
 // 異体字の選択は、絵文字 1 つに 1 個まで（並べて、見えない情報を埋め込ませない）。文字（かな・英字）をつなぐ ZWJ は、見えない文字。
 static INVISIBLE_SCAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(\p{Extended_Pictographic}[\u{FE0E}\u{FE0F}]?(?:\u{200D}\p{Extended_Pictographic}[\u{FE0E}\u{FE0F}]?)*|[#*0-9]\u{FE0F}\u{20E3})|[\p{Cf}\p{Default_Ignorable_Code_Point}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}]",
+        r"(\u{1F3F4}[\u{E0020}-\u{E007E}]{1,8}\u{E007F}|\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|[\u{FE0E}\u{FE0F}])?(?:\u{200D}\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|[\u{FE0E}\u{FE0F}])?)*|[#*0-9]\u{FE0F}\u{20E3}|\p{Han}[\u{E0100}-\u{E01EF}])|[\p{Cf}\p{Default_Ignorable_Code_Point}\u{115F}\u{1160}\u{3164}\u{FFA0}\u{2800}]",
     )
     .unwrap()
 });
@@ -360,6 +361,19 @@ mod tests {
         assert!(!has_typed_input("\x1b]11;rgb:0000/0000/0000\x1b\\"));
         assert!(has_typed_input("a"));
         assert!(has_typed_input("\r"));
+    }
+
+    #[test]
+    fn skin_tones_flags_and_ivs_are_not_invisible() {
+        // 肌の色つきの絵文字のつなぎ・旗のタグの並び・漢字のあとの異体字の選択は、見える文字のまとまり
+        for ok in ["👩🏽\u{200D}💻", "👍🏿", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", "葛\u{E0100}城"] {
+            assert!(!has_invisible(ok), "{ok:?}");
+            assert_eq!(strip_invisible(ok), ok);
+        }
+        // 文字をつなぐ ZWJ・はぐれたタグ文字・かなのあとの異体字の選択・旗の外のタグは、見えない文字のまま
+        for bad in ["あ\u{200D}い", "x\u{E0067}", "あ\u{E0100}", "\u{1F3F4}\u{E0067}", "👩🏽\u{200B}"] {
+            assert!(has_invisible(bad), "{bad:?}");
+        }
     }
 
     #[test]
