@@ -738,6 +738,7 @@ impl Hub {
     }
 
     /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」（安全な側）
+    /// 安全の検査に使うので、控え（キャッシュ）を使わず、毎回見る（不変条件 13）
     pub fn prompt_visible(&self, id: &str) -> bool {
         looks_like_permission_prompt(&self.ptys.read_text(id, 2500)) || looks_like_permission_prompt(&self.ptys.screen_text(id))
     }
@@ -1645,7 +1646,8 @@ impl Hub {
                     .as_ref()
                     .map(|m| ClaudeStatus::waiting_in(m, &s.id, trees_by_id.get(&s.id).map(Vec::as_slice).unwrap_or(&[])))
                     .unwrap_or(false);
-                let asking = is_running && (self.prompt_visible(&s.id) || waiting);
+                // 見るだけの表示なので、控えつきの検出を使う（入力の安全の検査は、Hub::prompt_visible で毎回見る）
+                let asking = is_running && (waiting || self.ptys.prompt_visible_cached(&s.id));
                 let slept = !is_running && Self::was_slept(s);
                 let crashed = !is_running && Self::was_crashed(s);
                 json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed })
@@ -1965,29 +1967,57 @@ pub(crate) fn strip_verbatim(p: &Path) -> String {
     s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
 }
 
-/// オフィス表示の吹き出し用：改行・制御文字を空白に直し、先頭 24 文字までを切り出す。
+/// オフィス表示の吹き出しで除く見えない書式文字・向き制御文字
+fn is_office_invisible(u: u32) -> bool {
+    matches!(
+        u,
+        0x00ad
+            | 0x034f
+            | 0x061c
+            | 0x180e
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x206f
+            | 0xfeff
+            | 0xe0000..=0xe007f
+    )
+}
+
+/// オフィス表示の吹き出し用：見えない書式文字を除き、改行・制御文字を空白に直して先頭 24 文字までを切り出す。
 pub fn office_talk_preview(body: &str) -> String {
-    let mut out = String::new();
+    const LIMIT: usize = 24;
+    let mut out = String::with_capacity(LIMIT * 4);
+    let mut count = 0usize;
     let mut prev_space = false;
     for c in body.chars() {
         let u = c as u32;
-        let bidi = u == 0x200e || u == 0x200f || (0x202a..=0x202e).contains(&u) || (0x2066..=0x2069).contains(&u);
-        if bidi {
+        if is_office_invisible(u) {
             continue;
         }
         let ctrl = c.is_control() || u == 0x2028 || u == 0x2029;
         let ch = if ctrl { ' ' } else { c };
-        if ch.is_whitespace() || ch == '\u{feff}' {
-            if !prev_space && !out.is_empty() {
+        if ch.is_whitespace() {
+            if !prev_space && count > 0 {
+                if count >= LIMIT {
+                    break;
+                }
                 out.push(' ');
+                count += 1;
                 prev_space = true;
             }
         } else {
+            if count >= LIMIT {
+                break;
+            }
             out.push(ch);
+            count += 1;
             prev_space = false;
         }
     }
-    out.trim().chars().take(24).collect()
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 /// `ui:officeTalk` で画面へ渡す 1 件分の中身を作る。
@@ -2439,6 +2469,20 @@ mod tests {
         let anon = office_talk_payload("", "s-to", "連絡", 123);
         assert_eq!(anon["from"], json!(""));
         assert_eq!(anon["to"], json!("s-to"));
+    }
+
+    #[test]
+    fn office_talk_preview_strips_invisible_and_handles_long_body() {
+        // 先頭に不可視文字や向き制御文字が並んでも本文が押し出されない
+        let hidden = "\u{061c}\u{200b}\u{200c}\u{200d}\u{2060}\u{00ad}\u{034f}\u{2061}\u{2064}\u{feff}\u{e0001}\u{e007f}".repeat(5);
+        assert_eq!(office_talk_preview(&format!("{hidden}確認お願いします")), "確認お願いします");
+        assert_eq!(office_talk_preview(&hidden), "");
+        // 24 文字目が空白なら末尾空白を除いて返す
+        assert_eq!(office_talk_preview("12345678901234567890123  abc"), "12345678901234567890123");
+        // 長文でも先頭 24 文字で打ち切る
+        let huge = format!("先頭の連絡です{}", "あ".repeat(100_000));
+        assert_eq!(office_talk_preview(&huge).chars().count(), 24);
+        assert!(office_talk_preview(&huge).starts_with("先頭の連絡です"));
     }
 
     #[test]

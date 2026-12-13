@@ -447,6 +447,8 @@
   let rafId = 0, lastFrame = 0, tick = 0;
   let officeTimer = 0;
   let officeBusy = false;
+  let officeReady = false;       // 初回 ui:office の応答が済んだか
+  let officeSeq = 0;             // 停止や再開をまたぐ古い応答を捨てる番号
   let officeMap = new Map();     // id -> { asking }
   let layout = null, lastLayoutKey = '';
   let actors = new Map();        // id -> { x, y, path, t0, dur, zone }
@@ -464,9 +466,10 @@
 
   const isActive = () => S.ui.view === 'office' && !document.hidden;
   const getLayoutMode = () => (S.ui.officeLayout === 'rooms' ? 'rooms' : 'floor');
-  const getSkinName = () => (SKINS[S.ui.officeSkin] ? S.ui.officeSkin : 'standard');
+  const getSkinName = () => (Object.hasOwn(SKINS, S.ui.officeSkin) ? S.ui.officeSkin : 'standard');
   const getSkin = () => SKINS[getSkinName()];
   const getPanelOpen = () => S.ui.officePanel !== false;
+  const isAtDeskState = (st) => st === 'working' || st === 'idle' || st === 'asking';
 
   function claudeSessions() {
     return (S.sessions || []).filter((s) => !s.archived && s.kind === 'claude');
@@ -623,7 +626,7 @@
     if (panelEl) panelEl.classList.toggle('hidden', !po);
   }
 
-  // ---- 間取りの組み立て（データ・大きさ・間取り・内装が変わったときだけ作り直す）
+  // ---- 間取りの組み立て（データ・大きさ・間取りが変わったときだけ作り直す）
   const PAD = 12;
   const ROOM_GAP = 10;
   const WALL_T = 14;
@@ -649,7 +652,7 @@
       const loc = st === 'slept' ? 'S' : st === 'crashed' ? 'C' : 'D';
       return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${s.department || ''}:${loc}`;
     }).join('|');
-    return `${getLayoutMode()}#${getSkinName()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}`;
+    return `${getLayoutMode()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}`;
   }
 
   function buildIslandRoom(id, title, color, kind, sessions, maxInnerW, opts = {}) {
@@ -1107,16 +1110,69 @@
     canvas.height = Math.round(cssH * dpr);
   }
 
+  function relocateActiveTalks(now) {
+    if (!layout || !activeTalks.length) return;
+    const keep = [];
+    for (const t of activeTalks) {
+      const toDesk = layout.deskById.get(t.toId);
+      if (!toDesk) continue;
+      if (t.kind === 'walk') {
+        const fromDesk = layout.deskById.get(t.fromId);
+        if (!fromDesk) continue;
+        const homePt = { x: fromDesk.seatX, y: fromDesk.seatY };
+        const toSpot = standSpotNear(toDesk);
+        const goPath = buildCorridorPath(homePt, fromDesk.room, toSpot, toDesk.room);
+        const backPath = buildCorridorPath(toSpot, toDesk.room, homePt, fromDesk.room);
+        t.toSpot = toSpot;
+        t.goPath = goPath;
+        t.backPath = backPath;
+        if (t.phase === 'talk') {
+          t.x = toSpot.x; t.y = toSpot.y;
+        } else if (t.phase === 'go') {
+          const p = Math.min(1, Math.max(0, (now - t.t0) / Math.max(1, t.dur)));
+          t.dur = walkDuration(goPath);
+          t.t0 = now - p * t.dur;
+          const pt = samplePath(goPath, p);
+          t.x = pt.x; t.y = pt.y;
+        } else if (t.phase === 'back') {
+          const p = Math.min(1, Math.max(0, (now - t.t0) / Math.max(1, t.dur)));
+          t.dur = walkDuration(backPath);
+          t.t0 = now - p * t.dur;
+          const pt = samplePath(backPath, p);
+          t.x = pt.x; t.y = pt.y;
+        }
+        keep.push(t);
+      } else {
+        const fromDesk = t.fromId ? layout.deskById.get(t.fromId) : null;
+        t.fromPt = fromDesk
+          ? { x: fromDesk.x + 20, y: fromDesk.y + 18 }
+          : { x: Math.max(10, layout.w / 2), y: Math.max(10, layout.h - 14) };
+        t.toPt = { x: toDesk.x + 28, y: toDesk.y + 18 };
+        if (t.phase === 'show') {
+          t.x = t.toPt.x; t.y = t.toPt.y;
+        } else if (t.phase === 'fly') {
+          const p = Math.min(1, Math.max(0, (now - t.t0) / Math.max(1, t.dur)));
+          const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+          t.x = t.fromPt.x + (t.toPt.x - t.fromPt.x) * e;
+          t.y = t.fromPt.y + (t.toPt.y - t.fromPt.y) * e - Math.sin(p * Math.PI) * 18;
+        }
+        keep.push(t);
+      }
+    }
+    activeTalks = keep;
+  }
+
   function ensureLayout() {
+    const now = performance.now();
     const k = computeLayoutKey();
     if (!layout || k !== lastLayoutKey) {
       lastLayoutKey = k;
       buildLayout();
-      // 間取りが変わったら進行中の移動を座標ずれしないよう片付ける
-      activeTalks = [];
+      // 机が残っている連絡アニメは座標を合わせ直して続ける
+      relocateActiveTalks(now);
       coffeeTrips.clear();
     }
-    syncActors(performance.now());
+    syncActors(now);
   }
 
   // ---- 通路を通る折れ線経路（大きなフロアでは壁を斜めに横切らない）
@@ -1284,7 +1340,8 @@
     const fromS = ev.from ? sessOf(ev.from) : null;
     const fromDesk = fromS ? layout.deskById.get(fromS.id) : null;
     const fromSt = fromS ? sessionState(fromS) : 'stopped';
-    const canWalk = !!(fromS && fromDesk && fromS.id !== toS.id && (fromSt === 'working' || fromSt === 'idle' || fromSt === 'asking'));
+    const toSt = sessionState(toS);
+    const canWalk = !!(fromS && fromDesk && fromS.id !== toS.id && isAtDeskState(fromSt) && isAtDeskState(toSt));
 
     if (canWalk) {
       if (isSessionBusyTalking(fromS.id)) return false; // 同じ送り主が歩き中なら待つ
@@ -1347,6 +1404,8 @@
     pushFeed(`${fromName} → ${toName}に連絡${suffix}`, 'talk', ev.at || Date.now());
     renderPanel();
 
+    // 宛先の机が無い連絡（片付け済み等）は待ち行列に積まない
+    if (layout && (!toS || !layout.deskById.has(ev.to))) return;
     const now = performance.now();
     if (activeTalks.length < MAX_ACTIVE_TALKS && startOneTalk(ev, now)) return;
     talkQueue.push(ev);
@@ -1392,10 +1451,11 @@
     }
     activeTalks = keep;
 
-    // 空きがあれば順番待ちから開始
-    if (talkQueue.length && activeTalks.length < MAX_ACTIVE_TALKS) {
+    // 空きがあれば順番待ちから開始（宛先が消えた待ち項目は破棄する）
+    if (talkQueue.length) {
       const rest = [];
       for (const ev of talkQueue) {
+        if (layout && (!sessOf(ev.to) || !layout.deskById.has(ev.to))) continue;
         if (activeTalks.length < MAX_ACTIVE_TALKS && startOneTalk(ev, now)) continue;
         rest.push(ev);
       }
@@ -2110,8 +2170,39 @@
     c.closePath();
   }
 
+  // 既に描いた吹き出しと重ならない Y 座標を決める（まず上、入らなければ下へずらす）
+  function placeBubbleY(bx, by0, bw, h, placed, maxH) {
+    const gapX = 4, gapY = 6;
+    const minY = 4;
+    const maxY = Math.max(minY, maxH - h - 4);
+    const hit = (y) => placed.filter((r) =>
+      bx < r.x + r.w + gapX && bx + bw + gapX > r.x &&
+      y < r.y + r.h + gapY && y + h + gapY > r.y
+    );
+    const startY = Math.max(minY, Math.min(maxY, by0));
+    if (!hit(startY).length) return startY;
+
+    let upY = startY;
+    for (let i = 0; i < placed.length + 1; i++) {
+      const ov = hit(upY);
+      if (!ov.length) return upY;
+      upY = Math.min(...ov.map((r) => r.y)) - h - gapY;
+      if (upY < minY) break;
+    }
+
+    let dnY = startY;
+    for (let i = 0; i < placed.length + 1; i++) {
+      const ov = hit(dnY);
+      if (!ov.length) return dnY;
+      dnY = Math.max(...ov.map((r) => r.y + r.h)) + gapY;
+      if (dnY > maxY) break;
+    }
+
+    return startY;
+  }
+
   // 高解像度キャンバスに読みやすい吹き出しを描く
-  function drawSpeechBubble(c, lx, ly, text, opts = {}) {
+  function drawSpeechBubble(c, lx, ly, text, opts = {}, placed = null) {
     const label = String(text || '').trim();
     if (!label) return;
     c.save();
@@ -2121,9 +2212,15 @@
     const padX = 7, h = 20;
     const bw = Math.max(24, Math.ceil(tw + padX * 2));
     const maxCanvasW = layout.w * SCALE;
+    const maxCanvasH = layout.h * SCALE;
+    const anchorY = Math.round(ly * SCALE);
     let bx = Math.round(lx * SCALE - bw / 2);
     bx = Math.max(4, Math.min(maxCanvasW - bw - 4, bx));
-    const by = Math.max(4, Math.round(ly * SCALE - h - 6));
+    const by0 = anchorY - h - 6;
+    const by = placed
+      ? placeBubbleY(bx, by0, bw, h, placed, maxCanvasH)
+      : Math.max(4, Math.min(maxCanvasH - h - 4, by0));
+    if (placed) placed.push({ x: bx, y: by, w: bw, h });
 
     c.fillStyle = opts.bg || 'rgba(28, 30, 38, 0.95)';
     c.strokeStyle = opts.border || '#d8b468';
@@ -2132,12 +2229,18 @@
     c.fill();
     c.stroke();
 
-    // 下向きの小さな三角
+    // 話し手の向きを指す小さな三角（下へずれたときは上向き）
     const tipX = Math.max(bx + 6, Math.min(bx + bw - 6, Math.round(lx * SCALE)));
     c.beginPath();
-    c.moveTo(tipX - 4, by + h - 0.5);
-    c.lineTo(tipX, by + h + 4.5);
-    c.lineTo(tipX + 4, by + h - 0.5);
+    if (by + h <= anchorY + 6) {
+      c.moveTo(tipX - 4, by + h - 0.5);
+      c.lineTo(tipX, by + h + 4.5);
+      c.lineTo(tipX + 4, by + h - 0.5);
+    } else {
+      c.moveTo(tipX - 4, by + 0.5);
+      c.lineTo(tipX, by - 4.5);
+      c.lineTo(tipX + 4, by + 0.5);
+    }
     c.closePath();
     c.fill();
 
@@ -2280,36 +2383,46 @@
       ctx.fillText(trimLabel(ctx, s.name, 74), cx, ny);
     }
 
+    // 吹き出しの重なりを避けるための配置済み矩形一覧
+    const placedBubbles = [];
+
+    // D-1：宛先が席にいるときだけ「…」（低い位置の「…」を先に置き、本文の吹き出しが上に重ならないよう積む）
+    const repliedTo = new Set();
+    for (const t of activeTalks) {
+      if (t.kind !== 'walk' || t.phase !== 'talk' || repliedTo.has(t.toId)) continue;
+      const toS = sessOf(t.toId);
+      const toPos = posMap.get(t.toId);
+      if (!toS || !isAtDeskState(sessionState(toS))) continue;
+      if (!toPos || toPos.mode !== 'normal' || toPos.zone !== 'desk' || toPos.walking) continue;
+      repliedTo.add(t.toId);
+      drawSpeechBubble(ctx, toPos.x + 8, toPos.y - 2, '…', {
+        bg: 'rgba(28, 32, 42, 0.94)', border: '#7a879e', fg: '#d6deec', maxW: 40,
+      }, placedBubbles);
+    }
+
     // D-2：社長の「方針を考え中」テキスト
     for (const s of live) {
       const pos = posMap.get(s.id);
       if (!pos || !presidentThinkingNow(s, pos, sessionState(s))) continue;
       drawSpeechBubble(ctx, pos.x + 8, pos.y - 12, '方針を考え中', {
         bg: 'rgba(34, 38, 50, 0.94)', border: '#9eb4d6', fg: '#e8effa', maxW: 110,
-      });
+      }, placedBubbles);
     }
 
-    // D-1 / D-3：連絡の吹き出し（送り主：preview または 相談中、宛先：…）
+    // D-1 / D-3：連絡の吹き出し（送り主：preview または 相談中、手紙：preview）
     for (const t of activeTalks) {
       if (t.kind === 'walk' && t.phase === 'talk') {
-        const toPos = posMap.get(t.toId);
-        const toDesk = layout.deskById.get(t.toId);
-        const rx = toPos ? toPos.x + 8 : (toDesk ? toDesk.seatX + 8 : t.x);
-        const ry = toPos ? toPos.y : (toDesk ? toDesk.seatY : t.y);
         drawSpeechBubble(ctx, t.x + 8, t.y - 14, t.preview, {
           bg: t.consult ? 'rgba(28, 44, 46, 0.96)' : 'rgba(38, 34, 24, 0.96)',
           border: t.consult ? '#4ec9b0' : '#d8b468',
           fg: t.consult ? '#d4f7ef' : '#faf0d2',
           bold: t.consult,
           maxW: 175,
-        });
-        drawSpeechBubble(ctx, rx, ry - 2, '…', {
-          bg: 'rgba(28, 32, 42, 0.94)', border: '#7a879e', fg: '#d6deec', maxW: 40,
-        });
+        }, placedBubbles);
       } else if (t.kind === 'letter' && t.phase === 'show') {
         drawSpeechBubble(ctx, t.toPt.x, t.toPt.y - 8, t.preview, {
           bg: 'rgba(38, 34, 24, 0.96)', border: '#d8b468', fg: '#faf0d2', maxW: 175,
-        });
+        }, placedBubbles);
       }
     }
   }
@@ -2329,10 +2442,19 @@
     return null;
   }
 
+  const INVISIBLE_RE = /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u{e0000}-\u{e007f}]/gu;
+  const CTRL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+
   function doingOf(id) {
     if (typeof lastBoard === 'undefined' || !lastBoard || !Array.isArray(lastBoard.sessions)) return null;
     const x = lastBoard.sessions.find((row) => row.id === id);
-    return x ? String(x.doing || '').replace(/\s+/g, ' ').trim().slice(0, 90) : '';
+    if (!x) return '';
+    return String(x.doing || '')
+      .replace(INVISIBLE_RE, '')
+      .replace(CTRL_RE, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 90);
   }
 
   function renderTip(id) {
@@ -2393,22 +2515,29 @@
   }
 
   // ---- 通信（オフィスが見えている間だけ）
-  async function fetchOffice() {
-    if (!isActive() || officeBusy) return;
+  async function fetchOffice(force) {
+    if (!isActive()) return;
+    if (officeBusy && !force) return;
+    const mySeq = ++officeSeq;
     officeBusy = true;
     try {
       const list = await api('ui:office');
-      if (!isActive() || !Array.isArray(list)) return;
+      if (!isActive() || mySeq !== officeSeq || !Array.isArray(list)) return;
       const next = new Map();
       for (const x of list) next.set(x.id, { asking: !!x.asking });
       officeMap = next;
+      if (!officeReady) {
+        // 初回の応答で基準状態を作り、戻るたびに余計な差分を積まない
+        officeReady = true;
+        prevStates = null;
+      }
       diffSessionsToFeed();
       ensureLayout();
       renderPanel();
       if (hoverId) renderTip(hoverId);
       draw(performance.now());
     } catch { /* 次回また取る */ }
-    finally { officeBusy = false; }
+    finally { if (mySeq === officeSeq) officeBusy = false; }
   }
 
   // ---- 描画ループと開始／停止
@@ -2426,13 +2555,16 @@
     active = true;
     ensureDom();
     syncToolbarAndPanelVis();
+    officeSeq++;
+    officeBusy = false;
+    officeReady = false;
+    officeMap.clear();
     prevStates = null;
-    diffSessionsToFeed();
     ensureLayout();
     renderPanel(true);
     lastFrame = 0;
     rafId = requestAnimationFrame(loop);
-    fetchOffice();
+    fetchOffice(true);
     officeTimer = setInterval(fetchOffice, OFFICE_POLL_MS);
   }
 
@@ -2442,6 +2574,10 @@
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     if (officeTimer) { clearInterval(officeTimer); officeTimer = 0; }
     resetDynamicMoves();
+    officeSeq++;
+    officeBusy = false;
+    officeReady = false;
+    officeMap.clear();
     prevStates = null;
     hoverId = null;
     if (tip) tip.classList.add('hidden');
@@ -2453,7 +2589,7 @@
       if (!active) start();
       else {
         syncToolbarAndPanelVis();
-        diffSessionsToFeed();
+        if (officeReady) diffSessionsToFeed();
         ensureLayout();
         renderPanel();
         if (hoverId) renderTip(hoverId);

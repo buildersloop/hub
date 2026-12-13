@@ -116,6 +116,10 @@ async function openFromOffice(id) {
     : { view: back };
   await api('session:openPane', id);
   await api('ui:set', patch);
+  // ui:update の到着より先に描画しても確実に区画が開き、入力の焦点が当たるようにする
+  if (!Array.isArray(S.ui.open)) S.ui.open = [];
+  if (!S.ui.open.includes(id)) S.ui.open = [...S.ui.open, id];
+  Object.assign(S.ui, patch);
   focusId = id;
   renderPanes();
   const t = terms.get(id);
@@ -183,6 +187,7 @@ function renderPanes() {
   for (const id of vis) {
     const s = sessOf(id);
     let t = terms.get(id);
+    const created = !t;
     if (!t) t = makePane(s);
     t.pane.classList.toggle('focus', focusId === id);
     $('.pn', t.pane).textContent = `${s.name}　— ${bizOf(s.businessId).name}`;
@@ -195,6 +200,10 @@ function renderPanes() {
           : le.reason === 'slept' ? '休止中（動きが無かったので、休ませました。仲間から連絡が来ると起きます。続きから再開もできます）'
           : `停止中（セッションが終了しました。終了コード ${le.code}）`;
     if (grid.children[vis.indexOf(id)] !== t.pane) grid.insertBefore(t.pane, grid.children[vis.indexOf(id)] || null);   // 順序が違うときだけ動かす
+    if (created && focusId === id && $('#modal').classList.contains('hidden')
+        && !['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement && document.activeElement.tagName)) {
+      t.term.focus();
+    }
   }
   if (typeof officeSync === 'function') officeSync();
   fitAll();
@@ -369,6 +378,7 @@ async function openMcp() {
 // ---------------------------------------------------------------- 軽さ（Rust 版）：メモリの使い方と、軽くする設定（人だけが変える）
 const MEM = { at: 0, byId: {}, hub: 0, total: 0 };
 async function refreshMemory() {
+  if (document.hidden) return;
   const r = await window.hub.invoke('ui:memory');
   if (!r.ok) return;
   MEM.at = Date.now(); MEM.hub = r.value.hub.mb; MEM.total = r.value.totalMb;
@@ -530,6 +540,7 @@ function badge(b) {
   btn.style.borderColor = n ? '#e0674d' : '';
 }
 async function refreshBoard() {
+  if (document.hidden) return lastBoard;
   const r = await window.hub.invoke('ui:board');
   if (r.ok) { lastBoard = r.value; badge(r.value); }
   return lastBoard;
@@ -818,12 +829,20 @@ async function init() {
   };
   window.addEventListener('resize', fitAll);
   new ResizeObserver(sendBounds).observe($('#browserHost'));
-  setInterval(async () => {   // 「出力中」の表示を更新（入力中は、触らない）
+  async function refreshState() {   // 「出力中」の表示を更新（非表示中・入力中は触らない）
+    if (document.hidden) return;
     if (['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement && document.activeElement.tagName)) return;
     if (!$('#modal').classList.contains('hidden')) return;
     const r = await window.hub.invoke('state:get');
     if (r.ok) { apply(r.value); renderSide(); renderPanes(); }
-  }, 2000);
+  }
+  setInterval(refreshState, 2000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    refreshState();
+    refreshBoard();
+    refreshMemory();
+  });
   fitAll();
 }
 init();
