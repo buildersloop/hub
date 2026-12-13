@@ -1,5 +1,7 @@
 // BuildersLoop Hub — 画面
 const $ = (s, el = document) => el.querySelector(s);
+// 決まった長さで切る。絵文字（2 つの UTF-16 の単位でできた文字）の途中では切らない（壊れた文字を出さない）
+const cutHead = (s, n) => { let t = String(s ?? '').slice(0, Math.max(0, n)); if (/[\uD800-\uDBFF]$/.test(t)) t = t.slice(0, -1); return t; };
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); kids.flat().forEach((k) => e.append(k)); return e; };
 const S = { businesses: [], sessions: [], ui: {}, tabs: [], settings: {}, audit: [], current: '' };
 const terms = new Map();   // sessionId -> { term, fit, pane, body, ro }
@@ -266,14 +268,14 @@ function makePane(s) {
     try {
       const r = await window.hub.invoke('ui:paste');
       if (!r.ok || !r.value) return;
-      if (s.kind !== 'claude' && /[\r\n]/.test(r.value) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + r.value.slice(0, 300))) return;
+      if (s.kind !== 'claude' && /[\r\n]/.test(r.value) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + cutHead(r.value, 300))) return;
       term.paste(r.value);
     } catch { /* 貼り付けできなくても、何もしない */ }
   });
   // Ctrl+V の貼り付けも、シェルに改行を含む文を貼るときは確かめる（xterm より先に受け取る）
   body.addEventListener('paste', (e) => {
     const v = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
-    if (s.kind !== 'claude' && /[\r\n]/.test(v) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + v.slice(0, 300))) { e.preventDefault(); e.stopPropagation(); }
+    if (s.kind !== 'claude' && /[\r\n]/.test(v) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + cutHead(v, 300))) { e.preventDefault(); e.stopPropagation(); }
   }, true);
   // 人がこの区画を操作した時刻（OSC 52 の受け付けに使う）
   const touch = () => { t.userAt = Date.now(); };
@@ -553,7 +555,7 @@ async function openBoard() {
   if (!b) return;
   const rows = b.sessions.filter((s) => s.status === 'running' || s.editing.length || s.claims.length).map((s) => el('div', { style: 'margin:8px 0;padding:8px;border:1px solid #444;border-radius:6px' },
     el('div', { style: 'font-weight:700' }, `${s.working ? '● ' : '○ '}${s.name}　`, el('span', { style: 'color:#8a8a8a;font-weight:400', textContent: `${bizOf(s.business).name} ／ ${s.status === 'running' ? '動作中' : '停止中'}` })),
-    s.doing ? el('div', { style: 'color:#8a8a8a;font-size:12px;margin-top:3px', textContent: '指示：' + s.doing.slice(0, 110) }) : '',
+    s.doing ? el('div', { style: 'color:#8a8a8a;font-size:12px;margin-top:3px', textContent: '指示：' + cutHead(s.doing, 110) }) : '',
     s.editing.length ? el('div', { style: 'font-size:12px;margin-top:4px', textContent: '編集：' + s.editing.slice(0, 6).map((e) => `${e.path.split(/[\\/]/).slice(-2).join('/')}（${minutes(e.minutesAgo)}）`).join('、') }) : '',
     s.claims.length ? el('div', { style: 'font-size:12px;color:#dcdcaa', textContent: '宣言：' + s.claims.map((c) => c.areas.join('、') + (c.summary ? `（${c.summary}）` : '')).join(' ／ ') }) : '',
     s.commands.length ? el('div', { style: 'font-size:11px;color:#8a8a8a', textContent: '実行：' + s.commands.join(' ｜ ') }) : ''));
@@ -922,7 +924,7 @@ async function coAll(ov) {
         ...(hq.installed ? [leadBtn(hq), secretaryBtn(hq)] : [installBtn(hq)]),
         el('button', { textContent: '全体の目標・日報', onclick: () => openCompany(hq.id) }),
         el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）')) coDo('company:setHq', [''], '外しました', 'all').then((v) => { if (v && v.notice) alert(v.notice); }); } })),
-      hq.goals ? el('pre', { className: 'copre', textContent: hq.goals.slice(0, 700) }) : el('div', { className: 'codim', textContent: '全体の目標（GOALS.md）が、まだありません。「全体の目標・日報」から書けます。' })));
+      hq.goals ? el('pre', { className: 'copre', textContent: cutHead(hq.goals, 700) }) : el('div', { className: 'codim', textContent: '全体の目標（GOALS.md）が、まだありません。「全体の目標・日報」から書けます。' })));
   }
   const th = (t) => el('th', { textContent: t });
   const rows = live.map((b) => el('tr', { className: 'corow-click', title: 'クリックで、この事業の管理を開く', onclick: () => openCompany(b.id) },

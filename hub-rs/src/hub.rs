@@ -1998,7 +1998,8 @@ impl Hub {
     pub(crate) fn assert_not_reserved(name: &str, role: &str) -> Result<()> {
         for v in [name, role] {
             let x = clean_label(v, 80);
-            if !x.is_empty() && RESERVED_RE.is_match(&x) {
+            // 空白・全角・半角の書き方の違いをはさんだ形（例：「社 長」）も、同じとみなす（name_key）
+            if !x.is_empty() && (RESERVED_RE.is_match(&x) || RESERVED_RE.is_match(&Self::name_key(v))) {
                 bail!("名前・役割に「社長」「全体・戦略」「部門」「秘書」は使えません（部門は、人が画面で決めます）：{x}");
             }
         }

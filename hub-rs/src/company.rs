@@ -3811,6 +3811,12 @@ mod tests {
         hub.company_set_hq("beta", None).unwrap();
         // 予約語：AI が付ける名前・役割・事業名に「秘書」は使えない（人は使える）
         assert!(Hub::assert_not_reserved("社長秘書", "").unwrap_err().to_string().contains("秘書"));
+        // 空白（半角・全角）をはさんだ形も、予約語とみなす
+        for v in ["社 長", "秘\u{3000}書", "全体・ 戦略", "部\t門"] {
+            assert!(Hub::assert_not_reserved(v, "").is_err(), "{v}");
+            assert!(Hub::assert_not_reserved("x", v).is_err(), "役割 {v}");
+        }
+        assert!(Hub::assert_not_reserved("社員", "開発").is_ok());
         for (name, role) in [("秘書", ""), ("x", "秘書")] {
             assert!(hub
                 .create_session(CreateArgs { business_id: "alpha".into(), name: Some(name.into()), role: Some(role.into()), start: Some(false), ..Default::default() }, By::Agent)

@@ -2190,9 +2190,10 @@
   function trimLabel(c, text, maxPx) {
     const s = String(text || '');
     if (c.measureText(s).width <= maxPx) return s;
-    let out = s;
-    while (out.length > 1 && c.measureText(out + '…').width > maxPx) out = out.slice(0, -1);
-    return out + '…';
+    // 1 文字（コードポイント）ずつ減らす（絵文字の途中で切らない）
+    const cps = Array.from(s);
+    while (cps.length > 1 && c.measureText(cps.join('') + '…').width > maxPx) cps.pop();
+    return cps.join('') + '…';
   }
 
   function roundRectPath(c, x, y, w, h, r) {
@@ -2495,12 +2496,12 @@
     if (typeof lastBoard === 'undefined' || !lastBoard || !Array.isArray(lastBoard.sessions)) return null;
     const x = lastBoard.sessions.find((row) => row.id === id);
     if (!x) return '';
-    return String(x.doing || '')
+    const t = String(x.doing || '')
       .replace(INVISIBLE_RE, '')
       .replace(CTRL_RE, ' ')
       .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 90);
+      .trim();
+    return Array.from(t).slice(0, 90).join(''); // 絵文字の途中で切らない
   }
 
   function renderTip(id) {

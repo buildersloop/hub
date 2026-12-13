@@ -53,10 +53,10 @@ function readActivity(file, { sinceMs = 6 * 3600 * 1000 } = {}) {
     const msg = o.message || {};
     if (o.type === 'user') {
       const t = humanText(o);
-      if (t) out.lastUserPrompt = t.slice(0, 400);
+      if (t) out.lastUserPrompt = cutHead(t, 400);
     } else if (o.type === 'assistant') {
       const t = textOf(msg.content).trim();
-      if (t) out.lastAssistantText = t.slice(0, 600);
+      if (t) out.lastAssistantText = cutHead(t, 600);
       for (const it of Array.isArray(msg.content) ? msg.content : []) {
         if (!it || it.type !== 'tool_use') continue;
         out.tools++;
@@ -64,7 +64,7 @@ function readActivity(file, { sinceMs = 6 * 3600 * 1000 } = {}) {
         const f = inp.file_path || inp.notebook_path;
         if (EDIT_TOOLS.has(it.name) && f) edited.set(norm(f), { path: String(f), at });
         else if (it.name === 'Read' && f) read.set(norm(f), { path: String(f), at });
-        else if (SHELL_TOOLS.has(it.name) && inp.command) out.commands.push({ command: String(inp.command).slice(0, 160), at });
+        else if (SHELL_TOOLS.has(it.name) && inp.command) out.commands.push({ command: cutHead(String(inp.command), 160), at });
       }
     }
   }

@@ -186,6 +186,18 @@ check('活動の読み取り：編集したファイル・コマンド・直近�
   assert.strictEqual(a.lastAssistantText, '直します');
   assert.ok(a.read.length === 1);
 });
+check('活動の読み取り：決まった長さで切るとき、絵文字の途中で切らない（#49）', () => {
+  const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const f = mkTranscript([
+    { type: 'user', timestamp: ts(30), message: { role: 'user', content: 'あ'.repeat(399) + '😀続き' } },
+    asst(20, [{ type: 'text', text: 'い'.repeat(599) + '😀続き' }, { type: 'tool_use', name: 'Bash', input: { command: 'x'.repeat(159) + '😀 --flag' } }]),
+  ]);
+  const a = activity.readActivity(f);
+  assert.strictEqual(a.lastUserPrompt, 'あ'.repeat(399), '指示');
+  assert.strictEqual(a.lastAssistantText, 'い'.repeat(599), '発言');
+  assert.strictEqual(a.commands[0].command, 'x'.repeat(159), 'コマンド');
+  for (const t of [a.lastUserPrompt, a.lastAssistantText, a.commands[0].command]) assert.ok(!lone.test(t), '対になっていない文字を残さない');
+});
 check('会話の要約（compact）の文は、人の発言にしない（session_read・いまやっていること）', () => {
   const summary = 'This session is being continued from a previous conversation. 次は本番に公開して';
   const f = mkTranscript([
