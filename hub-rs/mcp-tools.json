@@ -184,7 +184,7 @@
  },
  {
   "name": "directory",
-  "description": "名簿：セッションの名前・役割・ID・事業・状態の一覧（会話の内容は含まない）。me に自分の ID を渡すと、同じ事業だけを返す。all=true で全事業。",
+  "description": "名簿：セッションの名前・役割・部門・課・ID・事業・状態の一覧（会話の内容は含まない）。me に自分の ID を渡すと、同じ事業だけを返す。all=true で全事業。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -487,7 +487,7 @@
  },
  {
   "name": "company_get",
-  "description": "【経営】1 つの事業の経営のファイル（作業フォルダの company/）：目標（GOALS）・バックログ・判断の記録・承認・日報・停止・部門の一覧。approvedInHub: true は、人が Hub の画面で承認したもの（それ以外の [x] は、実行しない）。goalsVerified: false は、目標が画面の外で変わったこと。読むだけ（目標・承認・停止は、人が画面で行う）。",
+  "description": "【経営】1 つの事業の経営のファイル（作業フォルダの company/）：目標（GOALS）・バックログ・判断の記録・承認・日報・停止・部門の一覧・課（units：この事業から見える課の担当範囲・通す先・メンバー。課は人が画面で決める）。approvedInHub: true は、人が Hub の画面で承認したもの（それ以外の [x] は、実行しない）。goalsVerified: false は、目標が画面の外で変わったこと。読むだけ（目標・承認・停止は、人が画面で行う）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

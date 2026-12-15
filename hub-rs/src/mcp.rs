@@ -193,7 +193,8 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let bname = hub.store.data.lock().businesses.iter().find(|b| b.id == s.business_id).map(|b| b.name.clone());
             let role = s.role.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| s.name.clone());
             let verified = caller == Some(s.id.as_str());
-            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "dept": hub.dept_label(&s), "business": bname, "businessId": s.business_id }, "verified": verified, "peers": peers }))
+            let unit = hub.unit_of(&s).map(|u| crate::company::unit_label(&u.name)).unwrap_or_default();
+            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "dept": hub.dept_label(&s), "unit": unit, "business": bname, "businessId": s.business_id }, "verified": verified, "peers": peers }))
         }
         "directory" => {
             let me = match sv(a, "me").filter(|m| !m.trim().is_empty()) {
@@ -833,6 +834,9 @@ mod tests {
             "start_company_role",
             "create_depts",
             "set_dept",
+            "company_unit_upsert",
+            "company_unit_delete",
+            "set_session_unit",
             "stop_sessions_of",
             "set_session_launch",
             "set_dept_launch",

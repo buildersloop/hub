@@ -253,6 +253,41 @@ fn lenient_stop_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CompanySto
     }
 }
 
+/// 経営の「課」（部門の下の組織。#61）。人が画面で作る・変える・消す（MCP は読むだけ）。
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Unit {
+    #[serde(default, deserialize_with = "lenient")]
+    pub id: String,
+    /// 置く事業
+    #[serde(default, deserialize_with = "lenient")]
+    pub business_id: String,
+    /// 1 行の表示名（部門の見出しに入るので、／・/ も除いてある）
+    #[serde(default, deserialize_with = "lenient")]
+    pub name: String,
+    /// 担当範囲（1 行）
+    #[serde(default, deserialize_with = "lenient")]
+    pub scope: String,
+    /// 完了の前に通す先の課の id（順に）。自分の id は「課の中で確かめる」
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub checks: Vec<String>,
+    /// 全社で共有の課（全体・戦略の事業に置くときだけ）
+    #[serde(default, skip_serializing_if = "is_false", deserialize_with = "lenient")]
+    pub shared: bool,
+    /// 共有の課が受け持つ事業の id（空なら全事業）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_strings")]
+    pub serves: Vec<String>,
+    /// まだ扱っていない項目も残す
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+/// 課：オブジェクトで、id と置く事業が空でないものだけ残す（同じ id は、最初のものだけ）
+fn lenient_units<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Unit>, D::Error> {
+    let list: Vec<Unit> = lenient_vec(d)?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(list.into_iter().filter(|u| !u.id.is_empty() && !u.business_id.is_empty() && seen.insert(u.id.clone())).collect())
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Data {
@@ -282,6 +317,9 @@ pub struct Data {
     /// 経営：全体の緊急停止（V8 と同じ形）
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_stop_opt")]
     pub company_global_stop: Option<CompanyStopRec>,
+    /// 経営：課（部門の下の組織。#61）。人が画面で決める
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_units")]
+    pub units: Vec<Unit>,
     /// まだ Rust 版で扱っていない項目（mcpConnections・mcpSecrets など）も、消さずに残す
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -385,6 +423,9 @@ pub struct Session {
     /// 経営：部門を付けた人（human／agent）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub dept_by: String,
+    /// 経営：入っている課の id（空なら課なし）。人が画面で決める（#61）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub unit: String,
     /// 起動の設定（モデル・effort・mode）。人が画面で決める
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_launch_opt")]
     pub launch: Option<LaunchConfig>,
@@ -961,5 +1002,43 @@ mod tests {
         assert_eq!(back["sessions"][0]["launch"]["model"], "sonnet");
         assert_eq!(back["businesses"][0]["deptLaunch"]["hq"]["mode"], "plan");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn units_roundtrip_old_data_without_units_and_unknown_fields_kept() {
+        // 課の無い古い hub.json：読めて、書いても units・unit を足さない
+        let (old, _) = parse_data(r#"{"sessions":[{"id":"s1","businessId":"b","dept":"dev"}],"businesses":[{"id":"b","name":"B","cwd":"C:\\w"}]}"#).unwrap();
+        assert!(old.units.is_empty());
+        assert_eq!(old.sessions[0].unit, "");
+        let v = serde_json::to_value(&old).unwrap();
+        assert!(v.get("units").is_none());
+        assert!(v["sessions"][0].get("unit").is_none());
+        // 課のある形：知らない項目（課の中・全体）は残す。id・事業の無いもの・同じ id・オブジェクトでないものは飛ばす
+        let raw = r#"{
+          "units": [
+            { "id": "u1", "businessId": "b", "name": "開発1課", "scope": "画面", "checks": ["u1", "u2"], "shared": false, "future": 7 },
+            { "id": "u2", "businessId": "hq", "name": "全社QA", "shared": true, "serves": ["b"] },
+            { "id": "", "businessId": "b", "name": "空" },
+            { "id": "u3", "name": "事業なし" },
+            { "id": "u1", "businessId": "b", "name": "重なり" },
+            "bad"
+          ],
+          "sessions": [{ "id": "s1", "businessId": "b", "dept": "dev", "unit": "u1" }],
+          "businesses": [{ "id": "b", "name": "B", "cwd": "C:\\w" }],
+          "somethingNew": { "x": 1 }
+        }"#;
+        let (data, _) = parse_data(raw).unwrap();
+        assert_eq!(data.units.len(), 2);
+        assert_eq!(data.units[0].name, "開発1課");
+        assert_eq!(data.units[0].checks, vec!["u1", "u2"]);
+        assert!(data.units[1].shared && data.units[1].serves == vec!["b"]);
+        assert_eq!(data.sessions[0].unit, "u1");
+        let back = serde_json::to_value(&data).unwrap();
+        assert_eq!(back["units"][0]["future"], 7);
+        assert_eq!(back["units"][0]["businessId"], "b");
+        assert!(back["units"][0].get("shared").is_none(), "false は書かない");
+        assert_eq!(back["units"][1]["serves"][0], "b");
+        assert_eq!(back["sessions"][0]["unit"], "u1");
+        assert_eq!(back["somethingNew"]["x"], 1);
     }
 }

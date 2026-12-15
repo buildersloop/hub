@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversation, read_pending_plan, ActivityReader, PendingPlan};
 use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
-use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
+use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, unit_label, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
 use crate::guard::{
     control_char_in, has_invisible, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, mark_invisible, permission_words_in,
     to_terminal_input, KEYS,
 };
 use crate::pty::{PtyEvent, PtyManager, StartOpts};
-use crate::store::{Business, InboxItem, LaunchConfig, Session, Store};
+use crate::store::{Business, InboxItem, LaunchConfig, Session, Store, Unit};
 use crate::util::{clean_label, home_dir, now_ms, resolve, slice_utf16, transcript_path};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -663,7 +663,9 @@ impl Hub {
         let dept = self.dept_of(&s);
         // 部門の見出しは、Hub が呼び出し元を確かめたときだけ付ける（経営の部門は、この見出しで依頼を受けるため。名乗りだけでは付けない）
         let dept_tag = if !dept.is_empty() && verified {
-            format!("【送信元の部門：{}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
+            // 課に入っていれば、課の名前を添える（開発部・品質保証部・セキュリティ部・マーケティング部だけ。社長・秘書・全体・戦略部門は、いまのまま）
+            let unit = self.unit_of(&s).map(|u| unit_label(&u.name)).filter(|n| !n.is_empty()).map(|n| format!("（{n}）")).unwrap_or_default();
+            format!("【送信元の部門：{}{unit}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
         } else {
             String::new()
         };
@@ -795,6 +797,7 @@ impl Hub {
                     ""
                 }
                 .to_string(),
+                unit: String::new(),
                 launch: None,
                 note: String::new(),
                 archived: false,
@@ -1657,12 +1660,14 @@ impl Hub {
                 let p = self.public_session(x);
                 let bn = d.businesses.iter().find(|b| b.id == x.business_id).map(|b| b.name.clone()).unwrap_or_else(|| x.business_id.clone());
                 let dl = Self::dept_label_with_hq(x, &hq);
-                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
+                // 課（人が画面で決めたもの）の名前。入っていなければ空
+                let unit = Self::unit_of_locked(&d, &hq, x).map(|u| unit_label(&u.name)).unwrap_or_default();
+                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "unit": unit, "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
             })
             .collect()
     }
 
-    fn dept_of_with_hq(s: &Session, hq: &str) -> &'static str {
+    pub(crate) fn dept_of_with_hq(s: &Session, hq: &str) -> &'static str {
         let d = s.dept.as_str();
         let Some(def) = dept_def(d) else { return "" };
         if is_hq_dept(d) {
@@ -1685,11 +1690,16 @@ impl Hub {
         dept_def(self.dept_of(s)).map(|dd| dd.label).unwrap_or("")
     }
 
-    /// 部門の決まり（Hub が書いた文だけ。名前・役割のような、エージェントが付けた文は入れない）
+    /// 部門の決まり（Hub が書いた文だけ。名前・役割のような、エージェントが付けた文は入れない）。
+    /// 課（人が画面で決めたもの）が関わるときは、その節も足す（社長：この事業の組織／課のメンバー：あなたの課）
     fn dept_block(&self, s: &Session) -> String {
-        self.rules_text(self.dept_of(s), &s.business_id)
+        let unit = self.unit_of(s);
+        self.rules_text_with_unit(self.dept_of(s), &s.business_id, unit.as_ref())
     }
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
+        self.rules_text_with_unit(dept, business_id, None)
+    }
+    fn rules_text_with_unit(&self, dept: &str, business_id: &str, unit: Option<&Unit>) -> String {
         let Some(d) = dept_def(dept) else { return String::new() };
         let bname = self.business_name(business_id);
         let where_s = if is_hq_dept(dept) {
@@ -1697,7 +1707,7 @@ impl Hub {
         } else {
             format!("事業「{}」（id={}）", if bname.is_empty() { business_id.to_string() } else { clean_label(&bname, 40) }, business_id)
         };
-        format!("\n\n【あなたの部門の決まり：{}（{}。Hub が渡しています）】\n{}", d.label, where_s, d.rules)
+        format!("\n\n【あなたの部門の決まり：{}（{}。Hub が渡しています）】\n{}", d.label, where_s, self.unit_rules(d, business_id, unit))
     }
 
     pub fn identity_text(&self, s: &Session) -> String {
@@ -1777,12 +1787,19 @@ impl Hub {
         }
         let before = self.dept_label(&s).to_string();
         let sname = clean_label(&s.name, 80);
-        self.with_session(id, |x| {
+        let unit_cleared = self.with_session(id, |x| {
             x.dept = dept.to_string();
             x.dept_by = if dept.is_empty() { String::new() } else { "human".into() };
             let cur_role = x.role.as_deref().unwrap_or("");
             if cur_role.is_empty() || cur_role == x.name || (!before.is_empty() && cur_role == before) {
                 x.role = Some(dept_def(dept).map(|dd| dd.label.to_string()).unwrap_or_default());
+            }
+            // 課に入れるのは、開発部・品質保証部・セキュリティ部・マーケティング部だけ。部門を外した・社長などに変えたら、課からも外す
+            if !x.unit.is_empty() && !AGENT_DEPTS.contains(&dept) {
+                x.unit.clear();
+                true
+            } else {
+                false
             }
         })?;
         self.store.save();
@@ -1790,8 +1807,9 @@ impl Hub {
             "人",
             "company",
             &format!(
-                "「{sname}」の部門を{}ました",
-                dept_def(dept).map(|dd| format!("「{}」に", dd.label)).unwrap_or_else(|| "外し".into())
+                "「{sname}」の部門を{}ました{}",
+                dept_def(dept).map(|dd| format!("「{}」に", dd.label)).unwrap_or_else(|| "外し".into()),
+                if unit_cleared { "（課からも外しました）" } else { "" }
             ),
         );
         self.emit_session(id);
@@ -3222,6 +3240,7 @@ mod tests {
             role: None,
             dept: String::new(),
             dept_by: String::new(),
+            unit: String::new(),
             launch: None,
             note: String::new(),
             archived: false,
