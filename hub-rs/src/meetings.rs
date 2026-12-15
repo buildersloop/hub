@@ -1,4 +1,4 @@
-// 日報と経営会議（V10「全社の組織」の ③。設計は docs/v10-org.md §6.1・§6.4〜6.6・§8.2 の不変条件 18）
+// 日報と経営会議（V10「全社の組織」の ③。設計は docs/v10-org.md §6.1・§6.4〜6.6・§8.2。CLAUDE.md の不変条件 19）
 //  - 日報（daily_report）：書けるのは、確かめた呼び出し元（セッションごとの合言葉）の、自分の分だけ。役のある部門長・課長・課員だけ
 //    （社長・秘書は、いまどおり company/reports/。役なし・名乗り・未確認は断る）。Hub が、そのときの役・課・部門・事業を付けて
 //    データのフォルダの org/reports/YYYY-MM-DD.json に残す。同じ日は上書き（1 日 10 回まで）。
@@ -10,7 +10,7 @@
 //  - ファイルが無いときだけ空とみなす。壊れていれば控え（.broken-時刻）に移してから書き、読めなければ書かない（metrics.rs の load_json_or_aside）。
 //  - 「▶ 経営会議」（org:meetingStart）は、人が押したときだけ、Hub が書いた開会の指示を社長に渡す（不変条件 12：見出しの無い文は、人が押したときだけ）。
 //  - AI が書いた文（日報・議題・議事録・決めたこと・持ち主に聞くこと）は、確認の画面の語・制御文字を断り、見えない文字を除き、【】を［］に置き換えて残す。
-//    読むときも、もう一度、同じように掃除して、データとして渡す（不変条件 13・18）。
+//    読むときも、もう一度、同じように掃除して、データとして渡す（不変条件 13・19）。
 use anyhow::{anyhow, bail, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -256,7 +256,7 @@ pub fn role_rule_lines(r: &OrgRole) -> Vec<String> {
             v.push(MARK.into());
             v.push("- 会議で決めてよい：GOALS の中の優先順位と次の指示／課への振り分け／一覧の中のモデル・effort の選び方／上限の中の課員の数・課員の片付け／指示の書き方・確かめの足し方／止まっている指示の取り消し・出し直し。".into());
             v.push("- オーナーに聞く（askOwner に積み、自分では決めない）：GOALS を変える／課を作る・分ける・まとめる・消す、部門長・課長を替える／モデルと effort の一覧・AI の枠・課員の上限を変える／工程を減らす／お金・外部への公開・投稿・デプロイ・リリース・push（APPROVALS へ積む）／組織のルール・権限のモード・起動の設定・接続。".into());
-            v.push("- 決めたことを指示として出すときは、文の頭に「［会議 #番号］」を付ける（次の会議で、やったかを確かめる）。".into());
+            v.push("- 決めたことを部門長への指示として出すときは、台帳の根の指示（session_send の order：act=instruct・business・title）で出し、題（title）の頭に「［会議 #番号］」を付ける（次の会議で、order_list と org_metrics の差し戻し・終えた仕事で、やったかを確かめる）。".into());
             v.push("- 全社の日報は、いまどおり company/reports/ に書く（daily_report は、部門長・課長・課員の道具）。".into());
         }
         OrgRole::Secretary => {
@@ -282,7 +282,7 @@ pub fn role_rule_lines(r: &OrgRole) -> Vec<String> {
 }
 
 /// 「▶ 経営会議」で社長に渡す、Hub が書いた開会の指示（人が押したときだけ。確認の画面の語は入れない）
-pub const MEETING_START_PROMPT: &str = "経営会議を開いてください（オーナーが画面の「▶ 経営会議」を押しました）。段取り：① meeting_list で前の会議と、オーナーが付けた印を読む ② 秘書の議題の下書きがあれば読む（無ければ、org_metrics と org_reports を読んで、自分で議題を書く：meeting_record の act=agenda）③ meeting_record の act=open で開く ④ 各部門長に、議題を session_send で送り、所見と提案を受ける ⑤ 決めて、meeting_record の act=close で閉じる（minutes・decisions・askOwner）。休んでいる部門長は、連絡では起きないので、先に session_resume で起こしてください。オーナーに聞くことは askOwner に積み、自分では決めないでください。オーナーの印（対応した・見送る）は、承認ではありません。お金・公開・投稿・デプロイ・リリース・push などは、経営の承認（オーナーが画面で押した承認。approvedInHub）が付いたものだけを進めます。外部への送信・公開・デプロイ・git push は、しないでください。";
+pub const MEETING_START_PROMPT: &str = "経営会議を開いてください（オーナーが画面の「▶ 経営会議」を押しました）。段取り：① meeting_list で前の会議と、オーナーが付けた印を読む ② 秘書の議題の下書きがあれば読む（無ければ、org_metrics と org_reports を読んで、自分で議題を書く：meeting_record の act=agenda）③ meeting_record の act=open で開く ④ 各部門長に、議題を session_send で送り、所見と提案を受ける ⑤ 決めて、meeting_record の act=close で閉じる（minutes・decisions・askOwner）⑥ 決めたことは、台帳の根の指示（session_send の order：act=instruct。題の頭に［会議 #番号］）で部門長に出す。休んでいる部門長は、連絡では起きないので、先に session_resume で起こしてください。オーナーに聞くことは askOwner に積み、自分では決めないでください。オーナーの印（対応した・見送る）は、承認ではありません。お金・公開・投稿・デプロイ・リリース・push などは、経営の承認（オーナーが画面で押した承認。approvedInHub）が付いたものだけを進めます。外部への送信・公開・デプロイ・git push は、しないでください。";
 
 /// 会議の id は、Hub が付けたもの（m と数字）だけ。ほかの名前のファイルは読まない
 fn valid_meeting_id(id: &str) -> bool {
@@ -707,7 +707,7 @@ impl Hub {
         }
         if act == "close" {
             out["vsPrev"] = clean_diff(&m.vs_prev);
-            out["note"] = json!("閉じました。数字の写しと、前の会議との差を、Hub が添えました。決めたことを指示として出すときは、文の頭に「［会議 #番号］」を付けてください");
+            out["note"] = json!("閉じました。数字の写しと、前の会議との差を、Hub が添えました。決めたことを部門長への指示として出すときは、台帳の根の指示（session_send の order：act=instruct）で出し、題（title）の頭に「［会議 #番号］」を付けてください");
         }
         Ok(out)
     }
@@ -1037,7 +1037,7 @@ fn clean_diff(v: &Value) -> Value {
     }
     let nums = |x: &Value| -> Value {
         let mut o = json!({});
-        for k in ["input", "output", "replies", "runMinutes", "made"] {
+        for k in ["input", "output", "replies", "runMinutes", "made", "returns", "done"] {
             o[k] = num_or_null(&x[k]);
         }
         o
@@ -1067,6 +1067,8 @@ pub fn metrics_diff(prev: &Value, now: &Value) -> Value {
             "replies": n(b, "replies") - n(a, "replies"),
             "runMinutes": m(b, "runMinutes") - m(a, "runMinutes"),
             "made": m(b, "made") - m(a, "made"),
+            "returns": m(b, "returns") - m(a, "returns"),
+            "done": m(b, "done") - m(a, "done"),
         })
     };
     let depts: Vec<Value> = now["depts"]
@@ -1241,7 +1243,7 @@ mod tests {
         assert_eq!(m["agenda"], json!("議題 2"));
         assert_eq!(m["decisions"][0]["to"], json!("開発部長"));
         assert!(m["metrics"]["all"].is_object(), "数字の写しを添える：{m}");
-        assert!(m["metrics"]["all"]["returns"].is_null(), "台帳の数字は、台帳の入る版から");
+        assert_eq!(m["metrics"]["all"]["returns"], json!(0), "台帳の数字（差し戻し）も写す");
         // 2 回目の会議：前の会議との差が付く。開いたまま 2 時間で時間切れ
         let o2 = hub.meeting_record(Some(&pres), &json!({ "act": "open", "agenda": "次" })).unwrap();
         assert_eq!(o2["no"], json!(2));

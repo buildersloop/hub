@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------- 日報・数字・経営会議（V10 の ③）
 // 「持ち主が決めること」の印と「▶ 経営会議」は、人の画面だけ（IPC：org:meetingMark・org:meetingStart）。MCP からは付けられない・押せない（不変条件 16）。
 // 日報・議題・議事録・決めたこと・持ち主に聞くことは、AI が書いた文：textContent・value だけで入れる（HTML として入れない）。
-// 数字は、お金には換算しない（量とモデルだけ）。差し戻し・終えた仕事・止まった時間は、台帳の入る版から（いまは —）。
+// 数字は、お金には換算しない（量とモデルだけ）。差し戻し・終えた仕事・止まった時間は、台帳から（指示を受けた人の付け先）。
 let mtgPeriod = 'today';
 const MTG_STATE = { draft: '下書き', open: '開催中', closed: '閉じた', timeout: '時間切れ', missing: '本文なし', broken: '本文が壊れていた' };
 // 印は承認ではない（お金・公開・push などは、いまどおり、経営の承認だけで動く）
@@ -49,7 +49,7 @@ function metricsTable(M) {
       el('span', { className: 'codim', textContent: `${M.from}〜${M.to}` })),
     el('div', { style: 'overflow-x:auto' }, el('table', { className: 'cotable' },
       el('tr', {}, th('区分'), th('名前'), th('入力／出力', 'token（キャッシュを除く）'), th('キャッシュ 書き／読み', 'token'), th('返事'), th('モデル（返事の数）'), th('動いた時間'), th('作った AI'), th('同時の最大'),
-        th('差し戻し', '台帳の入る版から'), th('終えた仕事', '台帳の入る版から'), th('止まった時間', '台帳の入る版から'), th('サブエージェント')),
+        th('差し戻し', '台帳：差し戻された数（指示を受けた人の付け先）'), th('終えた仕事', '台帳：完了・OK・工程の通過の数（指示を受けた人の付け先）'), th('止まった時間', '台帳：止まりの印が付いていた時間'), th('サブエージェント')),
       ...rows)),
     ...(M.warnings || []).map((w) => el('div', { className: 'cobox warn', textContent: w })),
     el('div', { className: 'codim', textContent: M.note || '' }));
@@ -69,7 +69,7 @@ function meetingBox(m) {
       el('ul', {}, ...m.decisions.map((d) => el('li', { textContent: `${d.kind ? `［${d.kind}］` : ''}${d.text}${d.to ? `（相手：${d.to}）` : ''}${d.due ? `（期限：${d.due}）` : ''}` }))));
   }
   const vp = m.vsPrev && m.vsPrev.all;
-  if (vp) kids.push(el('div', { className: 'codim', textContent: `前の会議（${m.vsPrev.prevDay || '?'}）の写しとの差：入力 ${signed(vp.input)}・出力 ${signed(vp.output)}・返事 ${signed(vp.replies)}・動いた時間 ${vp.runMinutes >= 0 ? '+' : ''}${vp.runMinutes} 分・作った AI ${vp.made >= 0 ? '+' : ''}${vp.made}` }));
+  if (vp) kids.push(el('div', { className: 'codim', textContent: `前の会議（${m.vsPrev.prevDay || '?'}）の写しとの差：入力 ${signed(vp.input)}・出力 ${signed(vp.output)}・返事 ${signed(vp.replies)}・動いた時間 ${vp.runMinutes >= 0 ? '+' : ''}${vp.runMinutes} 分・作った AI ${vp.made >= 0 ? '+' : ''}${vp.made}${typeof vp.returns === 'number' ? `・差し戻し ${vp.returns >= 0 ? '+' : ''}${vp.returns}・終えた仕事 ${vp.done >= 0 ? '+' : ''}${vp.done}` : ''}` }));
   if ((m.askOwner || []).length) kids.push(el('div', { className: 'codim', textContent: `持ち主に聞くこと（${m.askOwner.length} 件）：上の「持ち主が決めること」で印を付けます` }));
   return el('div', { className: 'cobox' + (m.state === 'open' ? ' warn' : '') }, ...kids);
 }

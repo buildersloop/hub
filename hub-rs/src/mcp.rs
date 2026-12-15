@@ -340,7 +340,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let reports = a.get("reports").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(1);
             text(hub.company_get(req(a, "business")?, reports, false)?)
         }
-        // ---- 日報・数字・経営会議（V10 ③。meetings.rs・metrics.rs）。書けるのは、確かめた呼び出し元の自分の日報と、社長（議題は秘書も）の会議の記録だけ（不変条件 18）。
+        // ---- 日報・数字・経営会議（V10 ③。meetings.rs・metrics.rs）。書けるのは、確かめた呼び出し元の自分の日報と、社長（議題は秘書も）の会議の記録だけ（不変条件 19）。
         // 「持ち主が決めること」の印と「▶ 経営会議」は、人の画面（IPC）だけ（ここからは呼ばない）
         "daily_report" => text(hub.daily_report(caller, a)?),
         "meeting_record" => text(hub.meeting_record(caller, a)?),

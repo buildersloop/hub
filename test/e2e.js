@@ -353,7 +353,7 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     check('V10 ③：名乗り・未確認の meeting_record（議題）も断られる', mr.isError === true && /名乗り・未確認/.test(txt(mr)), txt(mr));
     const om = await call('org_metrics', { period: '7d' });
     const omv = om.isError ? {} : JSON.parse(txt(om));
-    check('V10 ③：org_metrics が読める（お金に換算しない・台帳の数字は null）', !om.isError && omv.all && omv.all.returns === null && /お金には換算しない/.test(omv.note || ''), txt(om).slice(0, 200));
+    check('V10 ③：org_metrics が読める（お金に換算しない・台帳の数字は数）', !om.isError && omv.all && typeof omv.all.returns === 'number' && typeof omv.all.done === 'number' && typeof omv.all.stalledMinutes === 'number' && /お金には換算しない/.test(omv.note || '') && /台帳から/.test(omv.note || '') && !/台帳の入る版/.test(omv.note || ''), txt(om).slice(0, 200));
     const rp = await call('org_reports', { days: 2 });
     check('V10 ③：org_reports が読める（名乗りの日報は残っていない）', !rp.isError && JSON.parse(txt(rp)).days.every((d) => d.items.length === 0), txt(rp).slice(0, 200));
     const ml = await call('meeting_list', {});

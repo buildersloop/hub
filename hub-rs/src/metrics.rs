@@ -9,7 +9,9 @@
 //  - 付け先：読んだ時点の役・課・部門・事業を、日ごとの箱に写す（あとで課を変えても、過去の数字は動かない）。
 //  - 動いた時間：Hub が記録した起動（プロセスの起動の時刻）と終了（lastExit の時刻と長さ）から、動いていたあいだだけを足す（休止・停止のあいだは除く）。
 //  - お金には換算しない（料金は変わる。量とモデルだけを出す）。MCP は読むだけ（org_metrics）。
-//  - 台帳に頼る数字（差し戻しの数・終えた仕事の数・止まった時間）は、台帳の入る版から（いまは null）。
+//  - 台帳の数字（差し戻しの数・終えた仕事の数・止まった時間）：台帳（hub.json の orders）の履歴の、前の見回りのあとに起きたこと
+//    （return・ok・done・引き継ぎの pass）と、止まりの印が付いているあいだの時間を足す。付け先は、指示を受けた人の、見つけた時点の役・課
+//    （いない人は、指示の課）。指示の題・メモは読まない。
 //  - ファイルが無いときだけ空とみなす。壊れている（JSON にならない）ときは <名前>.broken-<時刻> に移してから書く。
 //    読めない（ほかのプログラムが開いている・権限など）ときは、書かない（上書きで数字を消さないため）。
 //  - 書く順は、読んだ位置（覚え）→ 日ごとの箱。あいだで落ちたら、少なめに数える側に倒れる（二重には数えない）。
@@ -38,8 +40,8 @@ const ID_RING: usize = 16;
 const DAY_MS: i64 = 86_400_000;
 /// 片付けたセッションの記録は、末尾まで読んだら、1 時間に 1 回だけ見る（もう増えないため）
 const ARCHIVED_EVERY_MS: i64 = 3_600_000;
-/// 台帳に頼る数字（② の台帳が入るまで null）
-pub const LEDGER_PENDING: &str = "差し戻しの数・終えた仕事の数・止まった時間は、台帳の入る版から（いまは null）";
+/// 台帳の数字の数え方（画面と MCP の note）
+pub const LEDGER_NOTE: &str = "差し戻し・終えた仕事・止まった時間は、台帳から（Hub が動いているあいだに見たもの。付け先は、指示を受けた人の、その時点の役・課）";
 
 /// 1 つのモデルの使った量（token）と、返事の数
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -319,6 +321,13 @@ pub struct Row {
     pub sub_calls: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub sub_replies: u64,
+    /// 台帳：差し戻された数・終えた仕事の数・止まりの印が付いていた時間（受けた人の付け先）
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub returns: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub done: u64,
+    #[serde(default, skip_serializing_if = "is_zero_i")]
+    pub stalled_ms: i64,
 }
 
 /// 作った AI（1 件）。付け先は、作られたセッションの、見つけた時点の役・課・部門・事業。by は作った人（分かれば）
@@ -359,6 +368,9 @@ impl DayBox {
             me.run_ms += r.run_ms;
             me.sub_calls += r.sub_calls;
             me.sub_replies += r.sub_replies;
+            me.returns += r.returns;
+            me.done += r.done;
+            me.stalled_ms += r.stalled_ms;
         }
         self.made.extend(o.made.iter().cloned());
         for (k, v) in &o.peak {
@@ -393,6 +405,9 @@ pub struct MetricsState {
     /// 片付けたセッション → 末尾まで読んだ時刻（1 時間に 1 回だけ見る）
     #[serde(default)]
     pub arch_at: BTreeMap<String, i64>,
+    /// 台帳を、ここまで見た時刻（これより後の履歴・止まりの時間を数える）
+    #[serde(default)]
+    pub ledger_at: i64,
 }
 
 /// JSON のファイルを読んだ結果
@@ -465,12 +480,9 @@ fn attr_of(r: &OrgRole, s: &Session) -> Attr {
     Attr { session: s.id.clone(), role: r.key().to_string(), unit, dept, business: s.business_id.clone() }
 }
 
-/// 作った AI の印：② の madeBy（課長が作った課員）。それまでは、AI が部門を付けて作ったもの（deptBy=agent）。印が無ければ数えない
+/// 作った AI の印：課長が作った課員（② の madeBy＝作った課長のセッション）。印が無ければ数えない（人が作った・AI が部門だけ付けたものは数えない）
 fn made_mark(s: &Session) -> Option<String> {
-    if let Some(by) = s.extra.get("madeBy").and_then(|v| v.as_str()).map(str::trim).filter(|x| !x.is_empty()) {
-        return Some(by.chars().take(60).collect());
-    }
-    (s.dept_by == "agent").then(String::new)
+    s.extra.get("madeBy").and_then(|v| v.as_str()).map(str::trim).filter(|x| !x.is_empty()).map(safe_id)
 }
 
 fn peak_keys(a: &Attr) -> Vec<String> {
@@ -688,6 +700,42 @@ impl Hub {
             let cut = st.made.len() - 5000;
             st.made.drain(..cut);
         }
+        // 台帳：前の見回りのあとに起きた差し戻し・終えた仕事と、止まりの印が付いていた時間（初めては、いまから）
+        let ledger_from = if st.ledger_at > 0 { st.ledger_at.max(since) } else { now };
+        let mut ledger_any = false;
+        {
+            let d = self.store.data.lock();
+            for o in d.orders.iter() {
+                let who = list.iter().find(|(s, _)| s.id == o.to).map(|(_, a)| a.clone()).unwrap_or_else(|| Attr {
+                    session: o.to.clone(),
+                    role: String::new(),
+                    unit: o.unit.clone(),
+                    dept: d.units.iter().find(|u| u.id == o.unit).map(|u| u.dept.clone()).unwrap_or_default(),
+                    business: o.business.clone(),
+                });
+                for e in o.history.iter().filter(|e| e.at > ledger_from && e.at <= now) {
+                    let done = e.what == "ok" || e.what == "done" || (e.what == "pass" && o.kind == "handoff");
+                    if e.what == "return" {
+                        delta.entry(local_day(e.at)).or_default().row(&who).returns += 1;
+                        ledger_any = true;
+                    } else if done {
+                        delta.entry(local_day(e.at)).or_default().row(&who).done += 1;
+                        ledger_any = true;
+                    }
+                }
+                if !o.stall.is_empty() && o.stall_since > 0 && crate::orders::is_open(o) {
+                    for (day, ms) in split_days(o.stall_since.max(ledger_from), now) {
+                        delta.entry(day).or_default().row(&who).stalled_ms += ms;
+                        ledger_any = true;
+                    }
+                }
+            }
+        }
+        // 見た時刻は、数えたとき（と初めて）だけ進める（何も無い回は覚えを書かない。止まりの時間は、進めた時刻から数えるので二重にならない）
+        if ledger_any || st.ledger_at <= 0 {
+            st.ledger_at = now;
+        }
+
         // 消えたセッションの覚えは捨てる（読んだ位置・動いた時間・片付けたセッションの見回りの時刻）
         let ids: BTreeSet<&str> = list.iter().map(|(s, _)| s.id.as_str()).collect();
         st.runs.retain(|k, _| ids.contains(k.as_str()));
@@ -762,6 +810,9 @@ impl Hub {
             sessions: BTreeSet<String>,
             sub_calls: u64,
             sub_replies: u64,
+            returns: u64,
+            done: u64,
+            stalled_ms: i64,
         }
         let mut units: BTreeMap<String, Agg> = BTreeMap::new();
         let mut depts: BTreeMap<String, Agg> = BTreeMap::new();
@@ -776,6 +827,9 @@ impl Hub {
             g.run_ms += r.run_ms;
             g.sub_calls += r.sub_calls;
             g.sub_replies += r.sub_replies;
+            g.returns += r.returns;
+            g.done += r.done;
+            g.stalled_ms += r.stalled_ms;
             g.sessions.insert(r.who.session.clone());
         };
         for b in &boxes {
@@ -854,10 +908,10 @@ impl Hub {
                 "made": g.made,
                 "peak": g.peak,
                 "subagents": sub,
-                // 台帳に頼る数字（② の台帳が入るまで null）
-                "returns": Value::Null,
-                "done": Value::Null,
-                "stalledMinutes": Value::Null,
+                // 台帳の数字（受けた人の付け先）
+                "returns": g.returns,
+                "done": g.done,
+                "stalledMinutes": g.stalled_ms / 60_000,
             });
             if sub == "missing" {
                 v["subagentsNote"] = json!("サブエージェントの分は数えていない（呼んだ記録はあるが、サブエージェントの記録が見つからない）");
@@ -888,7 +942,7 @@ impl Hub {
             "hq": out_of("hq", "社長・秘書".into(), &hq, json!({})),
             "noRole": out_of("none", "役なし".into(), &none, json!({})),
             "all": out_of("all", "全体".into(), &all, json!({})),
-            "note": format!("お金には換算しない（量とモデルだけ）。数字は、Hub が動いているあいだに、会話の記録から読んだもの（付け先は、読んだ時点の役・課）。{LEDGER_PENDING}"),
+            "note": format!("お金には換算しない（量とモデルだけ）。数字は、Hub が動いているあいだに、会話の記録から読んだもの（付け先は、読んだ時点の役・課）。{LEDGER_NOTE}。作った AI は、課長が作った課員（madeBy）"),
         });
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
@@ -1143,6 +1197,69 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn ledger_returns_done_and_stalled_time_are_counted_once_for_the_receiver() {
+        use crate::store::{Order, OrderEvent, Unit};
+        let (hub, d) = mk_hub("ledger");
+        let mk = |n: &str| hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some(n.into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        let (chief, member) = (mk("課長"), mk("課員"));
+        {
+            let mut dd = hub.store.data.lock();
+            dd.units.push(Unit { id: "u1".into(), business_id: "alpha".into(), name: "開発一課".into(), dept: "dev".into(), chief: chief.clone(), ..Default::default() });
+            for s in dd.sessions.iter_mut() {
+                s.dept = "dev".into();
+                s.unit = "u1".into();
+            }
+        }
+        let t0 = now_ms();
+        hub.org_metrics_tick(t0).unwrap();
+        let ev = |at: i64, what: &str| OrderEvent { at, who: chief.clone(), what: what.into(), note: "メモは読まない".into() };
+        {
+            let mut dd = hub.store.data.lock();
+            // 数え始めより前の差し戻しは数えない。あとの差し戻し 2 回・OK 1 回を、受けた課員に付ける
+            dd.orders.push(Order {
+                id: 1,
+                kind: "child".into(),
+                root: 9,
+                from: chief.clone(),
+                to: member.clone(),
+                unit: "u1".into(),
+                business: "alpha".into(),
+                title: "秘密の題".into(),
+                state: "done".into(),
+                history: vec![ev(t0 - 5_000, "return"), ev(t0 + 1_000, "return"), ev(t0 + 2_000, "return"), ev(t0 + 3_000, "ok")],
+                ..Default::default()
+            });
+            // 止まりの印が付いている指示（受けた人がいない：指示の課に付ける）
+            dd.orders.push(Order { id: 2, kind: "child".into(), to: "gone-session".into(), unit: "u1".into(), business: "alpha".into(), state: "started".into(), stall: "long".into(), stall_since: t0 + 10_000, ..Default::default() });
+            // 引き継ぎの通過は「終えた仕事」。根の通過は数えない
+            dd.orders.push(Order { id: 3, kind: "handoff".into(), to: chief.clone(), state: "done".into(), history: vec![ev(t0 + 4_000, "pass")], ..Default::default() });
+            dd.orders.push(Order { id: 4, kind: "root".into(), to: chief.clone(), state: "started".into(), history: vec![ev(t0 + 4_000, "pass")], ..Default::default() });
+        }
+        hub.org_metrics_tick(t0 + 130_000).unwrap();
+        // 次の回：同じ履歴を二重に数えない。止まりの時間は、前の回のあとの分だけ足す
+        hub.org_metrics_tick(t0 + 190_000).unwrap();
+        let m = hub.org_metrics(&json!({})).unwrap();
+        assert_eq!(m["all"]["returns"], json!(2), "{m}");
+        assert_eq!(m["all"]["done"], json!(2), "{m}");
+        assert_eq!(m["all"]["stalledMinutes"], json!(3), "止まりの印から 180 秒：{m}");
+        let u = m["units"].as_array().unwrap().iter().find(|x| x["key"] == "u1").cloned().unwrap();
+        assert_eq!((u["returns"].clone(), u["stalledMinutes"].clone()), (json!(2), json!(3)), "{u}");
+        assert!(!m["note"].as_str().unwrap().contains("台帳の入る版"), "{m}");
+        let month = std::fs::read_to_string(hub.metrics_month_path(&local_day(t0)[..7])).unwrap();
+        assert!(!month.contains("秘密") && !month.contains("メモ"), "台帳の題・メモは残さない：{month}");
+        // 何も起きない回は、覚えを書かない（見た時刻を進めない）
+        hub.store.data.lock().orders.retain(|o| o.id != 2);
+        hub.org_metrics_tick(t0 + 250_000).unwrap();
+        let sp = hub.metrics_state_path();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        v["mark"] = json!("書いていない");
+        std::fs::write(&sp, serde_json::to_string(&v).unwrap()).unwrap();
+        hub.org_metrics_tick(t0 + 310_000).unwrap();
+        assert!(std::fs::read_to_string(&sp).unwrap().contains("書いていない"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     pub(crate) fn mk_hub(prefix: &str) -> (Arc<Hub>, PathBuf) {
         let d = tmp(prefix);
         let data = d.join("data");
@@ -1210,7 +1327,7 @@ pub(crate) mod tests {
         assert_eq!(u["total"]["input"], json!(100));
         assert_eq!(u["label"], json!("開発一課"));
         assert_eq!(m["depts"][0]["key"], json!("dev"));
-        assert_eq!(u["returns"], Value::Null, "台帳に頼る数字は、台帳の入る版から");
+        assert_eq!(u["returns"], json!(0), "台帳の数字は数（台帳に何も無ければ 0）");
         // 課を変える（課から外す）→ 過去の数字は動かない。新しい返事は、役なしに付く
         hub.store.data.lock().sessions.iter_mut().find(|s| s.id == a).unwrap().unit.clear();
         std::fs::OpenOptions::new().append(true).open(&f).map(|mut fh| {
@@ -1244,13 +1361,17 @@ pub(crate) mod tests {
         hub.org_metrics_tick(t0 + 300_000).unwrap();
         let m = hub.org_metrics(&json!({})).unwrap();
         assert!(m["all"]["peak"].as_u64().unwrap() >= 1, "{m}");
-        // 作った AI：AI が部門を付けて作ったもの（② の madeBy が入るまでの印）
-        let made = mk("AI の作った人", By::Agent, Some("dev"));
-        assert!(!made.is_empty());
+        // 作った AI：課長が作った課員（madeBy）だけ。AI が部門だけ付けて作ったもの・人が作ったものは数えない
+        let agent_made = mk("AI が部門を付けた人", By::Agent, Some("dev"));
+        let made = mk("課長が作った課員", By::Human, None);
+        hub.store.data.lock().sessions.iter_mut().find(|s| s.id == made).unwrap().extra.insert("madeBy".into(), json!("chief-1【x】"));
+        assert!(!agent_made.is_empty());
         hub.org_metrics_tick(t0 + 360_000).unwrap();
         hub.org_metrics_tick(t0 + 420_000).unwrap();
         let m = hub.org_metrics(&json!({})).unwrap();
-        assert_eq!(m["all"]["made"], json!(1), "1 回だけ数える：{m}");
+        assert_eq!(m["all"]["made"], json!(1), "1 回だけ数える・madeBy の印だけ：{m}");
+        let month = std::fs::read_to_string(hub.metrics_month_path(&local_day(t0)[..7])).unwrap();
+        assert!(month.contains("\"by\": \"chief-1x\""), "作った人は id の形だけ：{month}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
