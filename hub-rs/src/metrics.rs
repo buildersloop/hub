@@ -482,7 +482,8 @@ fn attr_of(r: &OrgRole, s: &Session) -> Attr {
 
 /// 作った AI の印：課長が作った課員（② の madeBy＝作った課長のセッション）。印が無ければ数えない（人が作った・AI が部門だけ付けたものは数えない）
 fn made_mark(s: &Session) -> Option<String> {
-    s.extra.get("madeBy").and_then(|v| v.as_str()).map(str::trim).filter(|x| !x.is_empty()).map(safe_id)
+    let by = safe_id(crate::orders::made_by_of(s).trim());
+    (!by.is_empty()).then_some(by)
 }
 
 fn peak_keys(a: &Attr) -> Vec<String> {
