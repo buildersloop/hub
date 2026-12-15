@@ -2722,10 +2722,20 @@ impl Hub {
     }
     /// オフィス表示用の状態（アーカイブしていない claude のセッションごと）
     /// 重い `claude agents --json` は起動せず、状態のファイルとプロセスの一覧を 1 回ずつだけ読む。
+    /// 課（人が画面で決めたもの。#61）に入っていれば、島を課ごとに分けるため、unit（id・名前・全社で共有か）も返す（効いているものだけ。人の画面だけの IPC）。
     pub fn office_state(&self) -> Value {
-        let sessions: Vec<Session> = {
+        let (sessions, units): (Vec<Session>, HashMap<String, Value>) = {
             let d = self.store.data.lock();
-            d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect()
+            let hq = Self::hq_id_locked(&d);
+            let ss: Vec<Session> = d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect();
+            let us = ss
+                .iter()
+                .filter_map(|s| {
+                    // 全社で共有として効くのは、全体・戦略の事業に置いた課だけ（指定が移ったら、ふつうの課）
+                    Self::unit_of_locked(&d, &hq, s).map(|u| (s.id.clone(), json!({ "id": u.id, "name": unit_label(&u.name), "shared": u.shared && !hq.is_empty() && u.business_id == hq })))
+                })
+                .collect();
+            (ss, us)
         };
         let running: Vec<(String, Option<u32>)> = sessions
             .iter()
@@ -2752,7 +2762,11 @@ impl Hub {
                 let asking = is_running && (waiting || self.ptys.prompt_visible_cached(&s.id));
                 let slept = !is_running && Self::was_slept(s);
                 let crashed = !is_running && Self::was_crashed(s);
-                json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed })
+                let mut v = json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed });
+                if let Some(u) = units.get(&s.id) {
+                    v["unit"] = u.clone();
+                }
+                v
             })
             .collect();
         Value::Array(items)
@@ -3535,6 +3549,47 @@ mod tests {
         assert_eq!(by_id["c-ok"], &json!({ "id": "c-ok", "asking": false, "slept": false, "crashed": false }));
         assert_eq!(by_id["c-stop"], &json!({ "id": "c-stop", "asking": false, "slept": false, "crashed": false }));
         assert_eq!(by_id["c-quit"], &json!({ "id": "c-quit", "asking": false, "slept": false, "crashed": false }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn office_state_reports_effective_unit_for_islands() {
+        // オフィス（人の画面だけの ui:office）：課に入っているセッションに、課の id・名前・全社で共有か（#61。島を課ごとに分ける）。
+        // 効いていない課（部門なし・ほかの事業の課）には付けない
+        let (hub, d) = test_hub();
+        let mk = |id: &str, biz: &str, dept: &str, unit: &str| {
+            let mut s = mk_session(id, id, "");
+            s.kind = "claude".into();
+            s.business_id = biz.into();
+            s.dept = dept.into();
+            s.unit = unit.into();
+            s
+        };
+        let unit = |id: &str, biz: &str, name: &str, shared: bool| crate::store::Unit { id: id.into(), business_id: biz.into(), name: name.into(), shared, ..Default::default() };
+        {
+            let mut data = hub.store.data.lock();
+            let mut hq = data.businesses[0].clone();
+            hq.id = "hqb".into();
+            data.businesses.push(hq);
+            data.settings.hq_business = "hqb".into();
+            data.units.extend([unit("u1", "general", "開発1課", false), unit("u2", "hqb", "全社マーケ課", true)]);
+            data.sessions.extend([
+                mk("c-dev", "general", "dev", "u1"),
+                mk("c-mk", "hqb", "marketing", "u2"),
+                mk("c-plain", "general", "", "u1"),
+                mk("c-other", "general", "qa", "u2"),
+                mk("c-none", "general", "qa", ""),
+            ]);
+        }
+        let of = |id: &str| hub.office_state().as_array().unwrap().iter().find(|x| x["id"] == json!(id)).cloned().unwrap();
+        assert_eq!(of("c-dev")["unit"], json!({ "id": "u1", "name": "開発1課", "shared": false }));
+        assert_eq!(of("c-mk")["unit"], json!({ "id": "u2", "name": "全社マーケ課", "shared": true }));
+        assert!(of("c-plain").get("unit").is_none(), "部門の無いセッションの課は効かない");
+        assert!(of("c-other").get("unit").is_none(), "ほかの事業の課は効かない");
+        assert!(of("c-none").get("unit").is_none());
+        // 全体・戦略の指定が移ると、共有は効かない（課の島には残るが、「全社」ではない）
+        hub.store.data.lock().settings.hq_business = "general".into();
+        assert_eq!(of("c-mk")["unit"]["shared"], false);
         let _ = std::fs::remove_dir_all(&d);
     }
 
