@@ -104,10 +104,19 @@ mod tests {
         assert!(version_notice(CHANGELOG, "V9", 3).starts_with("V9 の主な変更："), "CHANGELOG.md に「## V9（9.0.0）」の節と、「- **主な変更**」の項目を書いてください");
     }
 
+    /// 版の名前を先に上げたが、まだ出していない組み立て（V10 は、作っているあいだ「## 次の版（まだ出していない）」に書く。
+    /// 版を出すとき〔V10 の ⑤〕に「## V10（10.0.0）」の節を書き、ここから消す）
+    const UNRELEASED_BUILDS: &[&str] = &["V10"];
+
     #[test]
     fn bundled_changelog_has_this_build() {
         // 組み立ての版（Cargo.toml）を上げて、その版の節を書き忘れると、画面の変更点は黙って全文に落ち、同じ版の中の更新のお知らせも出なくなる
         let name = release_name(env!("CARGO_PKG_VERSION"));
+        if version_section(CHANGELOG, &name).is_empty() && UNRELEASED_BUILDS.contains(&name.as_str()) {
+            // 出す前の版：変更点は「次の版」の節に書いてあること（節が無いまま出さないよう、⑤ で上の一覧から消す）
+            assert!(!version_section(CHANGELOG, "次の版").is_empty(), "CHANGELOG.md に「## 次の版（まだ出していない）」の節を書いてください");
+            return;
+        }
         assert!(!version_section(CHANGELOG, &name).is_empty(), "CHANGELOG.md に「## {name}（{}）」の節を書いてください", env!("CARGO_PKG_VERSION"));
     }
 }
