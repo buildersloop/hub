@@ -47,7 +47,7 @@ function dotClass(s) { return s.status === 'running' ? (s.working ? 'st-working'
 // ---------------------------------------------------------------- サイドバー
 // 左の一覧の並び（V10.1・#76）：org＝組織（社長・秘書／部門ごとに部門長と課〔課長・課員〕／役なし）、biz＝事業ごと（いままでの並び）。
 // 選んだものは画面の設定（ui:set の sideView。Hub は org・biz だけを受ける）に覚える。選んでいなければ、全社の事業があるときは「組織」。
-// 組織の並びの値は、読むだけの IPC（org:chart）から取る。取り直しは一覧の更新（2 秒）に合わせ、組織の並びが見えているときだけ。描き直すのは、変わったときだけ。
+// 組織の並びの値は、読むだけの IPC（org:chart）から取る。取り直しは一覧の更新（2 秒）に合わせ、組織の並びが見えているときだけ。取り直した組織図が変わったときだけ、すぐに描き直す。
 // 名前・課の名前・担当・指示の題は AI の文：textContent と title（属性の文字）だけで入れる（HTML にしない）。
 let sideViewSet = null;   // 押した直後の選び方（Hub の知らせが届くまで、古い状態で戻さない）
 function sideView() {
@@ -63,8 +63,11 @@ function setSideView(v) {
   renderSide();
   if (v === 'org') refreshSideOrg(true);
 }
+let sideRenderLater = false;   // 事業の選択（組織の並び）を開いているあいだは描き直さない（開いた一覧が閉じないように）。閉じたら描き直す
 function renderSide() {
   const side = $('#side');
+  if (document.activeElement && document.activeElement.id === 'sideBiz' && side.contains(document.activeElement)) { sideRenderLater = true; return; }
+  sideRenderLater = false;
   const view = sideView();
   const vbtn = (v, label, title) => el('button', { className: view === v ? 'on' : '', textContent: label, title, onclick: () => { if (sideView() !== v) setSideView(v); } });
   side.replaceChildren(
@@ -79,13 +82,33 @@ function renderSide() {
     el('div', { className: 'sideview', title: '左の一覧の並び方' },
       vbtn('org', '組織', '組織で並べる：社長・秘書、部門ごとに部門長と課（課長・課員）。役の無いセッションは、いちばん下の「役なし」に事業ごと'),
       vbtn('biz', '事業', '事業ごとに並べる（いままでの並び。事業のプリセット・リンク・メモも、ここに出ます）')),
-    ...(view === 'org' ? orgSide() : bizSide()));
+    ...(view === 'org' ? [sideBizPicker(), ...orgSide()] : bizSide()));
+}
+// いまの事業（S.current）を選ぶ：ブラウザの新しいタブとログイン領域・上の「ログイン領域」の表示・新規セッションの最初の事業に効く
+function setCurrentBiz(id) {
+  if (!id) return;
+  S.current = id;
+  api('ui:set', { currentBusiness: id });
+  renderSide();
+  renderAcct();
+}
+// 組織の並びには事業の見出しが無いので、並びの上に、いまの事業の選択を置く（事業の並びでは、いままでどおり事業の見出しを押す）
+function sideBizPicker() {
+  const live = S.businesses.filter((b) => !b.archived);
+  const has = live.some((b) => b.id === S.current);
+  const sel = el('select', { id: 'sideBiz', title: 'いまの事業：ブラウザの新しいタブとログイン領域・新規セッションの最初の事業に使います',
+    onchange: () => { const v = sel.value; sel.blur(); setCurrentBiz(v); },
+    onblur: () => { if (sideRenderLater) renderSide(); } },
+  ...(has ? [] : [el('option', { value: '', textContent: '（事業を選ぶ）' })]),
+  ...live.map((b) => el('option', { value: b.id, textContent: b.name })));
+  sel.value = has ? S.current : '';
+  return el('div', { className: 'sidebiz' }, el('span', { className: 'sidebiz-l', textContent: 'いまの事業' }), bizDot(has ? bizOf(S.current).color : '#555'), sel);
 }
 // 事業ごとの並び（いままでのまま）
 function bizSide() {
   return S.businesses.filter((b) => !b.archived).map((b) => {
     const list = S.sessions.filter((s) => s.businessId === b.id);
-    const head = el('div', { className: 'biz' + (S.current === b.id ? ' cur' : ''), onclick: () => { S.current = b.id; api('ui:set', { currentBusiness: b.id }); renderSide(); renderAcct(); } },
+    const head = el('div', { className: 'biz' + (S.current === b.id ? ' cur' : ''), onclick: () => setCurrentBiz(b.id) },
       el('span', { className: 'caret', textContent: collapsed.has('biz:' + b.id) ? '▸' : '▾', title: 'セッションの一覧を開閉', style: 'width:12px;color:#888', onclick: (e) => { e.stopPropagation(); toggleCollapsed('biz:' + b.id); } }), el('span', { className: 'dot', style: `background:${b.color}` }), el('span', { textContent: b.name, style: 'flex:1' }),
       ...bizCompanyBadge(b),
       el('span', { textContent: list.filter((s) => s.status === 'running').length ? `● ${list.filter((s) => s.status === 'running').length}` : '', style: 'color:#4ec9b0;font-size:11px' }));
@@ -105,7 +128,7 @@ function sideState(s, chartState) {
   if (s.status === 'running') return chartState === 'asking' ? 'asking' : s.working ? 'working' : 'running';
   const le = s.lastExit;
   if (le && le.reason === 'slept') return 'slept';
-  if (le && le.reason === 'exited' && Number(le.code) !== 0) return 'crashed';
+  if (le && le.reason === 'exited' && typeof le.code === 'number' && le.code !== 0) return 'crashed';   // Hub の was_crashed と同じ（終了コードが無ければ異常終了にしない）
   return 'stopped';
 }
 // セッションの 1 行。押すと端末を開く・ダブルクリックで名前を変える・右の操作（🔌 ⚙ 🏷 ■／▶ ✕）は、どちらの並びでも同じ。
@@ -148,7 +171,11 @@ async function refreshSideOrg(force) {
     SIDE_ORG.key = key;
     if (r.ok) { SIDE_ORG.data = r.value; SIDE_ORG.err = ''; } else SIDE_ORG.err = r.error || '読めませんでした';
     if (sideView() === 'org') renderSide();
-  } catch { /* 次の回に取り直す */ } finally { SIDE_ORG.busy = false; }
+  } catch (e) {
+    // 呼び出しそのものの失敗も、印を出す（次の回に取り直す）
+    const msg = String((e && e.message) || e || '読めませんでした');
+    if (SIDE_ORG.err !== msg) { SIDE_ORG.err = msg; SIDE_ORG.key = 'err:' + msg; if (sideView() === 'org') renderSide(); }
+  } finally { SIDE_ORG.busy = false; }
 }
 const SIDE_DEPTS = ['dev', 'qa', 'security', 'marketing'];
 // たたんでいるか（defFold：既定でたたむもの。覚えるのは「開いた」印）
@@ -184,6 +211,9 @@ function orgSide() {
       members: (u.members || []).filter((m) => m.orgRole === 'member').map((m) => rowOf(m, { lv: 2 })).filter(Boolean) }));
     return { k, h, head: rowOf(h.head, { tag: '部門長' }), units };
   });
+  // 部門を決めていない課（🏛 経営の組織図と同じ群）：課長は付けられないので、中の人は全員「部門のみ」。課の下に、札を付けて出す
+  const loose = (C.units || []).filter((u) => !SIDE_DEPTS.includes(u.dept)).map((u) => ({ u,
+    members: (u.members || []).map((m) => rowOf(m, { lv: 2, tag: m.orgRole === 'member' ? '' : m.orgRole === 'chief' ? '課長' : '部門のみ' })).filter(Boolean) }));
   const mk = (r) => sessRow(r.s, { state: r.p.state, order: r.p.order, duty: r.p.duty, roleLabel: r.p.orgRoleLabel, ...r.o });
   const empty = (t, lv) => el('div', { className: 'oside-empty' + (lv ? ' lv' + lv : ''), textContent: t });
   const counts = (rs) => {
@@ -193,6 +223,8 @@ function orgSide() {
       ...(run ? [el('span', { className: 'orun', textContent: `● ${run}`, title: `動いている：${run}／${rs.length}` })] : [])];
   };
   const out = [];
+  // 一度読めたあとで読めなくなったら、前に読んだ組織図のまま、印を出す
+  if (SIDE_ORG.err) out.push(el('div', { className: 'oside-warn', textContent: '⚠ 組織図を読めません（前に読んだものを出しています）', title: SIDE_ORG.err }));
   // 上：社長・秘書
   out.push(sideHead('top', 'org:top', false, [el('span', { className: 'onm', textContent: '社長・秘書' }), ...(C.hqName ? [el('span', { className: 'odim', textContent: C.hqName })] : []), ...counts(top)],
     `全社の事業${C.hqName ? `：${C.hqName}` : '（未定）'}　クリックで開閉`));
@@ -215,6 +247,20 @@ function orgSide() {
         el('span', { className: 'ocount' + (lim && n >= lim ? ' full' : ''), textContent: `${n}/${lim || '—'}` })], `${label}\n課員 ${n}／上限 ${lim || '—'}　クリックで開閉`));
       if (sideFolded(ukey)) continue;
       out.push(x.chief ? mk(x.chief) : empty('課長：いない', 2), ...x.members.map(mk));
+    }
+  }
+  if (loose.length) {
+    out.push(sideHead('dept', 'org:dept:none', false, [el('span', { className: 'onm', textContent: '部門を決めていない課' }), ...counts(loose.flatMap((x) => x.members))],
+      '課の部門は「🏛 経営」の組織で決めます（決めるまで、課長を付けられません）。クリックで開閉'));
+    if (!sideFolded('org:dept:none')) {
+      for (const x of loose) {
+        const u = x.u, b = bizOf(u.business), ukey = 'org:unit:' + u.id;
+        const label = `${u.name}｜${u.businessName || b.name}`;
+        out.push(sideHead('unit', ukey, false, [bizDot(b.color), el('span', { className: 'onm', textContent: label }), ...counts(x.members), el('span', { className: 'odim', textContent: `${x.members.length} 人` })],
+          `${label}\n部門を決めていません　クリックで開閉`));
+        if (sideFolded(ukey)) continue;
+        out.push(...(x.members.length ? x.members.map(mk) : [empty('人：いない', 2)]));
+      }
     }
   }
   // いちばん下：役なし（前の版の社長・部門のみ・役の無いセッション）を、事業ごとにたたんで置く
@@ -1749,10 +1795,16 @@ async function coBiz(id) {
 // （左の「事業」の並びの箱と同じ部品・同じ動き。押したら、この画面を閉じて、作った端末・開いたブラウザを見せる）
 function coBizBox(b) {
   const n = (b.presets || []).length, m = (b.links || []).length;
-  const sec = coSection(`プリセット・リンク・メモ（プリセット ${n}・リンク ${m}）`, true,
+  // 最初はたたむ（頭のすぐ下にあるので、開いていると承認待ちが下に押される）。開いた印は、この PC の画面に覚える
+  const sec = coSection(`プリセット・リンク・メモ（プリセット ${n}・リンク ${m}）`, !sideFolded('co:bizbox', true),
     ...(n || m ? [] : [el('div', { className: 'codim', textContent: 'プリセット・リンクは、まだありません（「⚙ セットアップ担当」に頼むと足せます）。' })]),
     el('div', { className: 'bpanel cobpanel' }, ...bizPanelKids(b, true)));
   sec.dataset.co = 'bizbox';
+  sec.addEventListener('toggle', () => {
+    if (sec.open === !sideFolded('co:bizbox', true)) return;
+    sec.open ? collapsed.add('co:bizbox') : collapsed.delete('co:bizbox');
+    try { localStorage.setItem('bl-collapsed', JSON.stringify([...collapsed])); } catch { /* 保存できなくても動く */ }
+  });
   return sec;
 }
 function coDepts(c) {

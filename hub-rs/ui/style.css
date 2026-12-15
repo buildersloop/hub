@@ -84,6 +84,10 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .oside-empty.link { cursor:pointer; text-decoration:underline dotted; }
 .oside-empty.link:hover { color:var(--fg); }
 .oside-note { padding:6px 7px; color:var(--dim); font-size:12px; }
+.oside-warn { margin:0 0 4px; padding:3px 7px; border-radius:4px; background:#3a2420; color:#f0a397; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sidebiz { display:flex; align-items:center; gap:6px; margin:0 0 8px; padding:0 2px 0 7px; min-width:0; }
+.sidebiz-l { flex:none; color:var(--dim); font-size:11px; }
+.sidebiz select { flex:1 1 auto; min-width:0; padding:2px 6px; font-size:12px; text-overflow:ellipsis; }
 .sess.org.lv2 { padding-left:36px; }
 .sess.org .nm { flex:0 1 auto; min-width:3em; }
 .sess.org.hasduty .nm { max-width:62%; }
