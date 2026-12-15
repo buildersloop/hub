@@ -56,6 +56,8 @@ pub fn ui_settings(hub: &Hub, info: &UiInfo) -> Value {
         "sleepIdleMin": d.settings.sleep_idle_min.unwrap_or(0),
         "lowMemory": d.settings.low_memory.unwrap_or(false),
         "chatLog": d.settings.chat_log != Some(false),
+        // 全社の事業（全体・戦略）の id。片付けた・決めていないときは空（左の一覧の既定の並び〔組織／事業〕に使う。V10.1）
+        "hqBusiness": Hub::hq_id_locked(&d),
         "version": info.version,
         "inheritedFrom": d.settings.inherited_from.clone().unwrap_or_default(),
         "notices": info.notices,
@@ -440,5 +442,24 @@ mod tests {
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
         assert!(!allowed("evil:x"));
+    }
+
+    #[test]
+    fn ui_settings_reports_effective_hq_business() {
+        // 左の一覧の既定の並び（V10.1）：全社の事業があれば「組織」。画面に渡すのは、効いている全社の事業の id だけ
+        let d = std::env::temp_dir().join(format!("blh-ipc-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let (store, _) = crate::store::Store::open(d.join("hub.json"), Some(d.clone())).unwrap();
+        let (hub, _rx) = Hub::new(store, Box::new(|_, _| {}));
+        let info = UiInfo { version: "V10".into(), notices: vec![] };
+        assert_eq!(ui_settings(&hub, &info)["hqBusiness"], "", "決めていなければ空");
+        let biz = hub.store.data.lock().businesses[0].id.clone();
+        hub.store.data.lock().settings.hq_business = biz.clone();
+        assert_eq!(ui_settings(&hub, &info)["hqBusiness"], json!(biz));
+        hub.store.data.lock().businesses[0].archived = true;
+        assert_eq!(ui_settings(&hub, &info)["hqBusiness"], "", "片付けた事業は、全社の事業として扱わない");
+        hub.store.data.lock().settings.hq_business = "nope".into();
+        assert_eq!(ui_settings(&hub, &info)["hqBusiness"], "", "無い事業も空");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -325,47 +325,64 @@ impl Hub {
     /// 次の起動のモデル（`model`。空ならいつもの既定）、課に課員の数の上限（`limit`）も添える
     pub fn org_chart(&self) -> Value {
         let mut out = self.org_chart_locked();
-        // 起動の設定は、データの鍵を取り直して読む（launch_of）ので、組織図を作ったあとで足す
-        let model_of = |v: &mut Value| {
-            if let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) {
+        // 確認の画面の検出（端末の末尾を読む）と起動の設定（データの鍵を取り直して読む launch_of）は、
+        // データの鍵を放したあとで足す（左の一覧の「組織」の並びが、2 秒ごとに読むため。V10.1）。
+        // 同じ人が候補にも出るので、1 回の組織図の中では、確認の画面を 1 人 1 回だけ見る
+        let mut asking: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        Self::org_chart_people_mut(&mut out, &mut |v: &mut Value, core: bool| {
+            let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) else { return };
+            if v.get("state").and_then(|x| x.as_str()) == Some("running") && *asking.entry(id.clone()).or_insert_with(|| self.ptys.prompt_visible_cached(&id)) {
+                v["state"] = json!("asking");
+            }
+            // 次の起動のモデルは、組織図の人（社長・秘書・部門長・課長・課員）にだけ添える
+            if core {
                 if let Some(s) = self.session(&id) {
                     v["model"] = json!(self.launch_of(&s).model.unwrap_or_default());
                 }
             }
-        };
+        });
+        out
+    }
+
+    /// 組織図の人の欄を、すべて回る（core：組織図の人〔社長・秘書・部門長・課長・課員〕。候補・前の版の社長は false）
+    fn org_chart_people_mut(out: &mut Value, f: &mut dyn FnMut(&mut Value, bool)) {
         for k in ["president", "secretary"] {
             if let Some(v) = out.get_mut(k).filter(|v| v.is_object()) {
-                model_of(v);
+                f(v, true);
             }
         }
         if let Some(hs) = out.get_mut("heads").and_then(|v| v.as_array_mut()) {
             for h in hs {
                 if let Some(v) = h.get_mut("head").filter(|v| v.is_object()) {
-                    model_of(v);
+                    f(v, true);
                 }
             }
         }
         if let Some(us) = out.get_mut("units").and_then(|v| v.as_array_mut()) {
             for u in us {
                 if let Some(v) = u.get_mut("chief").filter(|v| v.is_object()) {
-                    model_of(v);
+                    f(v, true);
                 }
                 if let Some(ms) = u.get_mut("members").and_then(|v| v.as_array_mut()) {
-                    ms.iter_mut().for_each(model_of);
+                    ms.iter_mut().for_each(|v| f(v, true));
+                }
+                if let Some(cs) = u.get_mut("chiefCandidates").and_then(|v| v.as_array_mut()) {
+                    cs.iter_mut().for_each(|v| f(v, false));
                 }
             }
         }
-        out
+        for k in ["oldLeads", "headCandidates"] {
+            if let Some(vs) = out.get_mut(k).and_then(|v| v.as_array_mut()) {
+                vs.iter_mut().for_each(|v| f(v, false));
+            }
+        }
     }
 
-    /// 組織図の人の状態（V10 ④。見るだけ）：running・asking（確認の画面が出ている。控えつきの検出）・slept（休止）・crashed（異常終了）・stopped
+    /// 組織図の人の状態（V10 ④。見るだけ）：running・slept（休止）・crashed（異常終了）・stopped。
+    /// asking（確認の画面が出ている。控えつきの検出）は、データの鍵を放したあとで org_chart が足す
     fn org_person_state(&self, x: &Session) -> &'static str {
         if self.ptys.is_running(&x.id) {
-            if self.ptys.prompt_visible_cached(&x.id) {
-                "asking"
-            } else {
-                "running"
-            }
+            "running"
         } else if Self::was_slept(x) {
             "slept"
         } else if Self::was_crashed(x) {
@@ -1670,6 +1687,29 @@ mod tests {
         assert_eq!(l("a").map(|x| (x.model, x.effort)), Some((None, Some("high".to_string()))));
         assert_eq!(l("b").map(|x| (x.model, x.effort)), Some((Some("sonnet".to_string()), None)));
         assert!(l("c").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn org_chart_adds_state_to_everyone_and_model_only_to_the_chart() {
+        // 状態（確認の画面の検出は、データの鍵を放したあとで足す）は、候補・前の版の社長を含む全員に。モデルは組織図の人だけ（V10.1）
+        let (hub, d) = mk_org_hub("hub-org-chartst-");
+        let o = mk_org(&hub);
+        let cand = mk(&hub, "hq", "部門長の候補", "");
+        hub.ptys.mock.lock().as_mut().unwrap().running.insert(o.pres.clone());
+        hub.ptys.mock.lock().as_mut().unwrap().running.insert(cand.clone());
+        let c = hub.org_chart();
+        assert_eq!((c["president"]["state"].as_str(), c["president"]["status"].as_str()), (Some("running"), Some("running")));
+        assert!(c["president"]["model"].is_string() && c["secretary"]["model"].is_string(), "{c}");
+        assert_eq!(c["secretary"]["state"], json!("stopped"));
+        let hc = c["headCandidates"].as_array().unwrap().iter().find(|p| p["id"] == json!(cand)).unwrap().clone();
+        assert_eq!(hc["state"], json!("running"), "{hc}");
+        assert!(hc.get("model").is_none(), "候補にはモデルを添えない：{hc}");
+        let ol = c["oldLeads"].as_array().unwrap().iter().find(|p| p["id"] == json!(o.lead)).unwrap().clone();
+        assert!(ol["state"].is_string() && ol.get("model").is_none(), "{ol}");
+        let u = c["units"].as_array().unwrap().iter().find(|u| u["id"] == json!(o.u1)).unwrap().clone();
+        assert!(u["chief"]["model"].is_string() && u["members"].as_array().unwrap().iter().all(|m| m["model"].is_string() && m["state"].is_string()), "{u}");
+        assert!(u["chiefCandidates"].as_array().unwrap().iter().all(|m| m["state"].is_string() && m.get("model").is_none()), "{u}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

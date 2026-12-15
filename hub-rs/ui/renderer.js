@@ -45,8 +45,31 @@ function apply(ov) {
 function dotClass(s) { return s.status === 'running' ? (s.working ? 'st-working' : 'st-running') : 'st-stopped'; }
 
 // ---------------------------------------------------------------- サイドバー
+// 左の一覧の並び（V10.1・#76）：org＝組織（社長・秘書／部門ごとに部門長と課〔課長・課員〕／役なし）、biz＝事業ごと（いままでの並び）。
+// 選んだものは画面の設定（ui:set の sideView。Hub は org・biz だけを受ける）に覚える。選んでいなければ、全社の事業があるときは「組織」。
+// 組織の並びの値は、読むだけの IPC（org:chart）から取る。取り直しは一覧の更新（2 秒）に合わせ、組織の並びが見えているときだけ。取り直した組織図が変わったときだけ、すぐに描き直す。
+// 名前・課の名前・担当・指示の題は AI の文：textContent と title（属性の文字）だけで入れる（HTML にしない）。
+let sideViewSet = null;   // 押した直後の選び方（Hub の知らせが届くまで、古い状態で戻さない）
+function sideView() {
+  if (sideViewSet && Date.now() - sideViewSet.at < 4000) return sideViewSet.v;
+  const v = S.ui.sideView;
+  return v === 'org' || v === 'biz' ? v : S.settings.hqBusiness ? 'org' : 'biz';
+}
+function setSideView(v) {
+  if (v !== 'org' && v !== 'biz') return;
+  sideViewSet = { v, at: Date.now() };
+  S.ui.sideView = v;
+  api('ui:set', { sideView: v }).catch(() => {});
+  renderSide();
+  if (v === 'org') refreshSideOrg(true);
+}
+let sideRenderLater = false;   // 事業の選択（組織の並び）を開いているあいだは描き直さない（開いた一覧が閉じないように）。閉じたら描き直す
 function renderSide() {
   const side = $('#side');
+  if (document.activeElement && document.activeElement.id === 'sideBiz' && side.contains(document.activeElement)) { sideRenderLater = true; return; }
+  sideRenderLater = false;
+  const view = sideView();
+  const vbtn = (v, label, title) => el('button', { className: view === v ? 'on' : '', textContent: label, title, onclick: () => { if (sideView() !== v) setSideView(v); } });
   side.replaceChildren(
     el('button', { className: 'newbtn', textContent: '＋ 新規セッション', onclick: () => openNewSession() }),
     el('div', { className: 'row', style: 'display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px' },
@@ -56,39 +79,228 @@ function renderSide() {
       el('button', { textContent: '📜 組織のルール', title: '全セッションに渡す、あなたの組織のルール（例：使うアカウント）', style: (S.settings.orgRules || '') ? '' : 'border-color:#dcdcaa;color:#dcdcaa', onclick: openOrgRules }),
       ...(S.profiles || []).map((p) => el('button', { className: 'preset', textContent: `▶ ${p.by === 'agent' ? '🤖 ' : ''}${p.name}`, title: (p.description ? p.description + '\n' : '') + p.sessions.map((s) => `・${s.name}（${bizOf(s.business).name}）`).join('\n'),
         onclick: () => { if (confirm(`プロファイル「${p.name}」を実行します（${p.sessions.length} 件のセッションを一斉に起動／再開）。よいですか？`)) api('session:profileRun', p.name); } }))),
-    ...S.businesses.filter((b) => !b.archived).map((b) => {
-      const list = S.sessions.filter((s) => s.businessId === b.id);
-      const head = el('div', { className: 'biz' + (S.current === b.id ? ' cur' : ''), onclick: () => { S.current = b.id; api('ui:set', { currentBusiness: b.id }); renderSide(); renderAcct(); } },
-        el('span', { className: 'caret', textContent: collapsed.has('biz:' + b.id) ? '▸' : '▾', title: 'セッションの一覧を開閉', style: 'width:12px;color:#888', onclick: (e) => { e.stopPropagation(); toggleCollapsed('biz:' + b.id); } }), el('span', { className: 'dot', style: `background:${b.color}` }), el('span', { textContent: b.name, style: 'flex:1' }),
-        ...bizCompanyBadge(b),
-        el('span', { textContent: list.filter((s) => s.status === 'running').length ? `● ${list.filter((s) => s.status === 'running').length}` : '', style: 'color:#4ec9b0;font-size:11px' }));
-      const hide = collapsed.has('biz:' + b.id);
-      const rows = hide ? [] : list.map((s) => el('div', { className: 'sess' + (S.ui.open?.includes(s.id) ? ' open' : ''), title: (s.role ? `役割：${s.role}\n` : '') + (s.dept ? `部門：${deptName(s.dept)}\n` : '') + (s.launch ? `起動の設定：${launchText(s.launch)}\n` : '') + `ID：${s.id}\n` + (s.note || s.cwd) + (s.inbox ? `\n預かっている連絡：${s.inbox} 件` : ''), onclick: () => (S.ui.view === 'office' ? openFromOffice(s.id) : api('session:openPane', s.id)), ondblclick: () => rename(s) },
-        el('span', { className: 'dot ' + dotClass(s) }), el('span', { className: 'nm', textContent: (s.kind === 'shell' ? '⌨ ' : '') + (S.company && S.company.planSessions && S.company.planSessions[s.id] ? '📝 ' : '') + (DEPT_ICON[s.dept] || '') + s.name }),
-        ...(s.inbox ? [el('span', { className: 'inbox', textContent: '📨' + s.inbox, title: `預かっている連絡：${s.inbox} 件（起動して、入力を受けられるようになると渡します）。押すと中身を見られます`, onclick: (e) => { e.stopPropagation(); openInbox(s); } })] : []),
-        el('span', { className: 'acts' },
-          ...(s.kind === 'claude' ? [el('button', { textContent: '🔌' + ((s.mcp || []).length ? (s.mcp || []).length : ''), title: 'MCP の接続（このセッションで使うサービスを選ぶ）', onclick: (e) => { e.stopPropagation(); openSessionMcp(s); } }),
-            el('button', { textContent: '⚙', title: '起動の設定（モデル・effort・mode）' + (s.launch ? '：' + launchText(s.launch) : ''), onclick: (e) => { e.stopPropagation(); openSessionLaunch(s); } })] : []),
-          el('button', { textContent: '🏷', title: '役割を設定（名簿に出る。他の AI が、あなたの役割を知るために使う）', onclick: (e) => { e.stopPropagation(); const r = prompt('役割（例：セキュリティ）', s.role || ''); if (r !== null) api('session:role', s.id, r); } }),
-          s.status === 'running' ? el('button', { textContent: '■', title: '停止', onclick: (e) => { e.stopPropagation(); api('session:stop', s.id); } })
-            : el('button', { textContent: '▶', title: '再開（続きから）', onclick: (e) => { e.stopPropagation(); api('session:start', s.id); } }),
-          el('button', { textContent: '✕', title: '片付ける', onclick: (e) => { e.stopPropagation(); if (confirm(`「${s.name}」を片付けますか？（停止して、一覧から隠します。会話は残ります）`)) api('session:archive', s.id); } }))));
-      const kids = [head, ...rows];
-      if (S.current === b.id && !hide) kids.push(bizPanel(b));
-      return el('div', {}, ...kids);
-    }));
+    el('div', { className: 'sideview', title: '左の一覧の並び方' },
+      vbtn('org', '組織', '組織で並べる：社長・秘書、部門ごとに部門長と課（課長・課員）。役の無いセッションは、いちばん下の「役なし」に事業ごと'),
+      vbtn('biz', '事業', '事業ごとに並べる（いままでの並び。事業のプリセット・リンク・メモも、ここに出ます）')),
+    ...(view === 'org' ? [sideBizPicker(), ...orgSide()] : bizSide()));
+}
+// いまの事業（S.current）を選ぶ：ブラウザの新しいタブとログイン領域・上の「ログイン領域」の表示・新規セッションの最初の事業に効く
+function setCurrentBiz(id) {
+  if (!id) return;
+  S.current = id;
+  api('ui:set', { currentBusiness: id });
+  renderSide();
+  renderAcct();
+}
+// 組織の並びには事業の見出しが無いので、並びの上に、いまの事業の選択を置く（事業の並びでは、いままでどおり事業の見出しを押す）
+function sideBizPicker() {
+  const live = S.businesses.filter((b) => !b.archived);
+  const has = live.some((b) => b.id === S.current);
+  const sel = el('select', { id: 'sideBiz', title: 'いまの事業：ブラウザの新しいタブとログイン領域・新規セッションの最初の事業に使います',
+    onchange: () => { const v = sel.value; sel.blur(); setCurrentBiz(v); },
+    onblur: () => { if (sideRenderLater) renderSide(); } },
+  ...(has ? [] : [el('option', { value: '', textContent: '（事業を選ぶ）' })]),
+  ...live.map((b) => el('option', { value: b.id, textContent: b.name })));
+  sel.value = has ? S.current : '';
+  return el('div', { className: 'sidebiz' }, el('span', { className: 'sidebiz-l', textContent: 'いまの事業' }), bizDot(has ? bizOf(S.current).color : '#555'), sel);
+}
+// 事業ごとの並び（いままでのまま）
+function bizSide() {
+  return S.businesses.filter((b) => !b.archived).map((b) => {
+    const list = S.sessions.filter((s) => s.businessId === b.id);
+    const head = el('div', { className: 'biz' + (S.current === b.id ? ' cur' : ''), onclick: () => setCurrentBiz(b.id) },
+      el('span', { className: 'caret', textContent: collapsed.has('biz:' + b.id) ? '▸' : '▾', title: 'セッションの一覧を開閉', style: 'width:12px;color:#888', onclick: (e) => { e.stopPropagation(); toggleCollapsed('biz:' + b.id); } }), el('span', { className: 'dot', style: `background:${b.color}` }), el('span', { textContent: b.name, style: 'flex:1' }),
+      ...bizCompanyBadge(b),
+      el('span', { textContent: list.filter((s) => s.status === 'running').length ? `● ${list.filter((s) => s.status === 'running').length}` : '', style: 'color:#4ec9b0;font-size:11px' }));
+    const hide = collapsed.has('biz:' + b.id);
+    const rows = hide ? [] : list.map((s) => sessRow(s));
+    const kids = [head, ...rows];
+    if (S.current === b.id && !hide) kids.push(bizPanel(b));
+    return el('div', {}, ...kids);
+  });
+}
+// 組織の並びの人の状態：事業の並びの印（作業中・動作中・停止）に、確認待ち（org:chart の state）・休止・異常終了を足す
+const SIDE_STATE = {
+  asking: ['st-asking', '確認待ち（端末で答える）'], working: ['st-working', '作業中'], running: ['st-running', '動作中'],
+  slept: ['st-slept', '休止中（連絡で起きる・続きから再開できる）'], crashed: ['st-crashed', '異常終了'], stopped: ['st-stopped', '停止中'],
+};
+function sideState(s, chartState) {
+  if (s.status === 'running') return chartState === 'asking' ? 'asking' : s.working ? 'working' : 'running';
+  const le = s.lastExit;
+  if (le && le.reason === 'slept') return 'slept';
+  if (le && le.reason === 'exited' && typeof le.code === 'number' && le.code !== 0) return 'crashed';   // Hub の was_crashed と同じ（終了コードが無ければ異常終了にしない）
+  return 'stopped';
+}
+// セッションの 1 行。押すと端末を開く・ダブルクリックで名前を変える・右の操作（🔌 ⚙ 🏷 ■／▶ ✕）は、どちらの並びでも同じ。
+// o は組織の並びだけ：tag＝役の札・duty＝担当（薄く）・order＝いまの指示（#番号。止まっていれば色を変える）・state＝org:chart の状態・roleLabel＝役の呼び名・lv＝字下げ
+function sessRow(s, o) {
+  const org = !!o;
+  o = o || {};
+  const ord = o.order;
+  const st = org ? SIDE_STATE[sideState(s, o.state)] : null;
+  const tip = (o.roleLabel ? `役：${o.roleLabel}\n` : '') + (o.duty ? `担当：${o.duty}\n` : '')
+    + (ord ? `いまの指示：台帳 #${ord.no} ${ord.title}（${ord.stall ? `⚠ 止まり：${ord.stall}` : ord.stateLabel}）${ord.open > 1 ? `・ほかに ${ord.open - 1} 件` : ''}\n` : '')
+    + (st ? `状態：${st[1]}\n` : '')
+    + (s.role ? `役割：${s.role}\n` : '') + (s.dept ? `部門：${deptName(s.dept)}\n` : '') + (s.launch ? `起動の設定：${launchText(s.launch)}\n` : '') + `ID：${s.id}\n` + (s.note || s.cwd) + (s.inbox ? `\n預かっている連絡：${s.inbox} 件` : '');
+  return el('div', { className: 'sess' + (org ? ' org' + (o.lv ? ' lv' + o.lv : '') + (o.duty ? ' hasduty' : '') : '') + (S.ui.open?.includes(s.id) ? ' open' : ''), title: tip, onclick: () => (S.ui.view === 'office' ? openFromOffice(s.id) : api('session:openPane', s.id)), ondblclick: () => rename(s) },
+    el('span', { className: 'dot ' + (st ? st[0] : dotClass(s)) }),
+    ...(o.tag ? [el('span', { className: 'stag', textContent: o.tag })] : []),
+    el('span', { className: 'nm', textContent: (s.kind === 'shell' ? '⌨ ' : '') + (S.company && S.company.planSessions && S.company.planSessions[s.id] ? '📝 ' : '') + (DEPT_ICON[s.dept] || '') + s.name }),
+    ...(org ? [el('span', { className: 'sduty', textContent: o.duty || '' })] : []),
+    ...(ord ? [el('span', { className: 'sord' + (ord.stall ? ' stall' : ''), textContent: `#${ord.no}` + (ord.open > 1 ? '+' : '') })] : []),
+    ...(s.inbox ? [el('span', { className: 'inbox', textContent: '📨' + s.inbox, title: `預かっている連絡：${s.inbox} 件（起動して、入力を受けられるようになると渡します）。押すと中身を見られます`, onclick: (e) => { e.stopPropagation(); openInbox(s); } })] : []),
+    el('span', { className: 'acts' },
+      ...(s.kind === 'claude' ? [el('button', { textContent: '🔌' + ((s.mcp || []).length ? (s.mcp || []).length : ''), title: 'MCP の接続（このセッションで使うサービスを選ぶ）', onclick: (e) => { e.stopPropagation(); openSessionMcp(s); } }),
+        el('button', { textContent: '⚙', title: '起動の設定（モデル・effort・mode）' + (s.launch ? '：' + launchText(s.launch) : ''), onclick: (e) => { e.stopPropagation(); openSessionLaunch(s); } })] : []),
+      el('button', { textContent: '🏷', title: '役割を設定（名簿に出る。他の AI が、あなたの役割を知るために使う）', onclick: (e) => { e.stopPropagation(); const r = prompt('役割（例：セキュリティ）', s.role || ''); if (r !== null) api('session:role', s.id, r); } }),
+      s.status === 'running' ? el('button', { textContent: '■', title: '停止', onclick: (e) => { e.stopPropagation(); api('session:stop', s.id); } })
+        : el('button', { textContent: '▶', title: '再開（続きから）', onclick: (e) => { e.stopPropagation(); api('session:start', s.id); } }),
+      el('button', { textContent: '✕', title: '片付ける', onclick: (e) => { e.stopPropagation(); if (confirm(`「${s.name}」を片付けますか？（停止して、一覧から隠します。会話は残ります）`)) api('session:archive', s.id); } })));
+}
+// 組織の並び（org:chart を読むだけ。役を付ける・外すのは、いまどおり「🏛 経営」の画面）
+const SIDE_ORG = { data: null, key: '', err: '', busy: false };
+const sideOrgWanted = () => sideView() === 'org' && !document.hidden && !document.body.classList.contains('side-hidden');
+async function refreshSideOrg(force) {
+  if (!sideOrgWanted() || SIDE_ORG.busy) return;
+  if (!force && !$('#modal').classList.contains('hidden')) return;   // 画面（モーダル）を開いているあいだは取りに行かない（閉じたら、次の回に取り直す）
+  SIDE_ORG.busy = true;
+  try {
+    const r = await window.hub.invoke('org:chart');
+    const key = r.ok ? JSON.stringify(r.value) : 'err:' + r.error;
+    if (key === SIDE_ORG.key) return;
+    SIDE_ORG.key = key;
+    if (r.ok) { SIDE_ORG.data = r.value; SIDE_ORG.err = ''; } else SIDE_ORG.err = r.error || '読めませんでした';
+    if (sideView() === 'org') renderSide();
+  } catch (e) {
+    // 呼び出しそのものの失敗も、印を出す（次の回に取り直す）
+    const msg = String((e && e.message) || e || '読めませんでした');
+    if (SIDE_ORG.err !== msg) { SIDE_ORG.err = msg; SIDE_ORG.key = 'err:' + msg; if (sideView() === 'org') renderSide(); }
+  } finally { SIDE_ORG.busy = false; }
+}
+const SIDE_DEPTS = ['dev', 'qa', 'security', 'marketing'];
+// たたんでいるか（defFold：既定でたたむもの。覚えるのは「開いた」印）
+const sideFolded = (k, defFold) => (defFold ? !collapsed.has(k) : collapsed.has(k));
+function sideHead(cls, key, defFold, kids, title) {
+  return el('div', { className: 'oside-h ' + cls, title: title || 'クリックで開閉', onclick: () => toggleCollapsed(key) },
+    el('span', { className: 'caret', textContent: sideFolded(key, defFold) ? '▸' : '▾' }), ...kids);
+}
+function bizDot(color) {
+  const d = el('span', { className: 'dot' });
+  d.style.background = color || '#888';   // 色は CSS の値として入れる（読めない値は入らない）
+  return d;
+}
+function orgSide() {
+  const C = SIDE_ORG.data;
+  if (!C) {
+    if (!SIDE_ORG.err) refreshSideOrg(true);
+    return [el('div', { className: 'oside-note', textContent: SIDE_ORG.err ? `組織を読めませんでした：${SIDE_ORG.err}（「事業」の並びに切り替えられます）` : '組織を読んでいます…' })];
+  }
+  const live = new Set(S.businesses.filter((b) => !b.archived).map((b) => b.id));
+  // 組織図の人（状態・いまの指示・担当・役の呼び名）。課の中の「部門のみ」・前の版の社長・候補も、役なしの行の印に使う
+  const info = new Map();
+  const note = (p) => { if (p && p.id && !info.has(p.id)) info.set(p.id, p); };
+  [C.president, C.secretary, ...(C.heads || []).map((h) => h.head), ...(C.oldLeads || []), ...(C.headCandidates || [])].forEach(note);
+  (C.units || []).forEach((u) => { note(u.chief); (u.members || []).forEach(note); (u.chiefCandidates || []).forEach(note); });
+  const placed = new Set();
+  const rowOf = (p, o) => { const s = p && sessOf(p.id); if (!s) return null; placed.add(s.id); return { s, p, o }; };
+  const top = [rowOf(C.president, { tag: '社長' }), rowOf(C.secretary, { tag: '秘書' })];
+  const depts = SIDE_DEPTS.map((k) => {
+    const h = (C.heads || []).find((x) => x.dept === k) || {};
+    const units = (C.units || []).filter((u) => u.dept === k).map((u) => ({ u,
+      chief: rowOf(u.chief, { tag: '課長', lv: 2 }),
+      members: (u.members || []).filter((m) => m.orgRole === 'member').map((m) => rowOf(m, { lv: 2 })).filter(Boolean) }));
+    return { k, h, head: rowOf(h.head, { tag: '部門長' }), units };
+  });
+  // 部門を決めていない課（🏛 経営の組織図と同じ群）：課長は付けられないので、中の人は全員「部門のみ」。課の下に、札を付けて出す
+  const loose = (C.units || []).filter((u) => !SIDE_DEPTS.includes(u.dept)).map((u) => ({ u,
+    members: (u.members || []).map((m) => rowOf(m, { lv: 2, tag: m.orgRole === 'member' ? '' : m.orgRole === 'chief' ? '課長' : '部門のみ' })).filter(Boolean) }));
+  const mk = (r) => sessRow(r.s, { state: r.p.state, order: r.p.order, duty: r.p.duty, roleLabel: r.p.orgRoleLabel, ...r.o });
+  const empty = (t, lv) => el('div', { className: 'oside-empty' + (lv ? ' lv' + lv : ''), textContent: t });
+  const counts = (rs) => {
+    rs = rs.filter(Boolean);
+    const run = rs.filter((r) => r.s.status === 'running').length, stall = rs.filter((r) => r.p.order && r.p.order.stall).length;
+    return [...(stall ? [el('span', { className: 'ostall', textContent: `⚠${stall}`, title: `止まっている指示を持つ人：${stall}` })] : []),
+      ...(run ? [el('span', { className: 'orun', textContent: `● ${run}`, title: `動いている：${run}／${rs.length}` })] : [])];
+  };
+  const out = [];
+  // 一度読めたあとで読めなくなったら、前に読んだ組織図のまま、印を出す
+  if (SIDE_ORG.err) out.push(el('div', { className: 'oside-warn', textContent: '⚠ 組織図を読めません（前に読んだものを出しています）', title: SIDE_ORG.err }));
+  // 上：社長・秘書
+  out.push(sideHead('top', 'org:top', false, [el('span', { className: 'onm', textContent: '社長・秘書' }), ...(C.hqName ? [el('span', { className: 'odim', textContent: C.hqName })] : []), ...counts(top)],
+    `全社の事業${C.hqName ? `：${C.hqName}` : '（未定）'}　クリックで開閉`));
+  if (!sideFolded('org:top')) {
+    if (!C.hq) out.push(el('div', { className: 'oside-empty link', textContent: '全社の事業（全体・戦略）が決まっていません（押すと「🏛 経営」）', onclick: () => openCompany('all') }));
+    else out.push(top[0] ? mk(top[0]) : empty('社長：まだいません'), top[1] ? mk(top[1]) : empty('秘書：まだいません'));
+  }
+  // 部門ごと：部門長、その下に課（課長・課員）
+  for (const d of depts) {
+    const key = 'org:dept:' + d.k;
+    out.push(sideHead('dept', key, false, [el('span', { className: 'onm', textContent: ORG_DEPT_LABEL[d.k] }), ...counts([d.head, ...d.units.flatMap((x) => [x.chief, ...x.members])])]));
+    if (sideFolded(key)) continue;
+    out.push(d.head ? mk(d.head) : empty(d.h.stale ? '部門長：⚠ 効いていません（🏛 経営で付け直す）' : '部門長：いない'));
+    if (!d.units.length) out.push(empty('課：なし'));
+    for (const x of d.units) {
+      const u = x.u, b = bizOf(u.business), ukey = 'org:unit:' + u.id;
+      const lim = u.limit || 0, n = x.members.length;
+      const label = `${u.name}｜${u.businessName || b.name}`;
+      out.push(sideHead('unit', ukey, false, [bizDot(b.color), el('span', { className: 'onm', textContent: label }), ...counts([x.chief, ...x.members]),
+        el('span', { className: 'ocount' + (lim && n >= lim ? ' full' : ''), textContent: `${n}/${lim || '—'}` })], `${label}\n課員 ${n}／上限 ${lim || '—'}　クリックで開閉`));
+      if (sideFolded(ukey)) continue;
+      out.push(x.chief ? mk(x.chief) : empty('課長：いない', 2), ...x.members.map(mk));
+    }
+  }
+  if (loose.length) {
+    out.push(sideHead('dept', 'org:dept:none', false, [el('span', { className: 'onm', textContent: '部門を決めていない課' }), ...counts(loose.flatMap((x) => x.members))],
+      '課の部門は「🏛 経営」の組織で決めます（決めるまで、課長を付けられません）。クリックで開閉'));
+    if (!sideFolded('org:dept:none')) {
+      for (const x of loose) {
+        const u = x.u, b = bizOf(u.business), ukey = 'org:unit:' + u.id;
+        const label = `${u.name}｜${u.businessName || b.name}`;
+        out.push(sideHead('unit', ukey, false, [bizDot(b.color), el('span', { className: 'onm', textContent: label }), ...counts(x.members), el('span', { className: 'odim', textContent: `${x.members.length} 人` })],
+          `${label}\n部門を決めていません　クリックで開閉`));
+        if (sideFolded(ukey)) continue;
+        out.push(...(x.members.length ? x.members.map(mk) : [empty('人：いない', 2)]));
+      }
+    }
+  }
+  // いちばん下：役なし（前の版の社長・部門のみ・役の無いセッション）を、事業ごとにたたんで置く
+  const rest = S.sessions.filter((s) => !placed.has(s.id) && live.has(s.businessId));
+  out.push(sideHead('none', 'org:none', false, [el('span', { className: 'onm', textContent: '役なし' }), el('span', { className: 'odim', textContent: `${rest.length} 人` })],
+    '前の版の社長・部門のみ・役の無いセッション（事業ごと）。役を付けるのは「🏛 経営」の組織。クリックで開閉'));
+  if (!sideFolded('org:none')) {
+    for (const b of S.businesses.filter((x) => !x.archived)) {
+      const list = rest.filter((s) => s.businessId === b.id);
+      if (!list.length) continue;
+      const bkey = 'org:noneopen:' + b.id;
+      const rs = list.map((s) => {
+        const p = info.get(s.id) || {};
+        const role = p.orgRole || (s.kind !== 'claude' ? '' : s.dept === 'lead' ? 'oldLead' : SIDE_DEPTS.includes(s.dept) ? 'dept' : '');
+        return { s, p, o: { lv: 2, tag: role === 'oldLead' ? '前の社長' : role === 'dept' ? '部門のみ' : '' } };
+      });
+      out.push(sideHead('nbiz', bkey, true, [bizDot(b.color), el('span', { className: 'onm', textContent: b.name }), ...counts(rs), el('span', { className: 'odim', textContent: `${list.length} 人` })], `${b.name}　クリックで開閉`));
+      if (!sideFolded(bkey, true)) out.push(...rs.map(mk));
+    }
+    if (!rest.length) out.push(empty('なし'));
+  }
+  return out;
 }
 const collapsed = (() => { try { return new Set(JSON.parse(localStorage.getItem('bl-collapsed') || '[]')); } catch { return new Set(); } })();
 function toggleCollapsed(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); try { localStorage.setItem('bl-collapsed', JSON.stringify([...collapsed])); } catch { /* 保存できなくても動く */ } renderSide(); }
 function bizPanel(b) {
   const fold = el('div', { className: 'fold', textContent: (collapsed.has(b.id) ? '▸ ' : '▾ ') + 'プリセット・リンク・メモ', title: 'クリックで開閉', onclick: () => toggleCollapsed(b.id) });
   if (collapsed.has(b.id)) return el('div', { className: 'bpanel' }, fold);
+  return el('div', { className: 'bpanel' }, fold, ...bizPanelKids(b));
+}
+// 事業の「プリセット・リンク・メモ」の中身（左の事業の並びと、「🏛 経営」の事業の画面で、同じ部品・同じ動き）。
+// inModal：経営の画面の中。押したら、その画面を閉じて、作った端末・ブラウザを見せる
+function bizPanelKids(b, inModal) {
+  const done = () => { if (inModal) closeModal(); };
   const ta = el('textarea', { value: b.note || '', placeholder: '事業のメモ・申し送り', onblur: () => api('business:note', b.id, ta.value) });
   const kids = [];
-  if (b.presets?.length) kids.push(el('div', { className: 'row' }, ...b.presets.map((p) => el('button', { className: 'preset', textContent: '▶ ' + (p.by === 'agent' ? '🤖 ' : '') + p.name, title: (p.by === 'agent' ? '【エージェントが作成：内容を確認してください】\n' : '') + p.prompt, onclick: () => api('session:create', { businessId: b.id, name: p.name, kind: 'claude', prompt: p.prompt, preset: p.name }) }))));
-  if (b.links?.length) kids.push(el('div', { className: 'row' }, ...b.links.map((l) => el('button', { textContent: '🌐 ' + l.name, onclick: () => { api('browser:open', l.url, b.id); if (S.ui.dock === 'hidden') api('browser:mode', 'dock'); } }))));
+  if (b.presets?.length) kids.push(el('div', { className: 'row' }, ...b.presets.map((p) => el('button', { className: 'preset', textContent: '▶ ' + (p.by === 'agent' ? '🤖 ' : '') + p.name, title: (p.by === 'agent' ? '【エージェントが作成：内容を確認してください】\n' : '') + p.prompt, onclick: () => { done(); api('session:create', { businessId: b.id, name: p.name, kind: 'claude', prompt: p.prompt, preset: p.name }); } }))));
+  if (b.links?.length) kids.push(el('div', { className: 'row' }, ...b.links.map((l) => el('button', { textContent: '🌐 ' + l.name, onclick: () => { done(); api('browser:open', l.url, b.id); if (S.ui.dock === 'hidden') api('browser:mode', 'dock'); } }))));
   kids.push(ta);
-  return el('div', { className: 'bpanel' }, fold, ...kids);
+  return kids;
 }
 function rename(s) { const n = prompt('セッションの名前', s.name); if (n) api('session:rename', s.id, n); }
 // 預かっている連絡（停止中・起動の途中に、ほかのセッションから届いたもの）を見る・消す
@@ -1513,6 +1725,8 @@ async function coBiz(id) {
     el('div', { className: 'codim', textContent: c.hq ? '社長：' + (runText(c.lead) || 'まだいません（「▶」で作ります）') + '　秘書：' + (runText(c.secretary) || 'まだいません（「▶ 秘書を起動」で作ります）')
       : 'この事業の仕事は、課（課長・課員）が受け持ちます（V10 では、事業ごとの社長はいません。社長は全社で 1 人）。' + (c.lead ? `前の版の社長「${runText(c.lead)}」は役なしです（「🏛 全体」の組織で、課長にするか、役を外してください）。` : '') }),
     c.globalStop ? el('div', { className: 'costop', textContent: '⏸ 全体が停止中です。AI からの起動・入力・連絡を、Hub が断っています。' }) : c.stopped ? el('div', { className: 'costop', textContent: '⏸ この事業は停止中です。AI からの起動・入力・連絡を、Hub が断っています。' }) : '')];
+  const bb = S.businesses.find((x) => x.id === c.id);
+  if (bb) out.push(coBizBox(bb));
   const pl = await window.hub.invoke('company:plans', c.id);
   if (pl.ok && pl.value.length) out.push(coSection(`📝 計画の承認待ち（${pl.value.length}）`, true, ...pl.value.map((p) => planBox(p))));
   if (!c.installed) {
@@ -1576,6 +1790,22 @@ async function coBiz(id) {
   out.push(coDepts(c));
   out.push(coUnits(c));
   return out;
+}
+// 事業の「プリセット・リンク・メモ」（V10.1・#76）：左の一覧の「組織」の並びには事業の箱が無いので、事業の画面に同じ箱を出す
+// （左の「事業」の並びの箱と同じ部品・同じ動き。押したら、この画面を閉じて、作った端末・開いたブラウザを見せる）
+function coBizBox(b) {
+  const n = (b.presets || []).length, m = (b.links || []).length;
+  // 最初はたたむ（頭のすぐ下にあるので、開いていると承認待ちが下に押される）。開いた印は、この PC の画面に覚える
+  const sec = coSection(`プリセット・リンク・メモ（プリセット ${n}・リンク ${m}）`, !sideFolded('co:bizbox', true),
+    ...(n || m ? [] : [el('div', { className: 'codim', textContent: 'プリセット・リンクは、まだありません（「⚙ セットアップ担当」に頼むと足せます）。' })]),
+    el('div', { className: 'bpanel cobpanel' }, ...bizPanelKids(b, true)));
+  sec.dataset.co = 'bizbox';
+  sec.addEventListener('toggle', () => {
+    if (sec.open === !sideFolded('co:bizbox', true)) return;
+    sec.open ? collapsed.add('co:bizbox') : collapsed.delete('co:bizbox');
+    try { localStorage.setItem('bl-collapsed', JSON.stringify([...collapsed])); } catch { /* 保存できなくても動く */ }
+  });
+  return sec;
 }
 function coDepts(c) {
   const rows = (c.departments || []).filter((x) => x.kind === 'claude').map((x) => {
@@ -1813,7 +2043,7 @@ async function init() {
   });
   window.hub.on('pty:exit', () => {});
   window.hub.on('session:update', (s) => { const i = S.sessions.findIndex((x) => x.id === s.id); if (i >= 0) S.sessions[i] = s; else S.sessions.push(s); renderSide(); renderPanes(); });
-  window.hub.on('ui:update', (ov) => { apply(ov); renderSide(); renderPanes(); renderDock(); });
+  window.hub.on('ui:update', (ov) => { apply(ov); renderSide(); renderPanes(); renderDock(); refreshSideOrg(); });
   window.hub.on('ui:focus', (id) => {
     focusId = id;
     if (S.ui.view === 'tabs' && !visibleIds().includes(id)) { S.ui.active = id; api('ui:set', { active: id }); }   // 左のリストから開いたものを、前面にする
@@ -1845,6 +2075,7 @@ async function init() {
     $('#btnSide').title = hidden ? '左の一覧を開く' : '左の一覧をたたむ';
     try { localStorage.setItem('bl-side-hidden', hidden ? '1' : ''); } catch { /* 覚えられなくても動く */ }
     fitAll();
+    if (!hidden) refreshSideOrg(true);   // たたんでいたあいだは、組織を取りに行っていない
   };
   let sideHidden = false;
   try { sideHidden = localStorage.getItem('bl-side-hidden') === '1'; } catch { /* 既定は開く */ }
@@ -1864,6 +2095,8 @@ async function init() {
   new ResizeObserver(sendBounds).observe($('#browserHost'));
   async function refreshState() {   // 「出力中」の表示を更新（非表示中・入力中は触らない）
     if (document.hidden) return;
+    // 左の一覧の「組織」の並び：同じ間隔で取り直す（見えているときだけ・変わったときだけ描き直す。端末に打っているあいだも、役と指示の印を新しくする）
+    refreshSideOrg();
     if (['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement && document.activeElement.tagName)) return;
     if (!$('#modal').classList.contains('hidden')) return;
     const r = await window.hub.invoke('state:get');
