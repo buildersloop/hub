@@ -63,6 +63,36 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:#3a2420; border:1px solid var(--warn); padding:8px 16px; border-radius:6px; z-index:60; max-width:70vw; }
 
 .fold{cursor:pointer;color:#8a8a8a;font-size:12px;padding:3px 2px;user-select:none}.fold:hover{color:#d4d4d4}
+/* 左の一覧の並び（組織／事業。V10.1）。名前・課の名前・担当は長くても、1 行で切って「…」にする（幅は 290px のまま） */
+.sideview { display:flex; margin:0 0 8px; border:1px solid #444; border-radius:5px; overflow:hidden; }
+.sideview button { flex:1; border:none; border-radius:0; background:#252525; padding:3px 0; font-size:12px; }
+.sideview button + button { border-left:1px solid #444; }
+.sideview button.on { background:var(--acc); color:#10231f; font-weight:700; }
+.oside-h { display:flex; align-items:center; gap:6px; padding:4px 7px; border-radius:4px; cursor:pointer; min-width:0; user-select:none; }
+.oside-h:hover { background:#2a2a2a; }
+.oside-h .caret { width:12px; flex:none; color:#888; }
+.oside-h .onm { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.oside-h.top, .oside-h.dept, .oside-h.none { margin-top:4px; font-weight:700; }
+.oside-h.unit, .oside-h.nbiz { padding-left:20px; font-size:12px; }
+.oside-h .odim { flex:0 1 auto; max-width:45%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); font-size:11px; font-weight:400; }
+.oside-h .orun { flex:none; color:#4ec9b0; font-size:11px; font-weight:400; }
+.oside-h .ostall { flex:none; color:var(--warn); font-size:11px; font-weight:400; }
+.oside-h .ocount { flex:none; color:var(--dim); font-size:11px; font-weight:400; }
+.oside-h .ocount.full { color:#dcdcaa; }
+.oside-empty { padding:2px 7px 2px 22px; color:var(--dim); font-size:11px; }
+.oside-empty.lv2 { padding-left:36px; }
+.oside-empty.link { cursor:pointer; text-decoration:underline dotted; }
+.oside-empty.link:hover { color:var(--fg); }
+.oside-note { padding:6px 7px; color:var(--dim); font-size:12px; }
+.sess.org.lv2 { padding-left:36px; }
+.sess.org .nm { flex:0 1 auto; min-width:3em; }
+.sess.org.hasduty .nm { max-width:62%; }
+.sess .sduty { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); font-size:11px; }
+.sess .stag { flex:none; font-size:10px; line-height:14px; padding:0 4px; border:1px solid #4a4a4a; border-radius:3px; color:#b8b8b8; }
+.sess .sord { flex:none; font-size:11px; color:#9cdcfe; }
+.sess .sord.stall { color:#ffd9d2; background:#7a2e22; border-radius:3px; padding:0 3px; }
+.sess .dot.st-asking { background:#e0674d; } .sess .dot.st-slept { background:#8a7a3a; } .sess .dot.st-crashed { background:#c0392b; box-shadow:0 0 0 1px #f0a397; }
+.cobpanel { margin:4px 0 0; }
 
 #tabbar { display:flex; align-items:center; gap:2px; padding:4px 4px 0; background:#252526; border-bottom:1px solid var(--line); flex:none; min-width:0; }
 /* タブの列だけが、横に動く（細いスクロールバー。ホイールでも動く） */
