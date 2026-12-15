@@ -558,8 +558,12 @@ impl Hub {
                         continue;
                     }
                 }
-                self.start_session(&ex.id, if by == By::Agent { By::Agent } else { By::Human })?;
-                res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id }));
+                // 上で確かめたあとに、別の起動が入って枠に達したときは、その項目だけ飛ばす（プロファイル全体をエラーにしない）
+                match self.start_session(&ex.id, if by == By::Agent { By::Agent } else { By::Human }) {
+                    Ok(_) => res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id })),
+                    Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id })),
+                    Err(e) => return Err(e),
+                }
                 continue;
             }
             // AI が作ったプロファイル（人が作ったものは、人が付けた名前なので確かめない）では、名前を、ほかのセッション（すべての事業・片付けたもの）の名前・役割と重ねない（名前で宛てた連絡を横取りさせない）。
@@ -578,7 +582,7 @@ impl Hub {
                 }
             }
             // エージェントが作った（変えた）プロファイルの指示は、人の発言に見えないように、見出しを付ける
-            let s = self.create_session(
+            let made = self.create_session(
                 CreateArgs {
                     business_id: it_biz,
                     name: Some(it_name.clone()),
@@ -590,8 +594,13 @@ impl Hub {
                     ..Default::default()
                 },
                 By::Profile,
-            )?;
-            res.push(json!({ "name": it_name, "action": "新規に起動", "id": s["id"] }));
+            );
+            match made {
+                Ok(s) => res.push(json!({ "name": it_name, "action": "新規に起動", "id": s["id"] })),
+                // 上で確かめたあとに、別の起動が入って枠に達した：その項目だけ飛ばす（セッションは作られていない）
+                Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") })),
+                Err(e) => return Err(e),
+            }
         }
         Ok(json!({ "profile": name, "sessions": res }))
     }

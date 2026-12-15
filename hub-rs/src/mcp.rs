@@ -171,7 +171,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 if r["woke"] == json!(true) {
                     text(format!("「{}」は休止中でした。起こしています。送信を預かりました（{n} 件目）。起きて、入力を受けられるようになったら、自動で渡します。", to.name))
                 } else if let Some(why) = r["wakeBlocked"].as_str() {
-                    text(format!("「{}」は休止中です。AI の枠のため、起こしませんでした（{why}）。送信は預かりました（{n} 件目）。相手が起動したときに、自動で渡します。", to.name))
+                    text(format!("「{}」は休止中です。送信は預かりました（{n} 件目）。相手が起動したときに、自動で渡します。AI の枠のため、起こしませんでした：{why}", to.name))
                 } else if r["why"] == json!("stopped") {
                     text(format!("「{}」は停止中です。送信を預かりました（{n} 件目）。相手が起動したときに、自動で渡します。急ぐときは、人に「{}」の再開を頼んでください。", to.name, to.name))
                 } else {
@@ -843,9 +843,8 @@ mod tests {
             "company_unit_upsert",
             "company_unit_delete",
             "set_session_unit",
-            "set_agent_limits",
+            "agent_limits",
             "company:setLimits",
-            "agent_limits =",
             "stop_sessions_of",
             "set_session_launch",
             "set_dept_launch",

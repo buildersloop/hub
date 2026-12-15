@@ -328,6 +328,11 @@ impl Hub {
         self.audit("Hub", "notice", m);
         (self.emit)("ui:notice", json!([m]));
     }
+    /// 試験用：止める要求が出ていて、まだ終わっていない状態を作る（模型の端末は、止めるとすぐ終わるため）
+    #[cfg(test)]
+    pub(crate) fn test_mark_stop_requested(&self, id: &str) {
+        self.stop_req.lock().insert(id.to_string());
+    }
     pub(crate) fn emit_session_pub(&self, id: &str) {
         self.emit_session(id);
     }
@@ -832,7 +837,8 @@ impl Hub {
         self.sync_attached();
         if will_start {
             self.start_session(&id, By::System)?; // 種類の検査・枠の検査は、上で済んでいる
-            if by == By::Human && kind == "claude" {
+            // 人の操作（画面・人のプロファイル・人が起こしたセットアップ担当）なら、枠を超えたときに知らせる
+            if by != By::Agent && !a.agent_start && kind == "claude" {
                 self.note_human_over_limit(&id, &a.business_id, &sess.name);
             }
         }
@@ -908,8 +914,16 @@ impl Hub {
         }
         // 停止の要求が出ていて、まだ終了していない：終わるのを待ってから、起動する
         if self.stop_req.lock().contains(id) && self.ptys.is_running(id) {
+            // AI の枠（#62）：あとで起動するときに断られると、AI には成功に見えてしまう。先に確かめて、断るならいま返す
+            // （止める途中のこのセッションは、数に入れない。起動のときにも、もう一度数える）
+            if by == By::Agent && s.kind == "claude" {
+                if let Some(why) = self.agent_limit_reason(id, &s.business_id) {
+                    return Err(anyhow::Error::new(crate::limits::LimitRefused(why)));
+                }
+            }
             let hub = self.clone();
             let id2 = id.to_string();
+            let name2 = clean_label(&s.name, 80);
             std::thread::spawn(move || {
                 let t0 = Instant::now();
                 while hub.ptys.is_running(&id2) {
@@ -921,7 +935,9 @@ impl Hub {
                 }
                 // 止める頼みは果たした（古い起動の終わりの知らせは、起動の番号で捨てられるので、ここで消す）
                 hub.stop_req.lock().remove(&id2);
-                let _ = hub.start_session(&id2, by);
+                if let Err(e) = hub.start_session(&id2, by) {
+                    hub.audit("Hub", "start", &format!("「{name2}」を、止め終わってから起動できませんでした：{e}"));
+                }
             });
             return Ok(self.session_public(id).unwrap_or(Value::Null));
         }

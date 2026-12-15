@@ -388,20 +388,71 @@ pub struct AgentLimits {
     /// 全事業で動いている Claude Code の枠
     #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
     pub total: u32,
-    /// 全体・戦略部門と秘書が、依頼（session_send など）を送れる事業の id（空なら全事業）
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_strings")]
-    pub hq_targets: Vec<String>,
+    /// 全体・戦略部門と秘書が、全事業に依頼を送れるか（画面の「全事業に送れる」のスイッチ）。
+    /// 無い（古いデータ）ときは、hqTargets が空・無しなら全事業として読む。真偽でない値は false（安全な側）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_opt_bool")]
+    pub hq_all: Option<bool>,
+    /// 全体・戦略部門と秘書が、依頼（session_send など）を送れる事業の id の並び（hq_all が切のとき）。
+    /// 元の値のまま持つ（hub.json を手で壊したときも、人が画面で保存するまで書き換えない）。壊れていれば、どこにも送れない（hq_scope）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hq_targets: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
+/// 全体・戦略部門と秘書が、依頼を送れる範囲
+#[derive(Clone, Debug, PartialEq)]
+pub enum HqScope {
+    /// 全事業
+    All,
+    /// この事業と、全体・戦略の事業だけ（空なら、全体・戦略の事業だけ）
+    Only(Vec<String>),
+}
 impl AgentLimits {
     pub fn is_empty(&self) -> bool {
-        self.per_business == 0 && self.by_business.is_empty() && self.total == 0 && self.hq_targets.is_empty() && self.extra.is_empty()
+        self.per_business == 0 && self.by_business.is_empty() && self.total == 0 && self.hq_all.is_none() && self.hq_targets.is_none() && self.extra.is_empty()
+    }
+    /// 数の枠を使っているか（事業ごと・全体のどれか）。使っていなければ、これまでどおり（AI が作った事業も、ふつうの事業と同じ）
+    pub fn in_use(&self) -> bool {
+        self.per_business > 0 || self.total > 0 || !self.by_business.is_empty()
     }
     /// その事業の枠（0＝枠なし）
     pub fn limit_for(&self, business_id: &str) -> u32 {
         self.by_business.get(business_id).copied().unwrap_or(self.per_business)
     }
+    /// hqTargets の id（読めるときだけ。壊れていれば None）
+    pub fn hq_target_ids(&self) -> Option<Vec<String>> {
+        match &self.hq_targets {
+            None => Some(Vec::new()),
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .collect::<Option<Vec<String>>>()
+                .map(|v| v.into_iter().filter(|s| !s.is_empty()).collect()),
+            Some(_) => None,
+        }
+    }
+    /// 全体・戦略部門と秘書が、依頼を送れる範囲。
+    /// スイッチ（hqAll）が入っていれば全事業。古いデータ（hqAll が無い）で、hqTargets が空・無しなら全事業（これまでと同じ）。
+    /// hqTargets が壊れている（並びでない・文字でない要素がある）ときは、どこにも送れない（安全な側）
+    pub fn hq_scope(&self) -> HqScope {
+        if self.hq_all == Some(true) {
+            return HqScope::All;
+        }
+        match self.hq_target_ids() {
+            None => HqScope::Only(Vec::new()),
+            Some(v) if v.is_empty() && self.hq_all.is_none() && !matches!(self.hq_targets, Some(Value::Array(ref a)) if !a.is_empty()) => HqScope::All,
+            Some(v) => HqScope::Only(v),
+        }
+    }
+}
+/// 真偽：無い・null は None。真偽でない値は Some(false)（安全な側）
+fn lenient_opt_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::Null => None,
+        Value::Bool(b) => Some(b),
+        _ => Some(false),
+    })
 }
 fn is_zero(n: &u32) -> bool {
     *n == 0
