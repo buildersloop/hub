@@ -3811,7 +3811,7 @@ mod tests {
         let r = &dept_def("lead").unwrap().rules;
         assert!(r.contains("push はしない"));
         assert!(r.contains("git add -f で足さない"), "除外された company/ を -f で足さないことを、決まりに書く");
-        assert!(r.contains("git commit する") && r.contains("除外に入っているリポジトリでは"), "コミットの指示と、条件（除外されているときだけ）を残す");
+        assert!(r.contains("git commit する") && r.contains("に入っているリポジトリでは、company/ をコミットに入れない"), "コミットの指示と、条件（除外されているときだけ）を残す");
         assert!(r.contains("除外の設定も変えない"));
     }
 
