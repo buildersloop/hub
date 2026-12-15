@@ -385,6 +385,12 @@ pub struct Data {
     /// 全社の組織（V10）：部門 → 部門長のセッション id。人が画面で決める（IPC の org:setHead。MCP は読むだけ）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_org_heads")]
     pub org_heads: BTreeMap<String, String>,
+    /// 台帳（V10。指示と報告。docs/v10-org.md §5）：開いているものと、閉じて 30 日以内のもの。承認の記録（companyLedger）とは別
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_orders")]
+    pub orders: Vec<Order>,
+    /// 台帳の番号（最後に使った番号）
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub order_seq: u64,
     /// まだ Rust 版で扱っていない項目（mcpConnections・mcpSecrets など）も、消さずに残す
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -435,8 +441,243 @@ pub struct Settings {
     /// 経営：AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。人が画面で決める（MCP は読むだけ）
     #[serde(default, skip_serializing_if = "AgentLimits::is_empty", deserialize_with = "lenient")]
     pub agent_limits: AgentLimits,
+    /// V10：課長が課員に選べるモデル・effort と、課員の上限。人が画面で決める（IPC の org:setAgentLaunch。MCP は読むだけ）
+    #[serde(default, skip_serializing_if = "AgentLaunch::is_empty", deserialize_with = "lenient_agent_launch")]
+    pub agent_launch: AgentLaunch,
+    /// V10：台帳の「止まっている」とみなす時間（分）。人が画面で決める（IPC の org:setStall）
+    #[serde(default, skip_serializing_if = "OrgStall::is_empty", deserialize_with = "lenient")]
+    pub org_stall: OrgStall,
+    /// V10：工程の決まり（開発の仕事は、いつもセキュリティを通すか）。人が画面で決める（IPC の org:setStall）
+    #[serde(default, skip_serializing_if = "OrgFlow::is_empty", deserialize_with = "lenient")]
+    pub org_flow: OrgFlow,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// 課長が課員に選べるモデルの既定（画面の選択肢のすべて。docs/v10-org.md §2.1）
+pub const AGENT_MODELS_DEFAULT: &[&str] = &["opus", "sonnet", "haiku", "fable"];
+/// 課長が課員に選べる effort の既定（max は、持ち主が足したときだけ）
+pub const AGENT_EFFORTS_DEFAULT: &[&str] = &["low", "medium", "high", "xhigh"];
+/// 課員の上限の既定
+pub const MEMBERS_PER_UNIT_DEFAULT: u32 = 4;
+/// モデルの名前の形（起動の引数に渡すため。英数字・.・-・_）
+pub fn model_name_ok(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && b.len() <= 64 && b[0].is_ascii_alphanumeric() && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+}
+
+/// V10：課長が課員に選べるモデル・effort と、課員の上限（docs/v10-org.md §2.1）。
+/// 無い（古いデータ）ときは既定。並びでない壊れた値は「空」（選べない。安全な側）として読み、読めない要素だけ捨てる。知らない項目は残す
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLaunch {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_model_list")]
+    pub models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_effort_list")]
+    pub efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_members_per_unit")]
+    pub members_per_unit: Option<u32>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl AgentLaunch {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_none() && self.efforts.is_none() && self.members_per_unit.is_none() && self.extra.is_empty()
+    }
+    pub fn models_eff(&self) -> Vec<String> {
+        self.models.clone().unwrap_or_else(|| AGENT_MODELS_DEFAULT.iter().map(|s| s.to_string()).collect())
+    }
+    pub fn efforts_eff(&self) -> Vec<String> {
+        self.efforts.clone().unwrap_or_else(|| AGENT_EFFORTS_DEFAULT.iter().map(|s| s.to_string()).collect())
+    }
+    pub fn members_eff(&self) -> u32 {
+        self.members_per_unit.unwrap_or(MEMBERS_PER_UNIT_DEFAULT)
+    }
+}
+/// 一覧の全体が壊れている（オブジェクトでない）ときは、選べない（空）として読む（安全な側）
+fn lenient_agent_launch<'de, D: Deserializer<'de>>(d: D) -> Result<AgentLaunch, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::Null => AgentLaunch::default(),
+        Value::Object(_) => serde_json::from_value(v).unwrap_or_default(),
+        _ => AgentLaunch { models: Some(Vec::new()), efforts: Some(Vec::new()), ..Default::default() },
+    })
+}
+fn lenient_model_list<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::Null => None,
+        Value::Array(a) => {
+            let mut out: Vec<String> = Vec::new();
+            for s in a.iter().filter_map(|x| x.as_str()).map(str::trim).filter(|s| model_name_ok(s)) {
+                if !out.iter().any(|o| o == s) {
+                    out.push(s.to_string());
+                }
+            }
+            Some(out)
+        }
+        _ => Some(Vec::new()),
+    })
+}
+fn lenient_effort_list<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(match v {
+        Value::Null => None,
+        // 決まった順（low → max）・重なりなし・知らない値は捨てる
+        Value::Array(a) => {
+            let given: Vec<&str> = a.iter().filter_map(|x| x.as_str()).map(str::trim).collect();
+            Some(crate::hub::LAUNCH_EFFORTS.iter().filter(|k| given.contains(k)).map(|k| k.to_string()).collect())
+        }
+        _ => Some(Vec::new()),
+    })
+}
+fn lenient_members_per_unit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(limit_value(&v).filter(|n| (1..=20).contains(n)))
+}
+
+/// V10：台帳の「止まっている」とみなす時間（分）。読めない値は既定に戻る
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgStall {
+    /// 依頼のまま（受けていない）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_minutes")]
+    pub requested: Option<u32>,
+    /// 着手のまま（長い作業）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_minutes")]
+    pub started: Option<u32>,
+    /// 報告のまま（確認待ち）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_minutes")]
+    pub reported: Option<u32>,
+    /// 通過のあと、次の工程への引き継ぎが無いまま（工程の待ち）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_minutes")]
+    pub gate: Option<u32>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl OrgStall {
+    pub fn is_empty(&self) -> bool {
+        self.requested.is_none() && self.started.is_none() && self.reported.is_none() && self.gate.is_none() && self.extra.is_empty()
+    }
+    /// （受けていない・長い作業・確認待ち・工程の待ち）の分
+    pub fn eff(&self) -> (u32, u32, u32, u32) {
+        (self.requested.unwrap_or(30), self.started.unwrap_or(180), self.reported.unwrap_or(60), self.gate.unwrap_or(180))
+    }
+}
+fn lenient_minutes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(limit_value(&v).filter(|n| (1..=7 * 24 * 60).contains(n)))
+}
+
+/// V10：工程の決まり
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgFlow {
+    /// 開発の仕事は、いつもセキュリティを通す（既定は偽。真偽でない値は偽）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_opt_bool")]
+    pub security_always: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl OrgFlow {
+    pub fn is_empty(&self) -> bool {
+        self.security_always.is_none() && self.extra.is_empty()
+    }
+}
+
+/// V10：台帳の 1 件（docs/v10-org.md §5.2）。AI が書ける Hub のデータ（不変条件 18）。指示の本文は残さない（会話の記録に残る）
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Order {
+    #[serde(default, deserialize_with = "lenient")]
+    pub id: u64,
+    /// root（社長 → 部門長）・child（直属の上 → 下）・handoff（前の工程の部門長 → 次の工程の部門長）
+    #[serde(default, deserialize_with = "lenient")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub root: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub parent: u64,
+    /// 担当の事業
+    #[serde(default, deserialize_with = "lenient")]
+    pub business: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub from: String,
+    /// 出したときの役の写し（表示用）と、役の印（渡す直前の見直しに使う）
+    #[serde(default, deserialize_with = "lenient")]
+    pub from_role: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub from_key: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub to: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub to_role: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub to_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub unit: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub done_when: String,
+    /// requested（依頼）・started（着手）・reported（報告）・returned（差し戻し）・review（社長の確認。根だけ）・done（完了）・canceled（取り消し）
+    #[serde(default, deserialize_with = "lenient")]
+    pub state: String,
+    /// 根だけ：通す工程（部門。最初は受け手の部門）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_strings")]
+    pub gates: Vec<String>,
+    /// 根：いまの工程（部門・review）。子・引き継ぎ：作ったときの工程
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub gate: String,
+    /// 報告の結果（done・partial・failed）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub result: String,
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
+    pub returns: u32,
+    /// 結びつけた BACKLOG の行（データ）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub backlog: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_vec")]
+    pub history: Vec<OrderEvent>,
+    /// 止まっている印（Hub の見回りが付ける。理由の種類）と、付けた時刻
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub stall: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub stall_since: i64,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub created_at: i64,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub updated_at: i64,
+    /// 段階（state）が、最後に変わった時刻（止まりの印に使う）
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub state_at: i64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+/// 台帳の履歴の 1 行（いつ・だれが・何を・短いメモ）
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderEvent {
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub who: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub what: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub note: String,
+}
+/// 台帳：番号が 0・同じ番号のものは捨てる（最初のものだけ）
+fn lenient_orders<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Order>, D::Error> {
+    let list: Vec<Order> = lenient_vec(d)?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(list.into_iter().filter(|o| o.id > 0 && seen.insert(o.id)).collect())
+}
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
 }
 
 /// AI が動かせる数の枠（#62）。0・無し＝枠なし。古い hub.json（この項目が無いもの）は、枠なしとして読む。
