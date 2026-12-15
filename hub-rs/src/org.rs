@@ -354,7 +354,8 @@ impl Hub {
                     .filter(|x| !matches!(Self::org_role_locked(&d, &hq, x), OrgRole::Chief { .. } | OrgRole::Member { .. }))
                     .map(|x| clean_label(&x.name, 40))
                     .collect();
-                if !odd.is_empty() {
+                // 課の部門を決めていないときは、下の「決めていません」だけを出す（全員が「部門のみ」なのは、そのため）
+                if !odd.is_empty() && !u.dept.is_empty() {
                     warn.push(format!("課の部門と違う人がいます（部門のみとして扱う）：{}", odd.join("・")));
                 }
                 // 部門を決めていない課：メンバーの部門が 1 つにそろっていれば、候補として出す（持ち主が決めるまで、課長を付けられない）
@@ -1321,6 +1322,7 @@ mod tests {
         assert_eq!(cu("u3")["deptCandidate"], json!("dev"));
         assert_eq!(cu("u1")["deptCandidate"], json!(""), "部門が混ざった課には、候補を出さない");
         assert!(cu("u1")["warn"].to_string().contains("部門を決めていません"));
+        assert!(!cu("u1")["warn"].to_string().contains("課の部門と違う人"), "部門を決めていない課には、違う人の ⚠ を重ねない");
         assert_eq!(cu("s1")["oldShared"], json!(true));
         assert_eq!(cu("u1")["oldChecks"], json!(["u1", "s1"]));
         assert_eq!(chart["oldLeads"][0]["id"], json!("l"));

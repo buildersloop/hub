@@ -1357,7 +1357,7 @@ function coUnits(c) {
     el('div', { className: 'codim', textContent: UNIT_NOTE }),
     ...own.map((u) => unitCard(c, u, true)),
     el('div', { className: 'corow' }, el('button', { className: 'on', textContent: '＋ 課を作る', onclick: () => openUnitEditor(c, null) })),
-    ...(fromHq.length ? [el('div', { className: 'cosub', textContent: `全社で共有の課（この事業の仕事も受けます。ここでは読むだけ。変えるのは、全体・戦略の事業「${bizOf(fromHq[0].business).name}」で）` }), ...fromHq.map((u) => unitCard(c, u, false))] : []),
+    ...(fromHq.length ? [el('div', { className: 'cosub', textContent: `前の版で「全社で共有」にした課（V10 では、共有の決まりは使いません。ここでは読むだけ。変えるのは、全体・戦略の事業「${bizOf(fromHq[0].business).name}」で）` }), ...fromHq.map((u) => unitCard(c, u, false))] : []),
     el('div', { className: 'cosub', textContent: `メンバー（この事業の Claude Code：${rows.length}）：課を選ぶと、その課に入ります` }),
     ...(rows.length ? rows : [el('div', { className: 'codim', textContent: 'この事業には、Claude Code のセッションがありません。' })]));
   sec.dataset.co = 'units';
