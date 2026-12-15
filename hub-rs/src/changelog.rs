@@ -1,4 +1,5 @@
-// 変更の記録（CHANGELOG.md）から、版の主な変更を取り出す（純粋な関数）。JS 版（changelog.js）と同じ規則。
+// 変更の記録（CHANGELOG.md）から、版の主な変更を取り出す（純粋な関数）。節と項目の取り出し方は、JS 版（changelog.js）と同じ規則。
+// お知らせの文は、わざと違う（V9 は画面で変更点を開ける〔左上の版の名前〕ので、その案内にする。V8 は CHANGELOG.md を案内する）。
 // 新しい版を初めて起動したとき（前の版を引き継いだとき）の、起動時のお知らせに使う。
 
 /// 同梱の変更の記録（リポジトリの CHANGELOG.md を、組み立てのときに取り込む）
@@ -64,7 +65,7 @@ pub fn version_notice(md: &str, ver: &str, max: usize) -> String {
     }
     let more = if items.len() > max { format!("（ほか {} 件）", items.len() - max) } else { String::new() };
     let caution = if version_section(md, ver).contains("**入れ替えるとき") { "「入れ替えるとき」の注意もあります。" } else { "" };
-    format!("{ver} の主な変更：{}{more}。くわしくは CHANGELOG.md を見てください。{caution}", items.iter().take(max).cloned().collect::<Vec<_>>().join("／"))
+    format!("{ver} の主な変更：{}{more}。くわしくは、左上の版の名前を押すと見られます。{caution}", items.iter().take(max).cloned().collect::<Vec<_>>().join("／"))
 }
 
 #[cfg(test)]
@@ -86,8 +87,8 @@ mod tests {
         let h = version_highlights(&md, "V1", 40);
         assert_eq!(h[..3], ["一つ目を足した", "二つ目", "入れ子も拾う"]);
         assert_eq!(h[3], format!("{}…", "あ".repeat(40)));
-        assert_eq!(version_notice(&md, "V1", 3), "V1 の主な変更：一つ目を足した／二つ目／入れ子も拾う（ほか 1 件）。くわしくは CHANGELOG.md を見てください。「入れ替えるとき」の注意もあります。");
-        assert_eq!(version_notice(&md, "V0", 3), "V0 の主な変更：古い。くわしくは CHANGELOG.md を見てください。");
+        assert_eq!(version_notice(&md, "V1", 3), "V1 の主な変更：一つ目を足した／二つ目／入れ子も拾う（ほか 1 件）。くわしくは、左上の版の名前を押すと見られます。「入れ替えるとき」の注意もあります。");
+        assert_eq!(version_notice(&md, "V0", 3), "V0 の主な変更：古い。くわしくは、左上の版の名前を押すと見られます。");
         assert_eq!(version_notice(&md, "V9", 3), "");
         assert_eq!(release_name("9.1.0"), "V9.1");
         assert_eq!(release_name("9.0.0"), "V9");
@@ -101,5 +102,12 @@ mod tests {
     fn bundled_changelog_has_v9() {
         // 版を上げて、CHANGELOG の節を書き忘れると、起動時のお知らせが黙って出なくなる。それを、ここで落として気づく
         assert!(version_notice(CHANGELOG, "V9", 3).starts_with("V9 の主な変更："), "CHANGELOG.md に「## V9（9.0.0）」の節と、「- **主な変更**」の項目を書いてください");
+    }
+
+    #[test]
+    fn bundled_changelog_has_this_build() {
+        // 組み立ての版（Cargo.toml）を上げて、その版の節を書き忘れると、画面の変更点は黙って全文に落ち、同じ版の中の更新のお知らせも出なくなる
+        let name = release_name(env!("CARGO_PKG_VERSION"));
+        assert!(!version_section(CHANGELOG, &name).is_empty(), "CHANGELOG.md に「## {name}（{}）」の節を書いてください", env!("CARGO_PKG_VERSION"));
     }
 }

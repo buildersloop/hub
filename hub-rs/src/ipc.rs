@@ -188,6 +188,12 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             Value::Null
         }
         "ui:board" => hub.board(),
+        // この版の変更点（同梱の CHANGELOG.md を読むだけ。人の画面だけで、MCP には足さない）（#2）
+        "ui:changelog" => {
+            let name = crate::changelog::release_name(env!("CARGO_PKG_VERSION"));
+            let section = crate::changelog::version_section(crate::changelog::CHANGELOG, &name);
+            json!({ "name": name, "section": section, "full": crate::changelog::CHANGELOG })
+        }
         "ui:office" => hub.office_state(),
         "ui:copy" => {
             let t = crate::util::slice_utf16(&opt_s(a, 0), 1_000_000);
@@ -361,6 +367,7 @@ mod tests {
         assert!(allowed("state:get"));
         assert!(allowed("pty:write"));
         assert!(allowed("ui:office"));
+        assert!(allowed("ui:changelog"));
         assert!(allowed("chatlog:info"));
         assert!(allowed("chatlog:read"));
         assert!(allowed("company:overview"));
