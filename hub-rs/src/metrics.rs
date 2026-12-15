@@ -1362,8 +1362,8 @@ pub(crate) mod tests {
         let m = hub.org_metrics(&json!({})).unwrap();
         assert!(m["all"]["peak"].as_u64().unwrap() >= 1, "{m}");
         // 作った AI：課長が作った課員（madeBy）だけ。AI が部門だけ付けて作ったもの・人が作ったものは数えない
-        let agent_made = mk("AI が部門を付けた人", By::Agent, Some("dev"));
-        let made = mk("課長が作った課員", By::Human, None);
+        let agent_made = mk("AI が作った人", By::Agent, Some("dev"));
+        let made = mk("作られた課員", By::Human, None);
         hub.store.data.lock().sessions.iter_mut().find(|s| s.id == made).unwrap().extra.insert("madeBy".into(), json!("chief-1【x】"));
         assert!(!agent_made.is_empty());
         hub.org_metrics_tick(t0 + 360_000).unwrap();
