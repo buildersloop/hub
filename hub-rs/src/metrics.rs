@@ -10,7 +10,11 @@
 //  - 動いた時間：Hub が記録した起動（プロセスの起動の時刻）と終了（lastExit の時刻と長さ）から、動いていたあいだだけを足す（休止・停止のあいだは除く）。
 //  - お金には換算しない（料金は変わる。量とモデルだけを出す）。MCP は読むだけ（org_metrics）。
 //  - 台帳に頼る数字（差し戻しの数・終えた仕事の数・止まった時間）は、台帳の入る版から（いまは null）。
+//  - ファイルが無いときだけ空とみなす。壊れている（JSON にならない）ときは <名前>.broken-<時刻> に移してから書く。
+//    読めない（ほかのプログラムが開いている・権限など）ときは、書かない（上書きで数字を消さないため）。
+//  - 書く順は、読んだ位置（覚え）→ 日ごとの箱。あいだで落ちたら、少なめに数える側に倒れる（二重には数えない）。
 use anyhow::{bail, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -32,6 +36,8 @@ const SWEEP_BUDGET: u64 = 16 * 1024 * 1024;
 /// ファイルごとに覚えておく、最近数えた返事（message.id）の数
 const ID_RING: usize = 16;
 const DAY_MS: i64 = 86_400_000;
+/// 片付けたセッションの記録は、末尾まで読んだら、1 時間に 1 回だけ見る（もう増えないため）
+const ARCHIVED_EVERY_MS: i64 = 3_600_000;
 /// 台帳に頼る数字（② の台帳が入るまで null）
 pub const LEDGER_PENDING: &str = "差し戻しの数・終えた仕事の数・止まった時間は、台帳の入る版から（いまは null）";
 
@@ -65,6 +71,9 @@ impl Tokens {
 pub struct FileState {
     #[serde(default)]
     pub off: u64,
+    /// このファイルのセッション（セッションが消えたら、覚えを捨てる）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sid: String,
     /// message.id → 数えた量（入力・出力・キャッシュの書き込み・読み込み）
     #[serde(default)]
     pub ids: VecDeque<(String, [u64; 4])>,
@@ -78,6 +87,11 @@ pub struct DayUsage {
     pub sub_calls: u64,
     /// 数えたサブエージェントの返事
     pub sub_replies: u64,
+}
+
+/// Hub の id（セッション・課・事業）を読むときの掃除：英数字と - _ . : だけ・64 字まで（ファイルが外で書き換えられていても、文を混ぜない）
+pub(crate) fn safe_id(t: &str) -> String {
+    t.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')).take(64).collect()
 }
 
 /// モデルの名前（英数字と - _ . : @ / [ ] だけ・60 字まで。会話の文は入れない）
@@ -376,6 +390,51 @@ pub struct MetricsState {
     /// 作った AI として数えたセッション
     #[serde(default)]
     pub made: Vec<String>,
+    /// 片付けたセッション → 末尾まで読んだ時刻（1 時間に 1 回だけ見る）
+    #[serde(default)]
+    pub arch_at: BTreeMap<String, i64>,
+}
+
+/// JSON のファイルを読んだ結果
+pub(crate) enum JsonFile<T> {
+    /// 無い（初めて）
+    Missing,
+    Ok(T),
+    /// 中身が JSON にならない（壊れている・外で書き換えた）
+    Broken(String),
+    /// 読めない（ほかのプログラムが開いている・権限など。一時的なことがある）
+    Unreadable(String),
+}
+
+/// JSON のファイルを読む（無い・読めた・壊れている・読めない、を分ける）
+pub(crate) fn read_json_file<T: DeserializeOwned>(path: &Path) -> JsonFile<T> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => JsonFile::Missing,
+        Err(e) => JsonFile::Unreadable(e.to_string()),
+        Ok(b) => {
+            let b = b.strip_prefix(b"\xEF\xBB\xBF".as_slice()).unwrap_or(&b);
+            match serde_json::from_slice::<T>(b) {
+                Ok(v) => JsonFile::Ok(v),
+                Err(e) => JsonFile::Broken(e.to_string()),
+            }
+        }
+    }
+}
+
+/// 読むときの知らせ（壊れている・読めないファイル。数字や日報を、空と見せないため）
+pub(crate) fn read_problem<T>(r: &JsonFile<T>, what: &str) -> Option<String> {
+    match r {
+        JsonFile::Broken(e) => Some(format!("{what}のファイルが壊れていて読めません（{e}）。次に書くとき、Hub が控え（.broken-時刻）に移します")),
+        JsonFile::Unreadable(e) => Some(format!("{what}のファイルを、いま読めません（{e}）")),
+        _ => None,
+    }
+}
+
+/// 壊れたファイルを <名前>.broken-<時刻> に移す（消さない）。移した名前を返す
+pub(crate) fn set_aside(path: &Path) -> Result<String> {
+    let to = PathBuf::from(format!("{}.broken-{}", path.display(), now_ms()));
+    std::fs::rename(path, &to).map_err(|e| anyhow::anyhow!("壊れたファイルを控えに移せません（{e}）。上書きしないよう、書くのをやめました"))?;
+    Ok(to.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())
 }
 
 /// JSON を原子的に書く（一時ファイル → 置き換え。store.rs と同じやり方）
@@ -438,8 +497,22 @@ impl Hub {
     fn metrics_state_path(&self) -> PathBuf {
         self.metrics_root().join("metrics-offsets.json")
     }
-    fn load_month(&self, month: &str) -> Month {
-        std::fs::read_to_string(self.metrics_month_path(month)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    /// 書く前に読む：無ければ None。壊れていれば、控え（.broken-時刻）に移して None（記録に残す）。読めなければ、エラー（書かない）
+    pub(crate) fn load_json_or_aside<T: DeserializeOwned>(&self, path: &Path, what: &str) -> Result<Option<T>> {
+        match read_json_file::<T>(path) {
+            JsonFile::Missing => Ok(None),
+            JsonFile::Ok(v) => Ok(Some(v)),
+            JsonFile::Broken(e) => {
+                let to = set_aside(path)?;
+                self.audit("Hub", "org-data", &format!("{what}のファイルが壊れていた（{e}）ので、{to} に移して、新しく書きます"));
+                Ok(None)
+            }
+            JsonFile::Unreadable(e) => bail!("{what}のファイルを読めません（{e}）。上書きしないよう、書くのをやめました。少し待ってから、もう一度"),
+        }
+    }
+    /// 書く前に読む（無い・壊れていたときは空から）
+    pub(crate) fn load_json_for_write<T: DeserializeOwned + Default>(&self, path: &Path, what: &str) -> Result<T> {
+        Ok(self.load_json_or_aside(path, what)?.unwrap_or_default())
     }
 
     /// 数字を読むファイル（会話の記録・/clear で変わった会話・サブエージェントの記録）。試験では、試験用のファイルだけ（持ち主の本物の記録を読まない）
@@ -479,13 +552,24 @@ impl Hub {
         let hub = self.clone();
         std::thread::Builder::new()
             .name("org-metrics".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                let now = now_ms();
-                if let Err(e) = hub.org_metrics_tick(now) {
-                    hub.audit("Hub", "metrics", &format!("数字の見回りで、うまくいかないことがありました：{e}"));
+            .spawn(move || {
+                // 同じうまくいかなさは、続けて記録しない（読めないファイルが続くと、毎分の記録が増えるため）
+                let mut last = String::new();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    let now = now_ms();
+                    match hub.org_metrics_tick(now) {
+                        Err(e) => {
+                            let m = e.to_string();
+                            if m != last {
+                                hub.audit("Hub", "metrics", &format!("数字の見回りで、うまくいかないことがありました：{m}"));
+                                last = m;
+                            }
+                        }
+                        Ok(()) => last.clear(),
+                    }
+                    hub.meeting_expire(now);
                 }
-                hub.meeting_expire(now);
             })
             .expect("糸を作れません");
     }
@@ -494,8 +578,10 @@ impl Hub {
     pub(crate) fn org_metrics_tick(&self, now: i64) -> Result<()> {
         let _one = TICK.lock();
         let state_path = self.metrics_state_path();
-        let loaded: Option<MetricsState> = std::fs::read_to_string(&state_path).ok().and_then(|t| serde_json::from_str(&t).ok());
-        // 初めて（または覚えが読めない）：いまから数える。いまある記録は、末尾から読む（過去の会話を、いまの役に付けない・二重に数えない）
+        // 覚えが読めない（一時的）ときは、この回は何もしない。壊れているときは、控えに移して、いまから数える
+        let loaded: Option<MetricsState> = self.load_json_or_aside(&state_path, "数字の覚え（読んだ位置）")?;
+        let before = loaded.as_ref().and_then(|s| serde_json::to_string(s).ok());
+        // 初めて（または覚えが壊れていた）：いまから数える。いまある記録は、末尾から読む（過去の会話を、いまの役に付けない・二重に数えない）
         let first = loaded.as_ref().map(|s| s.since <= 0).unwrap_or(true);
         let mut st = loaded.unwrap_or_default();
         if first {
@@ -516,20 +602,30 @@ impl Hub {
         let start = ROTATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % n;
         let mut used = 0u64;
         for (s, who) in list.iter().cycle().skip(start).take(list.len()) {
+            // 片付けたセッション：末尾まで読んだら、1 時間に 1 回だけ見る（サブエージェントのフォルダも、毎分は見ない）
+            if !first && s.archived && now - st.arch_at.get(&s.id).copied().unwrap_or(0) < ARCHIVED_EVERY_MS {
+                continue;
+            }
+            let mut to_end = true;
             for (file, sub) in self.metric_files(s) {
                 let key = file.to_string_lossy().to_string();
                 let fs_ = st.files.entry(key).or_default();
+                if fs_.sid != s.id {
+                    fs_.sid = s.id.clone();
+                }
                 if first {
                     fs_.off = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
                     continue;
                 }
                 if used >= SWEEP_BUDGET {
+                    to_end = false;
                     continue;
                 }
+                // 同じ返事を見分ける覚え（ids）は、片付けたセッションでも残す（8MB の切れ目をまたいだ返事を、二重に数えない。数は ID_RING まで）
                 let Ok((days, b)) = read_usage(&file, fs_, sub, since, MAX_CHUNK) else { continue };
                 used += b;
-                if s.archived {
-                    fs_.ids.clear(); // 片付けたセッションの記録は、もう増えない（覚えを小さく保つ）
+                if b >= MAX_CHUNK {
+                    to_end = false;
                 }
                 for (day, du) in days {
                     let row = delta.entry(day).or_default().row(who);
@@ -539,6 +635,9 @@ impl Hub {
                     row.sub_calls += du.sub_calls;
                     row.sub_replies += du.sub_replies;
                 }
+            }
+            if s.archived && to_end && !first {
+                st.arch_at.insert(s.id.clone(), now);
             }
         }
 
@@ -589,25 +688,34 @@ impl Hub {
             let cut = st.made.len() - 5000;
             st.made.drain(..cut);
         }
-        // 片付けて消えたセッションの覚えは捨てる（ファイルの覚えは、セッションが残っているあいだ残す）
+        // 消えたセッションの覚えは捨てる（読んだ位置・動いた時間・片付けたセッションの見回りの時刻）
         let ids: BTreeSet<&str> = list.iter().map(|(s, _)| s.id.as_str()).collect();
         st.runs.retain(|k, _| ids.contains(k.as_str()));
+        st.arch_at.retain(|k, _| ids.contains(k.as_str()));
+        st.files.retain(|_, f| f.sid.is_empty() || ids.contains(f.sid.as_str()));
 
-        // 書く：日ごとの箱（月ごとのファイル）→ 覚え
+        // 日ごとの箱（月ごとのファイル）を、先に読む（読めなければ、この回は何も書かない：次の回に、同じ分を読み直す）
         let mut months: BTreeMap<String, Vec<(String, DayBox)>> = BTreeMap::new();
         for (day, b) in delta {
             if crate::chatlog::is_valid_day(&day) {
                 months.entry(day[..7].to_string()).or_default().push((day, b));
             }
         }
+        let mut loaded_months: Vec<(String, Month, Vec<(String, DayBox)>)> = Vec::new();
         for (month, days) in months {
-            let mut m = self.load_month(&month);
+            let m: Month = self.load_json_for_write(&self.metrics_month_path(&month), &format!("数字（{month}）"))?;
+            loaded_months.push((month, m, days));
+        }
+        // 書く：覚え（読んだ位置）→ 日ごとの箱。あいだで落ちたら、少なめに数える側（二重には数えない）。覚えは、変わったときだけ書く
+        if serde_json::to_string(&st).ok() != before {
+            write_json_atomic(&state_path, &st)?;
+        }
+        for (month, mut m, days) in loaded_months {
             for (day, b) in days {
                 m.days.entry(day).or_default().merge(&b);
             }
             write_json_atomic(&self.metrics_month_path(&month), &m)?;
         }
-        write_json_atomic(&state_path, &st)?;
         Ok(())
     }
 
@@ -631,11 +739,15 @@ impl Hub {
         let from = day_minus(&to, n - 1);
         let days: Vec<String> = (0..n).map(|i| day_minus(&to, n - 1 - i)).collect();
         let mut months: BTreeMap<String, Month> = BTreeMap::new();
+        let mut warnings: Vec<String> = Vec::new();
         for d in &days {
             let m = d[..7].to_string();
             if !months.contains_key(&m) {
-                let mm = self.load_month(&m);
-                months.insert(m, mm);
+                let r = read_json_file::<Month>(&self.metrics_month_path(&m));
+                if let Some(w) = read_problem(&r, &format!("数字（{m}）")) {
+                    warnings.push(w);
+                }
+                months.insert(m, if let JsonFile::Ok(v) = r { v } else { Month::default() });
             }
         }
         let boxes: Vec<&DayBox> = days.iter().filter_map(|d| months.get(&d[..7]).and_then(|m| m.days.get(d))).collect();
@@ -669,7 +781,7 @@ impl Hub {
         for b in &boxes {
             for r in b.rows.iter().filter(|r| keep(&r.who)) {
                 if !r.who.unit.is_empty() {
-                    add_row(units.entry(r.who.unit.clone()).or_default(), r);
+                    add_row(units.entry(safe_id(&r.who.unit)).or_default(), r);
                 }
                 if !r.who.dept.is_empty() {
                     add_row(depts.entry(r.who.dept.clone()).or_default(), r);
@@ -683,7 +795,7 @@ impl Hub {
             }
             for m in b.made.iter().filter(|m| keep(&m.who)) {
                 if !m.who.unit.is_empty() {
-                    units.entry(m.who.unit.clone()).or_default().made += 1;
+                    units.entry(safe_id(&m.who.unit)).or_default().made += 1;
                 }
                 if !m.who.dept.is_empty() {
                     depts.entry(m.who.dept.clone()).or_default().made += 1;
@@ -693,7 +805,7 @@ impl Hub {
             for (k, v) in &b.peak {
                 if let Some(u) = k.strip_prefix("unit:") {
                     if want_dept.is_none() && want_unit.map(|x| x == u).unwrap_or(true) {
-                        let g = units.entry(u.to_string()).or_default();
+                        let g = units.entry(safe_id(u)).or_default();
                         g.peak = g.peak.max(*v);
                     }
                 } else if let Some(dk) = k.strip_prefix("dept:") {
@@ -719,7 +831,7 @@ impl Hub {
             let usage: Vec<Value> = g
                 .usage
                 .iter()
-                .map(|(m, t)| json!({ "model": m, "input": t.input, "output": t.output, "cacheWrite": t.cache_write, "cacheRead": t.cache_read, "replies": t.replies }))
+                .map(|(m, t)| json!({ "model": model_key(m), "input": t.input, "output": t.output, "cacheWrite": t.cache_write, "cacheRead": t.cache_read, "replies": t.replies }))
                 .collect();
             let mut tot = Tokens::default();
             for t in g.usage.values() {
@@ -767,7 +879,7 @@ impl Hub {
             .iter()
             .filter_map(|k| depts.get(*k).map(|g| out_of(k, dept_def(k).map(|x| x.label.to_string()).unwrap_or_default(), g, json!({}))))
             .collect();
-        Ok(json!({
+        let mut out = json!({
             "period": if n == 1 { "today" } else { period },
             "from": from,
             "to": to,
@@ -777,7 +889,11 @@ impl Hub {
             "noRole": out_of("none", "役なし".into(), &none, json!({})),
             "all": out_of("all", "全体".into(), &all, json!({})),
             "note": format!("お金には換算しない（量とモデルだけ）。数字は、Hub が動いているあいだに、会話の記録から読んだもの（付け先は、読んだ時点の役・課）。{LEDGER_PENDING}"),
-        }))
+        });
+        if !warnings.is_empty() {
+            out["warnings"] = json!(warnings);
+        }
+        Ok(out)
     }
 }
 
@@ -912,6 +1028,121 @@ pub(crate) mod tests {
     }
 
     /// 試験用の Hub（データも作業フォルダも、試験用のフォルダの中）
+    fn append(f: &Path, l: &str) {
+        use std::io::Write;
+        let mut fh = std::fs::OpenOptions::new().create(true).append(true).open(f).unwrap();
+        writeln!(fh, "{l}").unwrap();
+    }
+
+    #[test]
+    fn subagent_folder_is_read_by_the_sweep() {
+        let (hub, d) = mk_hub("subdir");
+        let a = hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some("課員".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        // 会話の記録：<dir>/conv.jsonl。サブエージェント：<dir>/conv/subagents/agent-1.jsonl（Claude Code の新しい版の置き方）
+        let main = d.join("conv.jsonl");
+        let subdir = d.join("conv").join("subagents");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let sub = subdir.join("agent-1.jsonl");
+        std::fs::write(&main, "").unwrap();
+        std::fs::write(&sub, "").unwrap();
+        std::fs::write(subdir.join("note.txt"), "読まない").unwrap();
+        hub.test_transcripts.lock().insert(a.clone(), main.clone());
+        let files = hub.metric_files(&hub.session(&a).unwrap());
+        assert_eq!(files, vec![(main.clone(), false), (sub.clone(), true)]);
+        let t0 = now_ms();
+        hub.org_metrics_tick(t0).unwrap();
+        let ts = crate::util::format_local_iso(t0 + 1000);
+        // 本体はサブエージェントを呼ぶ（Task）。サブエージェントの返事は別のファイル
+        append(&main, &format!(r#"{{"type":"assistant","timestamp":"{ts}","message":{{"id":"p1","model":"claude-opus-4-5","content":[{{"type":"tool_use","name":"Task","input":{{}}}}],"usage":{{"input_tokens":5,"output_tokens":1}}}}}}"#));
+        append(&sub, &line("s1", "claude-haiku-4-5", &ts, [2, 3, 0, 0], ""));
+        hub.org_metrics_tick(t0 + 60_000).unwrap();
+        let m = hub.org_metrics(&json!({})).unwrap();
+        assert_eq!(m["all"]["subagents"], json!("counted"), "{m}");
+        assert_eq!(m["all"]["total"]["replies"], json!(2), "{m}");
+        assert!(m["all"]["usage"].as_array().unwrap().iter().any(|u| u["model"] == "claude-haiku-4-5"), "{m}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn broken_month_is_set_aside_and_unreadable_month_is_not_overwritten() {
+        let (hub, d) = mk_hub("broken");
+        let a = hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some("人".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        let f = d.join("a.jsonl");
+        std::fs::write(&f, "").unwrap();
+        hub.test_transcripts.lock().insert(a.clone(), f.clone());
+        let t0 = now_ms();
+        hub.org_metrics_tick(t0).unwrap();
+        let ts = crate::util::format_local_iso(t0 + 1000);
+        append(&f, &line("m1", "claude-opus-4-5", &ts, [10, 1, 0, 0], ""));
+        hub.org_metrics_tick(t0 + 60_000).unwrap();
+        let month_path = hub.metrics_month_path(&local_day(t0)[..7]);
+        // 壊れた月のファイル：読むときは知らせる（空と見せない）。書くときは控えに移してから
+        std::fs::write(&month_path, "{ 壊れた").unwrap();
+        let m = hub.org_metrics(&json!({})).unwrap();
+        assert!(m["warnings"][0].as_str().unwrap().contains("壊れて"), "{m}");
+        append(&f, &line("m2", "claude-opus-4-5", &ts, [20, 2, 0, 0], ""));
+        hub.org_metrics_tick(t0 + 120_000).unwrap();
+        let dir = month_path.parent().unwrap();
+        let aside: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".broken-")).collect();
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read_to_string(dir.join(&aside[0])).unwrap(), "{ 壊れた", "控えは、中身を変えない");
+        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(20));
+        // 読めない（ここではフォルダにして再現）：書かない・読んだ位置も進めない（次の回に、同じ分を数える）
+        std::fs::remove_file(&month_path).unwrap();
+        std::fs::create_dir_all(&month_path).unwrap();
+        let state_before = std::fs::read_to_string(hub.metrics_state_path()).unwrap();
+        append(&f, &line("m3", "claude-opus-4-5", &ts, [7, 0, 0, 0], ""));
+        let e = hub.org_metrics_tick(t0 + 180_000).unwrap_err().to_string();
+        assert!(e.contains("読めません"), "{e}");
+        assert!(month_path.is_dir(), "読めないファイルは上書きしない");
+        assert_eq!(std::fs::read_to_string(hub.metrics_state_path()).unwrap(), state_before, "読んだ位置を進めない");
+        std::fs::remove_dir(&month_path).unwrap();
+        hub.org_metrics_tick(t0 + 240_000).unwrap();
+        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(7), "読めるようになったら、その分を数える");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn state_is_written_only_when_changed_and_forgets_gone_sessions_and_archived_are_hourly() {
+        let (hub, d) = mk_hub("state");
+        let mk = |n: &str| hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some(n.into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        let (a, b) = (mk("片付ける人"), mk("消す人"));
+        let (fa, fb) = (d.join("a.jsonl"), d.join("b.jsonl"));
+        std::fs::write(&fa, "").unwrap();
+        std::fs::write(&fb, "").unwrap();
+        hub.test_transcripts.lock().insert(a.clone(), fa.clone());
+        hub.test_transcripts.lock().insert(b.clone(), fb.clone());
+        let t0 = now_ms();
+        hub.org_metrics_tick(t0).unwrap();
+        let sp = hub.metrics_state_path();
+        // 変わらない回は書かない（印を足しておき、残っているかで見る）
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        v["mark"] = json!("書いていない");
+        std::fs::write(&sp, serde_json::to_string(&v).unwrap()).unwrap();
+        hub.org_metrics_tick(t0 + 60_000).unwrap();
+        assert!(std::fs::read_to_string(&sp).unwrap().contains("書いていない"), "何も変わらない回は、覚えを書かない");
+        // 片付けたセッション：末尾まで読んだら、1 時間に 1 回だけ見る。同じ返事を見分ける覚えは残す
+        hub.store.data.lock().sessions.iter_mut().find(|s| s.id == a).unwrap().archived = true;
+        let ts = crate::util::format_local_iso(t0 + 1000);
+        append(&fa, &line("x1", "claude-opus-4-5", &ts, [1, 1, 0, 0], ""));
+        hub.org_metrics_tick(t0 + 120_000).unwrap();
+        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(1));
+        let st: MetricsState = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert_eq!(st.files[&fa.to_string_lossy().to_string()].ids.len(), 1, "片付けても、覚えは消さない（8MB の切れ目をまたいでも二重に数えない）");
+        append(&fa, &line("x2", "claude-opus-4-5", &ts, [2, 1, 0, 0], ""));
+        hub.org_metrics_tick(t0 + 180_000).unwrap();
+        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(1), "1 時間たつまでは見ない");
+        hub.org_metrics_tick(t0 + 120_000 + ARCHIVED_EVERY_MS).unwrap();
+        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(3));
+        // 消えたセッションの覚えは捨てる
+        hub.store.data.lock().sessions.retain(|s| s.id != b);
+        hub.org_metrics_tick(t0 + 240_000 + ARCHIVED_EVERY_MS).unwrap();
+        let st: MetricsState = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert!(!st.files.contains_key(&fb.to_string_lossy().to_string()), "{:?}", st.files.keys());
+        assert!(st.files.contains_key(&fa.to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     pub(crate) fn mk_hub(prefix: &str) -> (Arc<Hub>, PathBuf) {
         let d = tmp(prefix);
         let data = d.join("data");
