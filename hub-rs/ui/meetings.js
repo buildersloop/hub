@@ -3,7 +3,9 @@
 // 日報・議題・議事録・決めたこと・持ち主に聞くことは、AI が書いた文：textContent・value だけで入れる（HTML として入れない）。
 // 数字は、お金には換算しない（量とモデルだけ）。差し戻し・終えた仕事・止まった時間は、台帳の入る版から（いまは —）。
 let mtgPeriod = 'today';
-const MTG_STATE = { draft: '下書き', open: '開催中', closed: '閉じた', timeout: '時間切れ' };
+const MTG_STATE = { draft: '下書き', open: '開催中', closed: '閉じた', timeout: '時間切れ', missing: '本文なし', broken: '本文が壊れていた' };
+// 印は承認ではない（お金・公開・push などは、いまどおり、経営の承認だけで動く）
+const MTG_NOT_APPROVAL = '印は承認ではありません。お金・公開・投稿・デプロイ・リリース・push などは、いまどおり、経営の承認（承認待ちの欄で、あなたが押す承認）だけで動きます。';
 const MTG_MARK = { done: '✔ 対応した', skip: '― 見送る' };
 const MTG_FIELDS = [['did', 'したこと'], ['results', '結果'], ['blocked', '止まっていること'], ['next', '次にすること'], ['ask', '上に頼みたいこと']];
 const fmtTok = (n) => { n = Number(n) || 0; return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n); };
@@ -49,6 +51,7 @@ function metricsTable(M) {
       el('tr', {}, th('区分'), th('名前'), th('入力／出力', 'token（キャッシュを除く）'), th('キャッシュ 書き／読み', 'token'), th('返事'), th('モデル（返事の数）'), th('動いた時間'), th('作った AI'), th('同時の最大'),
         th('差し戻し', '台帳の入る版から'), th('終えた仕事', '台帳の入る版から'), th('止まった時間', '台帳の入る版から'), th('サブエージェント')),
       ...rows)),
+    ...(M.warnings || []).map((w) => el('div', { className: 'cobox warn', textContent: w })),
     el('div', { className: 'codim', textContent: M.note || '' }));
 }
 
@@ -84,8 +87,8 @@ function askRow(m, a) {
       ...(a.mark ? [el('span', { className: 'codim', textContent: `　${MTG_MARK[a.mark] || a.mark}（${fmtAt(a.markedAt)}）` })] : [])),
     el('div', { className: 'coacts' }, ...(a.mark
       ? [el('button', { textContent: '印を外す', onclick: mark('', '印を外しました') })]
-      : [el('button', { className: 'on', textContent: '対応した', onclick: mark('done', '「対応した」にしました（社長は meeting_list で読みます）') }),
-        el('button', { textContent: '見送る', onclick: mark('skip', '「見送る」にしました（社長は meeting_list で読みます）') })])));
+      : [el('button', { className: 'on', textContent: '対応した', title: `社長に「対応した」と知らせる印です。${MTG_NOT_APPROVAL}`, onclick: mark('done', '「対応した」にしました（社長は meeting_list で読みます。承認ではありません）') }),
+        el('button', { textContent: '見送る', title: `社長に「見送る」と知らせる印です。${MTG_NOT_APPROVAL}`, onclick: mark('skip', '「見送る」にしました（社長は meeting_list で読みます）') })])));
 }
 
 function reportBox(r) {
@@ -102,10 +105,11 @@ async function coMeetings(ov) {
     window.hub.invoke('org:reports', { days: 1 }),
     window.hub.invoke('org:meetings', { limit: 10 }),
   ]);
-  const kids = [el('p', { textContent: '部門長・課長・課員は、毎日の日報を Hub に出します（Hub が、出した人の役・課を確かめて付けます）。社長は 1 日 1 回、課の日報が出そろったら経営会議を開き、部門長の所見を聞いて決めます。あなたに決めてほしいことは「持ち主が決めること」に出ます。印（対応した・見送る）は、あなただけが付けられます（AI からは付けられません）。' })];
-  const L = lr.ok ? lr.value : { items: [], open: null, askOpen: 0 };
+  const kids = [el('p', { textContent: `部門長・課長・課員は、毎日の日報を Hub に出します（Hub が、出した人の役・課を確かめて付けます）。社長は 1 日 1 回、課の日報が出そろったら経営会議を開き、部門長の所見を聞いて決めます。あなたに決めてほしいことは「持ち主が決めること」に出ます。印（対応した・見送る）は、あなただけが付けられます（AI からは付けられません）。${MTG_NOT_APPROVAL}` })];
+  const L = lr.ok ? lr.value : { items: [], open: null, askOpen: 0, openAsks: [] };
   // ▶ 経営会議（人が押したときだけ、Hub が書いた開会の指示を社長に渡す）
-  const why = ov.globalStop ? '全体を停止しています' : L.open ? `会議 #${L.open.no} が開いています（${fmtAt(L.open.until)} に時間切れ）` : '';
+  const why = ov.globalStop ? '全体を停止しています' : L.open ? `会議 #${L.open.no} が開いています（${fmtAt(L.open.until)} に時間切れ）`
+    : L.opensLeftToday === 0 ? `今日は、もう ${L.opensToday} 回開きました（1 日の上限）` : '';
   kids.push(el('div', { className: 'corow' },
     el('button', { className: 'on', textContent: '▶ 経営会議', disabled: !!why, style: why ? 'opacity:.45;cursor:not-allowed' : '',
       title: why || '社長に、Hub が書いた開会の指示を渡します（社長が動いていなければ、再開して渡します）。会議は 1 つだけで、開いたまま 2 時間で、Hub が時間切れとして閉じます。',
@@ -119,12 +123,13 @@ async function coMeetings(ov) {
         mtgRefresh();
       } }),
     el('span', { className: why ? 'coattn' : 'codim', textContent: why || '会議の段取り：秘書が議題 → 社長が開く → 部門長が所見 → 社長が決めて閉じる' })));
-  // 持ち主が決めること（まだ印の無いものを上に）
-  const asks = L.items.flatMap((m) => (m.askOwner || []).map((a) => ({ m, a })));
-  const open = asks.filter((x) => !x.a.mark);
-  const done = asks.filter((x) => x.a.mark);
-  kids.push(coH(`⚠ 持ち主が決めること（まだ ${open.length} 件）`));
-  if (!asks.length) kids.push(el('div', { className: 'codim', textContent: 'いまは、ありません。' }));
+  // 持ち主が決めること：印の無いものは、会議の数に関わらずすべて（Hub が openAsks で返す）。印を付けたものは、新しい 10 件の会議の分だけ
+  const open = (L.openAsks || []).map((x) => ({ m: { id: x.id, no: x.no }, a: { idx: x.idx, text: x.text, mark: '' } }));
+  const done = L.items.flatMap((m) => (m.askOwner || []).filter((a) => a.mark).map((a) => ({ m, a })));
+  const askOpen = Number(L.askOpen) || 0;
+  kids.push(coH(`⚠ 持ち主が決めること（まだ ${askOpen} 件）`));
+  if (askOpen > open.length) kids.push(el('div', { className: 'cobox warn', textContent: `ほかに ${askOpen - open.length} 件、本文をいま読めない会議があります（少し待ってから、開き直してください）。` }));
+  if (!open.length && !done.length) kids.push(el('div', { className: 'codim', textContent: 'いまは、ありません。' }));
   kids.push(...open.map((x) => askRow(x.m, x.a)), ...done.slice(0, 10).map((x) => askRow(x.m, x.a)));
   // 数字
   kids.push(coH('数字（お金には換算しない）'));
@@ -138,10 +143,11 @@ async function coMeetings(ov) {
   const R = rr.ok ? (rr.value.days[0] || { day: '', items: [] }) : { day: '', items: [] };
   kids.push(coH(`今日の日報（${R.day}：${R.items.length} 件）`));
   if (!rr.ok) kids.push(el('div', { className: 'cobox warn', textContent: rr.error }));
+  else if (R.error) kids.push(el('div', { className: 'cobox warn', textContent: R.error }));
   else if (!R.items.length) kids.push(el('div', { className: 'codim', textContent: 'まだ出ていません。' }));
   kids.push(...R.items.map(reportBox));
-  const title = `📊 日報・数字・経営会議${open.length ? `（⚠ 持ち主が決めること ${open.length}）` : ''}${L.open ? '（会議中）' : ''}`;
-  const sec = coSection(title, open.length > 0 || !!L.open || coFocus === 'meetings', ...kids);
+  const title = `📊 日報・数字・経営会議${askOpen ? `（⚠ 持ち主が決めること ${askOpen}）` : ''}${L.open ? '（会議中）' : ''}`;
+  const sec = coSection(title, askOpen > 0 || !!L.open || coFocus === 'meetings', ...kids);
   sec.dataset.co = 'meetings';
   return sec;
 }
