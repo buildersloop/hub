@@ -413,7 +413,7 @@ impl AgentLimits {
     }
     /// 数の枠を使っているか（事業ごと・全体のどれか）。使っていなければ、これまでどおり（AI が作った事業も、ふつうの事業と同じ）
     pub fn in_use(&self) -> bool {
-        self.per_business > 0 || self.total > 0 || !self.by_business.is_empty()
+        self.per_business > 0 || self.total > 0 || self.by_business.values().any(|v| *v > 0)
     }
     /// その事業の枠（0＝枠なし）
     pub fn limit_for(&self, business_id: &str) -> u32 {

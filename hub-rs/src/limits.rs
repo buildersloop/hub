@@ -304,6 +304,12 @@ impl Hub {
             if given("byBusiness") {
                 let m = o["byBusiness"].as_object().ok_or_else(|| anyhow!("事業ごとの値（byBusiness）は、事業の id → 数の形で渡してください"))?;
                 let mut out = BTreeMap::new();
+                // 画面に出ていない事業（片付けた事業）の値は、消さずに残す（戻したときに、元の枠に戻るように。送り先と同じ）
+                for (k, v) in &l.by_business {
+                    if !m.contains_key(k) && d.businesses.iter().any(|b| b.id == *k && b.archived) {
+                        out.insert(k.clone(), *v);
+                    }
+                }
                 for (k, v) in m {
                     if !d.businesses.iter().any(|b| b.id == *k) {
                         bail!("事業 {} がありません", clean_label(k, 40));
@@ -797,6 +803,16 @@ mod tests {
         // 既定に戻す（空欄）と、また決めていない扱い
         set(&hub, json!({ "byBusiness": { "delta": "" } })).unwrap();
         assert!(mk(&hub, "delta", "D6", true, By::Agent).unwrap_err().to_string().contains("AI が作った事業"));
+        // 0（枠なし）だけの指定は「数の枠を使っている」に入らない（どこにも枠が無いのに、AI が作った事業が止まらない）
+        set(&hub, json!({ "perBusiness": 0, "byBusiness": { "omega": 0 } })).unwrap();
+        assert!(!hub.store.data.lock().settings.agent_limits.in_use());
+        mk(&hub, "delta", "D7", true, By::Agent).unwrap();
+        // 片付けた事業の値は、画面に出ていないあいだに保存しても消えない
+        set(&hub, json!({ "byBusiness": { "omega": 1 } })).unwrap();
+        hub.business_archive("omega", true, By::Human).unwrap();
+        set(&hub, json!({ "byBusiness": { "delta": 4 } })).unwrap();
+        hub.business_archive("omega", false, By::Human).unwrap();
+        assert_eq!(hub.store.data.lock().settings.agent_limits.by_business.get("omega"), Some(&1), "片付けを通しても、事業ごとの値が残る");
         let _ = std::fs::remove_dir_all(&d);
     }
 
