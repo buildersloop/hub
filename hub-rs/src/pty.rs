@@ -131,6 +131,8 @@ pub(crate) struct MockPty {
     pub last_output_at: Option<i64>,
     pub read_text: String,
     pub has_conversation: Option<bool>,
+    /// 試験：書き込みを失敗させる（動いているのに、文を書き込めない場合）
+    pub fail_writes: bool,
 }
 
 pub struct PtyManager {
@@ -594,7 +596,7 @@ impl PtyManager {
         {
             let mut mg = self.mock.lock();
             if let Some(m) = mg.as_mut() {
-                if !m.running.contains(id) {
+                if !m.running.contains(id) || m.fail_writes {
                     return false;
                 }
                 m.writes.push((id.to_string(), data.to_string()));
