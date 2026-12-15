@@ -451,6 +451,7 @@
   let officeSeq = 0;             // 停止や再開をまたぐ古い応答を捨てる番号
   let officeMap = new Map();     // id -> { asking }
   let unitById = new Map();      // id -> { id, name, shared }（課。ui:office から。止めても消さず、開き直したときすぐ島を分ける）
+  let orgSum = null;             // ui:officeOrg（V10 ④：部門ごとの課・開いている指示と止まっている指示の数・持ち主が決めること・開いている会議）
   let layout = null, lastLayoutKey = '';
   let actors = new Map();        // id -> { x, y, path, t0, dur, zone }
   let hoverId = null, hoverX = 0, hoverY = 0;
@@ -466,7 +467,8 @@
   let lastPanelKey = '';
 
   const isActive = () => S.ui.view === 'office' && !document.hidden;
-  const getLayoutMode = () => (S.ui.officeLayout === 'rooms' ? 'rooms' : 'floor');
+  // 間取り：dept＝部門ごと（V10 の既定）・rooms＝事業ごとの部屋・floor＝大きなフロア
+  const getLayoutMode = () => (S.ui.officeLayout === 'rooms' ? 'rooms' : S.ui.officeLayout === 'floor' ? 'floor' : 'dept');
   const getSkinName = () => (Object.hasOwn(SKINS, S.ui.officeSkin) ? S.ui.officeSkin : 'standard');
   const getSkin = () => SKINS[getSkinName()];
   const getPanelOpen = () => S.ui.officePanel !== false;
@@ -512,6 +514,22 @@
   const unitOf = (s) => unitById.get(s.id) || null;
   // 課の島の名札。全社で共有の課は「全社」と分かるように、頭に付ける（名前が「全社」で始まるときは、そのまま。名札の色も変える）
   const unitLabel = (u) => (u.shared && !u.name.startsWith('全社') ? `全社・${u.name}` : u.name);
+  // V10 ④：役・いま受けている指示・会議中（ui:office の org・order・meeting。Hub が付けた値。題は AI の文なので、canvas の文字・textContent でだけ出す）
+  const OFFICE_ORG_DEPTS = [
+    { key: 'dev', label: '開発部', color: '#569cd6' },
+    { key: 'qa', label: '品質保証部', color: '#4ec9b0' },
+    { key: 'security', label: 'セキュリティ部', color: '#d7ba7d' },
+    { key: 'marketing', label: 'マーケティング部', color: '#c586c0' },
+  ];
+  const orgOf = (s) => { const m = officeMap.get(s.id); return (m && m.org) || null; };
+  const orderOf = (s) => { const m = officeMap.get(s.id); return (m && m.order) || null; };
+  // 部門の部屋に座る人（部門長・課長・課員）。社長・秘書は社長室、役の無い人は、いまどおり事業ごとの部屋
+  const isOrgRoomPerson = (s) => {
+    const o = orgOf(s);
+    return !!(o && ['head', 'chief', 'member'].includes(o.role) && OFFICE_ORG_DEPTS.some((d) => d.key === o.dept));
+  };
+  // 経営会議に出ている人（開いている会議があるあいだの、社長・秘書・部門長。Hub が付ける）
+  const inMeeting = (s) => { const m = officeMap.get(s.id); return !!(m && m.meeting); };
   // 島の分け方：課に入っていれば課ごと、課が無ければ、いまどおり部門・役割ごと
   function islandOf(s) {
     const u = unitOf(s);
@@ -600,7 +618,8 @@
     barEl = el('div', { className: 'off-bar' },
       el('div', { className: 'off-grp' },
         el('span', { className: 'lbl', textContent: '間取り' }),
-        mkBtn('layout', 'rooms', '部屋ごと', () => setOfficePrefs({ officeLayout: 'rooms' })),
+        mkBtn('layout', 'dept', '部門ごと', () => setOfficePrefs({ officeLayout: 'dept' })),
+        mkBtn('layout', 'rooms', '事業ごと', () => setOfficePrefs({ officeLayout: 'rooms' })),
         mkBtn('layout', 'floor', '大きなフロア', () => setOfficePrefs({ officeLayout: 'floor' }))),
       el('div', { className: 'off-grp' },
         el('span', { className: 'lbl', textContent: '内装' }),
@@ -688,9 +707,12 @@
       const st = sessionState(s);
       const loc = st === 'slept' ? 'S' : st === 'crashed' ? 'C' : 'D';
       const u = unitOf(s);   // 課が変わったら（入れる・外す・名前・共有）、島を組み直す
-      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${deptOf(s)}:${u ? `${u.id}/${u.name}/${u.shared ? 1 : 0}` : ''}:${loc}`;
+      const o = orgOf(s);   // 役（部門の部屋・課の島）が変わったら、組み直す
+      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${deptOf(s)}:${u ? `${u.id}/${u.name}/${u.shared ? 1 : 0}` : ''}:${o ? `${o.role}/${o.dept}` : ''}:${loc}`;
     }).join('|');
-    return `${getLayoutMode()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}`;
+    // 課（課員のいない課の空の島・島の名札）
+    const us = orgSum && Array.isArray(orgSum.units) ? orgSum.units.map((u) => `${u.id}/${u.name}/${u.dept}/${u.business}/${u.chief || ''}`).join(',') : '';
+    return `${getLayoutMode()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}#${us}`;
   }
 
   // 島の名札の文字の幅（ドット）。描くときと同じ字体で測る（長い名前は、描くときに「…」で切る）
@@ -860,8 +882,107 @@
     };
   }
 
-  // ---- 大きなフロアの間取り（上段：社長室・会議室／中段：部署／下段：給湯室・困りごと＋通路）
-  function buildFloorLayout() {
+  // ---- 部門ごとの間取り（V10 ④。大きなフロアの組み立てを使う）：中段に、部門ごとの部屋（開発・品質保証・セキュリティ・マーケティング）。
+  // 入口（下の壁の真ん中）に部門長の机、中に課の島（名札は「課の名前｜担当の事業」、事業の色の帯。島の頭に課長の机、課員の机を人数ぶん）。
+  // 部門長・課長のいない所は、空の机（「部門長の席」「課長の席」）。役の無い人は、いまどおり事業ごとの部屋（だれもいない事業の部屋は出さない）
+  function islandFromSlots(label, unit, slots, maxInnerW, color) {
+    const n = Math.max(1, slots.length);
+    const maxDeskCols = Math.max(1, Math.floor((maxInnerW - ISL_PAD * 2 + DESK_GX) / (DESK_W + DESK_GX)));
+    const pref = n <= 1 ? 1 : n <= 4 ? 2 : n <= 6 ? 3 : 4;
+    const cols = Math.max(1, Math.min(pref, maxDeskCols, n));
+    const rows = Math.ceil(n / cols);
+    const deskW = ISL_PAD * 2 + cols * DESK_W + (cols - 1) * DESK_GX;
+    const w = Math.max(deskW, Math.min(islandLabelDots(label), maxInnerW));
+    const h = ISL_HEAD + ISL_PAD * 2 + rows * DESK_H + (rows - 1) * DESK_GY;
+    return { role: label, unit, color: color || null, slots, sessions: slots.map((x) => x.s).filter(Boolean), cols, rows, w, h, offX: Math.floor((w - deskW) / 2), rx: 0, ry: 0 };
+  }
+  function buildDeptRoom(d, heads, islands, maxInnerW, opts) {
+    const wallS = opts.wallS, wallT = opts.wallT, roomIn = opts.roomIn;
+    let cx = 0, cy = 0, rowH = 0, contentW = 0, contentH = 0;
+    for (const isl of islands) {
+      if (cx > 0 && cx + isl.w > maxInnerW) { cx = 0; cy += rowH + ISL_GAP; rowH = 0; }
+      isl.rx = cx; isl.ry = cy;
+      cx += isl.w + ISL_GAP;
+      rowH = Math.max(rowH, isl.h);
+      contentW = Math.max(contentW, isl.rx + isl.w);
+      contentH = Math.max(contentH, isl.ry + isl.h);
+    }
+    // 部門長の机：入口のそば（いちばん下の行の真ん中。部屋の高さをそろえたあとで、下に寄せる）
+    const slots = heads.length ? heads.map((s) => ({ s, exec: true })) : [{ s: null, label: '部門長の席', exec: true }];
+    const head = islandFromSlots(`${d.label}長`, null, slots, maxInnerW, null);
+    head.ry = islands.length ? contentH + ISL_GAP : 0;
+    contentW = Math.max(contentW, head.w);
+    contentH = head.ry + head.h;
+    const rw = Math.max(Math.min(maxInnerW, 108) + (wallS + roomIn) * 2, contentW + (wallS + roomIn) * 2);
+    head.rx = Math.max(0, Math.floor((rw - (wallS + roomIn) * 2 - head.w) / 2));
+    return {
+      id: '__dept_' + d.key, title: d.label, color: d.color, kind: 'dept', deptKey: d.key,
+      w: rw, h: wallT + wallS + roomIn * 2 + contentH, x: 0, y: 0, wallS, wallT, roomIn, glass: true,
+      islands: [...islands, head], headIsl: head, desks: [], decorDesks: [],
+    };
+  }
+  function buildOrgRooms(allClaude, execIds, businesses, bizIds, floorSpan, maxFullW) {
+    const opt = { wallS: 4, wallT: WALL_T, roomIn: ROOM_IN, glass: true };
+    const people = allClaude.filter((s) => !execIds.has(s.id) && isOrgRoomPerson(s));
+    const peopleIds = new Set(people.map((s) => s.id));
+    // 課（ui:officeOrg。課員のいない課も、空の島として出す）。まだ届いていなければ、人の課から作る
+    const units = new Map();
+    for (const u of (orgSum && Array.isArray(orgSum.units) ? orgSum.units : [])) {
+      if (u && typeof u.id === 'string' && u.id) units.set(u.id, { id: u.id, name: String(u.name || ''), dept: String(u.dept || ''), business: String(u.business || '') });
+    }
+    for (const s of people) {
+      const u = unitOf(s), o = orgOf(s);
+      if (u && o.role !== 'head' && !units.has(u.id)) units.set(u.id, { id: u.id, name: u.name, dept: o.dept, business: s.businessId });
+    }
+    const each = Math.max(150, Math.floor((floorSpan - CORRIDOR_V * 3) / 4) - (opt.wallS + ROOM_IN) * 2);
+    const placed = new Set();
+    const rooms = OFFICE_ORG_DEPTS.map((d) => {
+      const heads = people.filter((s) => orgOf(s).role === 'head' && orgOf(s).dept === d.key);
+      heads.forEach((s) => placed.add(s.id));
+      const isl = [...units.values()].filter((u) => u.dept === d.key).map((u) => {
+        const inU = people.filter((s) => orgOf(s).role !== 'head' && unitOf(s) && unitOf(s).id === u.id);
+        const chief = inU.find((s) => orgOf(s).role === 'chief');
+        const members = inU.filter((s) => s !== chief);
+        inU.forEach((s) => placed.add(s.id));
+        const b = liveBusinesses().find((x) => x.id === u.business);
+        const slots = [chief ? { s: chief } : { s: null, label: '課長の席' }, ...members.map((s) => ({ s }))];
+        return islandFromSlots(`${u.name || '名前なし'}｜${b ? b.name : '?'}`, { id: u.id, name: u.name, shared: false }, slots, each, b ? (b.color || '#569cd6') : '#8a8a8a');
+      });
+      // 課の分からない課長・課員（届く途中など）も、机が無くならないように、部門の部屋に置く
+      const lost = people.filter((s) => !placed.has(s.id) && orgOf(s).dept === d.key);
+      if (lost.length) {
+        lost.forEach((s) => placed.add(s.id));
+        isl.push(islandFromSlots('課（読み込み中）', null, lost.map((s) => ({ s })), each, null));
+      }
+      return buildDeptRoom(d, heads, isl, each, opt);
+    });
+    for (const b of businesses) {
+      const list = allClaude.filter((s) => s.businessId === b.id && !execIds.has(s.id) && !peopleIds.has(s.id));
+      if (list.length) rooms.push(buildIslandRoom(b.id, b.name, b.color || '#569cd6', 'biz', list, maxFullW, opt));
+    }
+    const stray = allClaude.filter((s) => !execIds.has(s.id) && !peopleIds.has(s.id) && !bizIds.has(s.businessId));
+    if (stray.length) rooms.push(buildIslandRoom('__other', 'その他', '#8a8a8a', 'biz', stray, maxFullW, opt));
+    return rooms;
+  }
+  // 会議室の椅子の位置（drawMeetingFurniture と同じ計算。上の列 → 下の列の順。人の絵の左上）
+  function meetingSeats(r) {
+    const wallS = r.wallS != null ? r.wallS : WALL_S;
+    const wallT = r.wallT != null ? r.wallT : WALL_T;
+    const fx = r.x + wallS, fy = r.y + wallT, fw = r.w - wallS * 2, fh = r.h - wallT - wallS;
+    const tw = Math.min(82, Math.max(48, fw - 40));
+    const th = Math.min(28, Math.max(20, fh - 38));
+    const tx = fx + Math.floor((fw - tw) / 2);
+    const ty = fy + Math.floor((fh - th) / 2) + 2;
+    const chairN = Math.max(2, Math.floor((tw - 6) / 16));
+    const step = Math.floor(tw / chairN);
+    const seats = [];
+    for (let i = 0; i < chairN; i++) seats.push({ x: tx + 1 + i * step, y: ty - 17, room: r });
+    for (let i = 0; i < chairN; i++) seats.push({ x: tx + 1 + i * step, y: ty + th - 5, room: r });
+    return seats;
+  }
+
+  // ---- 大きなフロアの間取り（上段：社長室・会議室／中段：部署／下段：給湯室・困りごと＋通路）。deptMode：中段を部門ごとの部屋にする（V10 ④）
+  function buildFloorLayout(deptMode) {
     const availW = Math.max(320, Math.floor(((scrollBox ? scrollBox.clientWidth : 860) - 16) / SCALE));
     const outerM = 8;
     const outerWall = 4;
@@ -940,13 +1061,17 @@
     // 2. 中段：事業ごとの部署（低い仕切り・ガラス壁・入口・看板）
     const floorSpan = Math.max(innerSpan, topRight - contentLeft);
     const maxDeptInnerW = Math.max(104, floorSpan - (4 + ROOM_IN) * 2);
-    const deptRooms = businesses.map((b) => {
-      const list = allClaude.filter((s) => s.businessId === b.id && !execIds.has(s.id));
-      return buildIslandRoom(b.id, b.name, b.color || '#569cd6', 'biz', list, maxDeptInnerW, { wallS: 4, wallT: WALL_T, roomIn: ROOM_IN, glass: true });
-    });
-    const stray = allClaude.filter((s) => !execIds.has(s.id) && !bizIds.has(s.businessId));
-    if (stray.length) {
-      deptRooms.push(buildIslandRoom('__other', 'その他', '#8a8a8a', 'biz', stray, maxDeptInnerW, { wallS: 4, wallT: WALL_T, roomIn: ROOM_IN, glass: true }));
+    let deptRooms;
+    if (deptMode) deptRooms = buildOrgRooms(allClaude, execIds, businesses, bizIds, floorSpan, maxDeptInnerW);
+    else {
+      deptRooms = businesses.map((b) => {
+        const list = allClaude.filter((s) => s.businessId === b.id && !execIds.has(s.id));
+        return buildIslandRoom(b.id, b.name, b.color || '#569cd6', 'biz', list, maxDeptInnerW, { wallS: 4, wallT: WALL_T, roomIn: ROOM_IN, glass: true });
+      });
+      const stray = allClaude.filter((s) => !execIds.has(s.id) && !bizIds.has(s.businessId));
+      if (stray.length) {
+        deptRooms.push(buildIslandRoom('__other', 'その他', '#8a8a8a', 'biz', stray, maxDeptInnerW, { wallS: 4, wallT: WALL_T, roomIn: ROOM_IN, glass: true }));
+      }
     }
 
     // 部署を行に並べる（行ごとに高さをそろえ、行の下に横通路を置く）
@@ -972,6 +1097,8 @@
       corridors.push({ y: curY + rh, h: CORRIDOR_H });
       for (const r of row) {
         r.x = cx; r.y = curY; r.h = rh;
+        // 部門長の机は、高さをそろえたあとで、入口（下）のそばに寄せる
+        if (r.headIsl) r.headIsl.ry = Math.max(r.headIsl.ry, rh - (r.wallT + r.wallS + r.roomIn * 2) - r.headIsl.h);
         r.doorSide = 'bottom';
         r.doorX = r.x + Math.floor(r.w / 2);
         r.doorY = r.y + r.h;
@@ -990,6 +1117,7 @@
       meetRoom.w += maxRight - topRight;
       meetRoom.doorX = meetRoom.x + Math.floor(meetRoom.w * 0.5);
     }
+    meetRoom.seats = meetingSeats(meetRoom);   // 経営会議のあいだ、社長・秘書・部門長が座る椅子
     const halfMax = Math.max(130, Math.floor((floorSpan - CORRIDOR_V) / 2) - (WALL_S + ROOM_IN) * 2);
     const breakRoom = buildBreakRoom(sleptList, halfMax, true);
     const troubleRoom = buildTroubleRoom(crashedList, halfMax, true);
@@ -1075,7 +1203,7 @@
     const coffeeSpot = { x: pantryX + 12, y: pantryY + 20, room: breakRoom };
 
     return {
-      mode: 'floor', w: totalW, h: totalH, rooms, floorRect, corridors,
+      mode: 'floor', variant: deptMode ? 'dept' : 'floor', w: totalW, h: totalH, rooms, floorRect, corridors, meetRoom,
       spineLeftX, spineRightX,
       deskById: seats.deskById, breakSeatById: seats.breakSeatById, troubleSeatById: seats.troubleSeatById,
       breakRoom, troubleRoom, coffeeSpot,
@@ -1089,18 +1217,24 @@
       const fx = r.x + (r.wallS || WALL_S) + (r.roomIn || ROOM_IN);
       const fy = r.y + (r.wallT || WALL_T) + (r.roomIn || ROOM_IN);
       for (const isl of r.islands) {
-        if (!isl.sessions) continue;
+        if (!isl.sessions && !isl.slots) continue;
         isl.x = fx + isl.rx;
         isl.y = fy + isl.ry;
-        isl.sessions.forEach((s, idx) => {
+        // slots：部門の部屋の島（課長の席・部門長の席は、空でも机を置く）。ほかは、いまどおり人の数だけ
+        (isl.slots || isl.sessions.map((s) => ({ s }))).forEach((slot, idx) => {
           const col = idx % isl.cols;
           const row = Math.floor(idx / isl.cols);
           const dx = isl.x + ISL_PAD + (isl.offX || 0) + col * (DESK_W + DESK_GX);
           const dy = isl.y + ISL_HEAD + ISL_PAD + row * (DESK_H + DESK_GY);
+          const s = slot.s;
+          if (!s) {
+            r.decorDesks.push({ x: dx, y: dy, w: DESK_W, h: DESK_H, isExecDesk: !!slot.exec, label: slot.label || '' });
+            return;
+          }
           const desk = {
             id: s.id, x: dx, y: dy, w: DESK_W, h: DESK_H,
             seatX: dx + 15, seatY: dy + 8,
-            room: r, isExecDesk: r.kind === 'exec' && !isSecretary(s),
+            room: r, isExecDesk: (r.kind === 'exec' && !isSecretary(s)) || !!slot.exec,
           };
           r.desks.push(desk);
           deskById.set(s.id, desk);
@@ -1146,7 +1280,8 @@
   }
 
   function buildLayout() {
-    layout = getLayoutMode() === 'floor' ? buildFloorLayout() : buildRoomsLayout();
+    const m = getLayoutMode();
+    layout = m === 'rooms' ? buildRoomsLayout() : buildFloorLayout(m === 'dept');
     resizeCanvases();
   }
 
@@ -1318,8 +1453,25 @@
       const p = layout.troubleSeatById.get(s.id);
       return p ? { zone: 'trouble', x: p.x, y: p.y, room: p.room } : { zone: 'none', x: 0, y: 0, room: null };
     }
+    // 経営会議のあいだは、会議室の椅子へ（起きている人だけ。閉じたら、机へ歩いて戻る）
+    const ms = meetingSeatOf(s);
+    if (ms && isAtDeskState(st)) return { zone: 'meeting', x: ms.x, y: ms.y, room: ms.room };
     const d = layout.deskById.get(s.id);
     return d ? { zone: 'desk', x: d.seatX, y: d.seatY, room: d.room } : { zone: 'none', x: 0, y: 0, room: null };
+  }
+  const MEET_SHORT = { dev: '開発', qa: '品証', security: 'セキュ', marketing: 'マーケ' };
+  function meetShort(s) {
+    const o = orgOf(s);
+    if (!o) return s.name;
+    return o.role === 'president' ? '社長' : o.role === 'secretary' ? '秘書' : (MEET_SHORT[o.dept] || s.name);
+  }
+  // 会議に出ている人の椅子：社長 → 秘書 → 部門長（部門の順）の順に座る（会議室のある間取りだけ）
+  function meetingSeatOf(s) {
+    if (!layout || !layout.meetRoom || !Array.isArray(layout.meetRoom.seats) || !inMeeting(s)) return null;
+    const rank = (x) => { const o = orgOf(x); const r = o ? o.role : ''; return r === 'president' ? 0 : r === 'secretary' ? 1 : 2 + Math.max(0, OFFICE_ORG_DEPTS.findIndex((d) => o && d.key === o.dept)); };
+    const list = claudeSessions().filter((x) => inMeeting(x) && isAtDeskState(sessionState(x))).sort((a, b) => rank(a) - rank(b) || String(a.id).localeCompare(String(b.id)));
+    const i = list.findIndex((x) => x.id === s.id);
+    return i >= 0 ? layout.meetRoom.seats[i % layout.meetRoom.seats.length] : null;
   }
 
   function syncActors(now) {
@@ -1394,7 +1546,9 @@
     const fromDesk = fromS ? layout.deskById.get(fromS.id) : null;
     const fromSt = fromS ? sessionState(fromS) : 'stopped';
     const toSt = sessionState(toS);
-    const canWalk = !!(fromS && fromDesk && fromS.id !== toS.id && isAtDeskState(fromSt) && isAtDeskState(toSt));
+    // 会議に出ている人は、席を立たない（手紙にする）
+    const away = (id) => { const a = actors.get(id); return !!(a && a.zone === 'meeting'); };
+    const canWalk = !!(fromS && fromDesk && fromS.id !== toS.id && isAtDeskState(fromSt) && isAtDeskState(toSt) && !away(fromS.id) && !away(toS.id));
 
     if (canWalk) {
       if (isSessionBusyTalking(fromS.id)) return false; // 同じ送り主が歩き中なら待つ
@@ -1406,7 +1560,8 @@
       const toSpot = standSpotNear(toDesk);
       const goPath = buildCorridorPath(startPt, fromDesk.room, toSpot, toDesk.room);
       const backPath = buildCorridorPath(toSpot, toDesk.room, homePt, fromDesk.room);
-      const consult = (isSecretary(fromS) && isPresident(toS)) || (isPresident(fromS) && isSecretary(toS));
+      // 台帳の【指示】【報告】は、吹き出しを「#番号 題の頭」のまま出す（Hub が作った文）
+      const consult = !ev.order && ((isSecretary(fromS) && isPresident(toS)) || (isPresident(fromS) && isSecretary(toS)));
       activeTalks.push({
         kind: 'walk',
         fromId: fromS.id,
@@ -1454,7 +1609,8 @@
     const fromName = fromS ? fromS.name : 'だれか';
     const toName = toS ? toS.name : ev.to;
     const suffix = ev.preview ? `「${ev.preview}」` : '';
-    pushFeed(`${fromName} → ${toName}に連絡${suffix}`, 'talk', ev.at || Date.now());
+    const what = ev.order && ev.order.kind === 'instruct' ? '【指示】' : ev.order && ev.order.kind === 'report' ? '【報告】' : '連絡';
+    pushFeed(`${fromName} → ${toName}に${what}${suffix}`, 'talk', ev.at || Date.now());
     renderPanel();
 
     // 宛先の机が無い連絡（片付け済み等）は待ち行列に積まない
@@ -1655,7 +1811,12 @@
       [...byBiz.values(), otherBiz].map((x) => `${x.b.id}:${x.b.name}:${x.total}:${x.working}:${x.idle}:${x.asking}:${x.slept}:${x.stopped}:${x.crashed}`).join('|'),
     ].join('#');
     const cd = companyDecisions();
-    const fullKey = panelKey + `#co:${cd.pending}:${cd.plans}:${cd.unverified}:${cd.globalStop ? 1 : 0}:${cd.limitTotal}`;
+    // 組織（V10 ④）：部門長・課長・課員の数と、台帳・会議の数（ui:officeOrg）
+    const oc = { head: 0, chief: 0, member: 0 };
+    for (const s of live) { const o = orgOf(s); if (o && Object.hasOwn(oc, o.role)) oc[o.role]++; }
+    const os = orgSum || {};
+    const orgKey = `${oc.head}:${oc.chief}:${oc.member}:${os.openOrders || 0}:${os.stalledOrders || 0}:${os.asks || 0}:${os.meeting ? os.meeting.no : 0}`;
+    const fullKey = panelKey + `#co:${cd.pending}:${cd.plans}:${cd.unverified}:${cd.globalStop ? 1 : 0}:${cd.limitTotal}#org:${orgKey}`;
     if (!force && fullKey === lastPanelKey) return;
     lastPanelKey = fullKey;
 
@@ -1740,7 +1901,18 @@
         el('span', { textContent: `${coTotal} 件`, style: coTotal ? 'color:#e7c86a' : 'color:#7a8293' })),
       ...coLines,
       typeof openCompany === 'function' ? el('button', { className: 'off-ask-btn', style: 'margin-top:4px', textContent: '🏛 経営を開く', onclick: () => openCompany() }) : '');
-    panelEl.replaceChildren(secAll, secCo, secAsk, secFeed, secBiz);
+    const secOrg = el('section', { className: 'off-sec' },
+      el('div', { className: 'off-st' },
+        el('span', { textContent: '組織' }),
+        el('span', { textContent: os.meeting ? `● 経営会議 #${os.meeting.no} 中` : '会議なし', style: os.meeting ? 'color:#dcdcaa' : 'color:#7a8293' })),
+      el('div', { className: 'off-stats' },
+        statBox('部門長', oc.head, '#dce2ec'),
+        statBox('課長', oc.chief, '#dce2ec'),
+        statBox('課員', oc.member, '#dce2ec'),
+        statBox('開いた指示', os.openOrders || 0, '#4ec9b0'),
+        statBox('止まり', os.stalledOrders || 0, os.stalledOrders ? '#e0674d' : '#8d96a8'),
+        statBox('持ち主が決める', os.asks || 0, os.asks ? '#e7c86a' : '#8d96a8')));
+    panelEl.replaceChildren(secAll, secOrg, secCo, secAsk, secFeed, secBiz);
   }
 
   // ---- ドット絵の描画（小さい画面に描いてから拡大）
@@ -2159,7 +2331,7 @@
   }
 
   function presidentThinkingNow(s, pos, st) {
-    if (!isPresident(s) || st !== 'working' || !pos || pos.walking || pos.mode !== 'normal') return false;
+    if (!isPresident(s) || st !== 'working' || !pos || pos.walking || pos.mode !== 'normal' || pos.zone === 'meeting') return false;
     const phase = (Math.floor((tick + (hashId(s.id) % 30)) / 16)) % 3;
     return phase < 2; // ときどき出す（約 4 秒表示・2 秒休み）
   }
@@ -2175,8 +2347,8 @@
     } else if (pos.mode === 'talk') {
       spr = CHAR_DESK_IDLE;
       dy = (tick % 4 < 2) ? 0 : -1;
-    } else if (pos.mode === 'coffee') {
-      spr = CHAR_DESK_IDLE;
+    } else if (pos.mode === 'coffee' || pos.zone === 'meeting') {
+      spr = CHAR_DESK_IDLE;   // 給湯室・会議室の椅子では、打鍵しない
     } else if (st === 'working') {
       // D-2：社長は作業中、打鍵のかわりに考えている姿
       spr = isPresident(s) ? CHAR_THINK : (tick % 2 === 0 ? CHAR_TYPE_0 : CHAR_TYPE_1);
@@ -2216,6 +2388,31 @@
       g.fillRect(zx + 1, zy + 1, 1, 1);
       g.fillRect(zx, zy + 2, 3, 1);
     }
+  }
+
+  // 机の小さな札（canvas の文字だけ。長ければ「…」で切る）
+  function drawDeskTag(c, desk, text, kind, yDots) {
+    c.save();
+    c.font = '600 9px "Yu Gothic UI","Segoe UI",sans-serif';
+    const maxW = desk.w * SCALE - 6;
+    const shown = trimLabel(c, text, maxW - 6);
+    const tw = Math.min(maxW, Math.ceil(c.measureText(shown).width) + 6);
+    const x = Math.round((desk.x + desk.w / 2) * SCALE - tw / 2);
+    const y = Math.round(yDots * SCALE);
+    const pal = kind === 'stall' ? ['rgba(92, 30, 26, 0.94)', '#e0674d', '#ffd9d2']
+      : kind === 'meet' ? ['rgba(36, 50, 74, 0.94)', '#6b9ac4', '#dce8f6']
+        : ['rgba(20, 40, 36, 0.92)', '#3f8f7d', '#cdeee6'];
+    c.fillStyle = pal[0];
+    c.strokeStyle = pal[1];
+    c.lineWidth = 1;
+    roundRectPath(c, x + 0.5, y + 0.5, tw, 12, 3);
+    c.fill();
+    c.stroke();
+    c.fillStyle = pal[2];
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText(shown, x + 0.5 + tw / 2, y + 7);
+    c.restore();
   }
 
   function trimLabel(c, text, maxPx) {
@@ -2342,6 +2539,12 @@
         for (const isl of r.islands) {
           g.fillStyle = sk.islandBg;
           g.fillRect(isl.x, isl.y + ISL_HEAD - 1, isl.w, isl.h - ISL_HEAD + 1);
+          // 課の島（部門ごとの間取り）：担当の事業の色の帯
+          if (isl.color) {
+            g.fillStyle = isl.color;
+            g.fillRect(isl.x, isl.y, isl.w, 2);
+            g.fillRect(isl.x, isl.y + 2, 1, isl.h - 2);
+          }
         }
         for (const desk of r.desks) {
           const s = sessOf(desk.id);
@@ -2411,6 +2614,8 @@
         const cd = companyDecisions();
         const n = cd.pending + cd.plans + cd.unverified;
         if (n) roomTitle = `${r.title}（決裁 ${n}）`;
+      } else if (r.kind === 'meeting' && orgSum && orgSum.meeting) {
+        roomTitle = `${r.title}（経営会議 #${orgSum.meeting.no} 中）`;
       }
       ctx.fillText(trimLabel(ctx, roomTitle, titleMaxW), rx + 14, ry + (WALL_T * SCALE) / 2);
 
@@ -2438,6 +2643,11 @@
           ctx.fillStyle = hoverId === s.id ? sk.accent : st === 'stopped' ? sk.stoppedText : sk.nameText;
           ctx.textAlign = 'center';
           ctx.fillText(trimLabel(ctx, s.name, desk.w * SCALE - 6), cx, ny);
+          // 机の札（V10 ④）：いま受けている指示「#番号 題」（止まっていれば赤）。会議に出ているあいだは、空いた椅子に「会議中」
+          const pos = posMap.get(s.id);
+          const o = orderOf(s);
+          if (o && st !== 'asking') drawDeskTag(ctx, desk, `#${o.no} ${o.title}`, o.stall ? 'stall' : 'order', desk.y + 1);
+          if (pos && pos.zone === 'meeting') drawDeskTag(ctx, desk, '会議中', 'meet', desk.y + 11);
         }
         for (const dd of r.decorDesks || []) {
           ctx.font = '10px "Yu Gothic UI","Segoe UI",sans-serif';
@@ -2458,7 +2668,9 @@
       ctx.font = (hoverId === s.id ? '700 ' : '') + '10px "Yu Gothic UI","Segoe UI",sans-serif';
       ctx.fillStyle = hoverId === s.id ? sk.accent : sk.nameText;
       ctx.textAlign = 'center';
-      ctx.fillText(trimLabel(ctx, s.name, 74), cx, ny);
+      // 会議室の椅子は狭いので、短い役の名前（社長・秘書・開発…）。名前はツールチップで分かる
+      if (pos.zone === 'meeting') ctx.fillText(trimLabel(ctx, meetShort(s), 38), cx, ny);
+      else ctx.fillText(trimLabel(ctx, s.name, 74), cx, ny);
     }
 
     // 吹き出しの重なりを避けるための配置済み矩形一覧
@@ -2543,12 +2755,17 @@
     const doing = doingOf(s.id);
     const inbox = s.inbox || 0;
     const u = unitOf(s);
+    const og = orgOf(s);
+    const ord = orderOf(s);
     tip.replaceChildren(
       el('div', { className: 'off-tn' },
         el('span', { className: 'dot', style: `background:${toHex(...parseHex(b.color))}` }),
         el('span', { textContent: s.name })),
       el('div', { className: 'off-tm', textContent: `役割：${roleOf(s)}` }),
+      ...(og && og.label ? [el('div', { className: 'off-tm', textContent: `役：${og.label}` })] : []),
       ...(u ? [el('div', { className: 'off-tm', textContent: `課：${u.name}${u.shared ? '（全社で共有）' : ''}` })] : []),
+      ...(ord ? [el('div', { className: 'off-tm', style: ord.stall ? 'color:#f0a397' : '', textContent: `いまの指示：#${ord.no} ${ord.title}（${ord.stall ? `⚠ ${ord.stall}` : ord.stateLabel}）${ord.open > 1 ? `　ほかに ${ord.open - 1} 件` : ''}` })] : []),
+      ...(inMeeting(s) ? [el('div', { className: 'off-tm', style: 'color:#dcdcaa', textContent: `経営会議に出ています${orgSum && orgSum.meeting ? `（#${orgSum.meeting.no}）` : ''}` })] : []),
       el('div', { className: 'off-tm', textContent: `事業：${b.name}` }),
       el('div', { className: 'off-tm', textContent: `状態：${stateLabelJa(s, st)}` }),
       el('div', { className: 'off-tm', style: inbox ? 'color:#f0e2b6' : '', textContent: `預かっている連絡：${inbox} 件` }),
@@ -2601,12 +2818,18 @@
     const mySeq = ++officeSeq;
     officeBusy = true;
     try {
-      const list = await api('ui:office');
+      // ui:officeOrg は読むだけ（失敗しても、オフィスは止めない。前の値のまま）
+      const [list, orgR] = await Promise.all([api('ui:office'), window.hub.invoke('ui:officeOrg').catch(() => null)]);
       if (!isActive() || mySeq !== officeSeq || !Array.isArray(list)) return;
+      if (orgR && orgR.ok && orgR.value && typeof orgR.value === 'object') orgSum = orgR.value;
       const next = new Map();
       const units = new Map();
       for (const x of list) {
-        next.set(x.id, { asking: !!x.asking });
+        const og = x.org && typeof x.org === 'object' ? { role: String(x.org.role || ''), dept: String(x.org.dept || ''), label: String(x.org.label || '') } : null;
+        const od = x.order && typeof x.order === 'object' && Number(x.order.no) > 0
+          ? { no: Number(x.order.no), title: String(x.order.title || ''), stateLabel: String(x.order.stateLabel || ''), stall: x.order.stall ? String(x.order.stall) : '', open: Number(x.order.open) || 1 }
+          : null;
+        next.set(x.id, { asking: !!x.asking, org: og, order: od, meeting: !!x.meeting });
         const u = x.unit;
         if (u && typeof u.id === 'string' && u.id) units.set(x.id, { id: u.id, name: String(u.name || ''), shared: !!u.shared });
       }
