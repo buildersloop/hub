@@ -1,13 +1,13 @@
 [package]
 name = "buildersloop-hub"
-version = "9.1.0"
+version = "10.0.0"
 edition = "2021"
 license = "MIT"
 description = "BuildersLoop Hub (Rust)"
 publish = false
 
 [[bin]]
-name = "buildersloop-hub-v9"
+name = "buildersloop-hub-v10"
 path = "src/main.rs"
 
 [features]

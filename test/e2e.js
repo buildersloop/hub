@@ -58,6 +58,10 @@ const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-work-'));
 // `claude agents --json`（会話の状態）には、fakeBin の agents.json を返す（無ければ空の一覧）
 fs.writeFileSync(path.join(fakeBin, 'claude.cmd'), '@echo off\r\nif /i "%~1"=="agents" goto agents\r\necho FAKE-CLAUDE ' + 'x'.repeat(240) + '\r\npowershell -NoLogo -NoProfile\r\nexit /b\r\n:agents\r\nif exist "%~dp0agents.json" (type "%~dp0agents.json") else (echo [])\r\n');
 const HUMAN_SHELL = 'e2e00000-0000-4000-8000-000000000001';
+// V10 の全社の組織（Rust 版の V10 以降で確かめる）：全社の事業 orghq・社長・開発部長、事業 orgapp の課・課長・課員・片付けた課員
+// 役を付けるのは人の画面（IPC の org:*）だけで、通しの試験（MCP）からは付けられないので、人が付けたあとの hub.json を入れておく
+const ORG = { pres: 'e2e00000-0000-4000-8000-0000000000a1', head: 'e2e00000-0000-4000-8000-0000000000a2', chief: 'e2e00000-0000-4000-8000-0000000000a3', member: 'e2e00000-0000-4000-8000-0000000000a4', gone: 'e2e00000-0000-4000-8000-0000000000a5' };
+const orgSess = (id, biz, name, dept, extra = {}) => ({ id, businessId: biz, kind: 'claude', name, cwd: WORK, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now(), dept, deptBy: 'human', ...extra });
 
 // 試験用の事業（公開の初期設定は見本 1 件だけなので、試験は自前の事業を、先に入れておく）
 fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
@@ -67,10 +71,19 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     { id: 'alpha', name: '事業A', color: '#c586c0', cwd: WORK, links: [], presets: [], note: '' },
     { id: 'beta', name: '事業B', color: '#4ec9b0', cwd: WORK, links: [], presets: [], note: '' },
     { id: 'gamma', name: '事業C', color: '#dcdcaa', cwd: WORK, links: [], presets: [], note: '' },
+    { id: 'orghq', name: '本社', color: '#c586c0', cwd: WORK, links: [], presets: [], note: '' },
+    { id: 'orgapp', name: '組織の事業', color: '#9cdcfe', cwd: WORK, links: [], presets: [], note: '' },
   ],
+  orgHeads: { dev: ORG.head },
+  units: [{ id: 'u-e2e', businessId: 'orgapp', name: 'e2e開発課', scope: '画面', dept: 'dev', chief: ORG.chief }],
   // 人が画面で作ったシェル（MCP からは、作れない・入力できない）
-  sessions: [{ id: HUMAN_SHELL, businessId: 'gamma', kind: 'shell', name: '人のシェル', cwd: WORK, command: null, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now() }],
+  sessions: [{ id: HUMAN_SHELL, businessId: 'gamma', kind: 'shell', name: '人のシェル', cwd: WORK, command: null, args: [], role: '', note: '', archived: false, createdAt: Date.now(), lastActiveAt: Date.now() },
+    orgSess(ORG.pres, 'orghq', 'e2e社長', 'hq'), orgSess(ORG.head, 'orghq', 'e2e開発のまとめ', 'dev'),
+    orgSess(ORG.chief, 'orgapp', 'e2e一課のまとめ', 'dev', { unit: 'u-e2e' }), orgSess(ORG.member, 'orgapp', 'e2e課員', 'dev', { unit: 'u-e2e' }),
+    orgSess(ORG.gone, 'orgapp', 'e2e片付けた課員', 'dev', { unit: 'u-e2e', archived: true })],
 }));
+// 全社の事業の指定（V9 以降。前の版は、知らない設定として読み飛ばす）
+{ const f = path.join(ud, 'hub.json'); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.settings.hqBusiness = 'orghq'; fs.writeFileSync(f, JSON.stringify(j)); }
 
 (async () => {
   const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する
@@ -290,6 +303,28 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
   out = txt(await call('session_read', { id: sw.id }));
   check('待ちが終われば、送れる', !er.isError && /WAITOVER/.test(out), txt(er) + ' / ' + out.slice(-80));
   fs.unlinkSync(agentsFile);
+
+  // ---- V10：全社の組織（役は Hub が割り出し、whoami・directory に出る。役のある相手を、名乗り・未確認の AI は止められない）
+  const sver = (client.getServerVersion() || {}).version || '';
+  if (parseInt(sver, 10) >= 10) {
+    const me = JSON.parse(txt(await call('whoami', { id: ORG.chief })));
+    check('V10：whoami に役（課長）が出る', me.you.orgRole === 'chief' && me.you.orgRoleLabel === '開発部（e2e開発課）課長', JSON.stringify(me.you));
+    const dir = JSON.parse(txt(await call('directory', { all: true })));
+    const roleOf = (id) => (dir.find((x) => x.id === id) || {}).orgRole;
+    check('V10：directory に役（社長・部門長・課員）が出る', roleOf(ORG.pres) === 'president' && roleOf(ORG.head) === 'head' && roleOf(ORG.member) === 'member', [roleOf(ORG.pres), roleOf(ORG.head), roleOf(ORG.member)].join(','));
+    let or = await call('session_resume', { id: ORG.head });
+    check('V10：部門長を、名乗り・未確認の AI は再開できない', or.isError === true && /直属の上/.test(txt(or)), txt(or));
+    or = await call('session_stop', { id: ORG.chief });
+    check('V10：課長を、AI は止められない', or.isError === true && /人が画面/.test(txt(or)), txt(or));
+    or = await call('session_key', { id: ORG.head, key: 'ctrl-c', times: 2 });
+    check('V10：部門長に、AI から Ctrl+C を送れない', or.isError === true && /Ctrl\+C/.test(txt(or)), txt(or));
+    or = await call('session_adopt', { business: 'orgapp', claude_session_id: ORG.gone });
+    check('V10：片付けた課員を、AI は戻せない', or.isError === true && /戻せません/.test(txt(or)), txt(or));
+    or = await call('business_archive', { id: 'orgapp', archived: true });
+    check('V10：課のある事業を、AI は片付けられない', or.isError === true && /課・役のある人/.test(txt(or)), txt(or));
+  } else {
+    console.log(`SKIP V10 の全社の組織（サーバーの版：${sver}）`);
+  }
 
   // ---- 共同作業：宣言と競合・ボード
   const c1 = JSON.parse(txt(await call('work_claim', { owner: 'セッションA', areas: ['G:\\p\\src\\app.js'], summary: 'app.js を直す' })));

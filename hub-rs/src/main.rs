@@ -17,6 +17,7 @@ mod limits;
 mod manage;
 mod mcp;
 mod memory;
+mod org;
 mod platform;
 mod pty;
 mod store;
@@ -31,8 +32,8 @@ use crate::hub::Hub;
 use crate::ipc::UiInfo;
 
 /// 版の名前（データの置き場・MCP のポート・ウィンドウの題名に使う）
-const HUB_VERSION: &str = "V9";
-const VER_N: u32 = 9;
+const HUB_VERSION: &str = "V10";
+const VER_N: u32 = 10;
 
 pub static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -59,15 +60,20 @@ fn hub_write(state: tauri::State<'_, AppState>, id: String, data: String) -> boo
     state.hub.write_ordered(&id, data)
 }
 
+/// この版のデータの置き場の名前（%APPDATA% の下。V10 なら buildersloop-hub-v10）
+fn data_dir_name() -> String {
+    format!("buildersloop-hub-{}", HUB_VERSION.to_lowercase())
+}
+
 fn app_data() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| util::home_dir().join("AppData").join("Roaming"))
 }
 
 fn main() {
     let title = format!("BuildersLoop Hub {}", changelog::release_name(env!("CARGO_PKG_VERSION")));
-    // データの置き場：版ごと（buildersloop-hub-v9）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
+    // データの置き場：版ごと（buildersloop-hub-v10）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
     let custom = std::env::var_os("BL_HUB_USERDATA").map(PathBuf::from);
-    let data_dir = custom.clone().unwrap_or_else(|| app_data().join(format!("buildersloop-hub-{}", HUB_VERSION.to_lowercase())));
+    let data_dir = custom.clone().unwrap_or_else(|| app_data().join(data_dir_name()));
     // 同じデータを、2 つの Hub が同時に使わない（版が違う Hub は、同時に動かせる）。前の版のデータのコピーより先に取る。
     let lock_key = format!("{:x}", fxhash(&data_dir.to_string_lossy().to_lowercase()));
     if !platform::single_instance(&lock_key) {
@@ -264,4 +270,31 @@ fn fxhash(s: &str) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_data_dir_port_and_inherit_source() {
+        // 版の名前・データの置き場・MCP のポートは、組み立ての版（Cargo.toml）とそろえる（V10：buildersloop-hub-v10・17900）
+        assert_eq!(HUB_VERSION, "V10");
+        assert_eq!(format!("V{VER_N}"), HUB_VERSION);
+        assert_eq!(changelog::release_name(env!("CARGO_PKG_VERSION")), HUB_VERSION, "Cargo.toml の version と HUB_VERSION をそろえる");
+        assert_eq!(data_dir_name(), "buildersloop-hub-v10");
+        let mut d = store::Data::default();
+        store::apply_first_run(&mut d, VER_N, "V9");
+        assert_eq!(d.settings.mcp_port, 17900);
+        // 初回は、V9 のデータを引き継ぐ（より新しい版・同じ版のデータは使わない）
+        let dir = std::env::temp_dir().join(format!("blh-ver-{}", util::random_hex(4)));
+        for v in ["buildersloop-hub-v8", "buildersloop-hub-v9", "buildersloop-hub-v10", "buildersloop-hub-v11"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            std::fs::write(dir.join(v).join("hub.json"), "{}").unwrap();
+        }
+        let (f, from) = store::find_inherit_source(&dir, VER_N).unwrap();
+        assert_eq!(from, "V9");
+        assert!(f.parent().unwrap().ends_with("buildersloop-hub-v9"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

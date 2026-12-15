@@ -796,7 +796,8 @@ async function openChatLog() {
 // 形は、各事業の作業フォルダの company/（GOALS・BACKLOG・DECISIONS・APPROVALS・reports・STOP）。社長（Claude Code）が読み書きする。
 // 人（オーナー）の仕事（目標を書く・承認／却下・緊急停止・日報を読む・社長と秘書の起動）を、ここで行う。エージェント（MCP）からは、読むだけ。
 // AI が書いた文（やること・判断の記録・承認待ち・日報・計画の本文）は、Hub が見えない文字を ⟦?⟧ の印にして渡す。ここでは textContent でだけ出す。
-const DEPT_OPTS = [['', '（部門なし）'], ['lead', '社長'], ['hq', '全体・戦略部門'], ['secretary', '秘書'], ['dev', '開発部'], ['qa', '品質保証部'], ['security', 'セキュリティ部'], ['marketing', 'マーケティング部']];
+// V10：社長は全社で 1 人（全体・戦略の事業の hq）。前の版の「事業の社長」（lead）は役なし（新しくは付けない）
+const DEPT_OPTS = [['', '（部門なし）'], ['lead', '前の版の社長'], ['hq', '社長'], ['secretary', '秘書'], ['dev', '開発部'], ['qa', '品質保証部'], ['security', 'セキュリティ部'], ['marketing', 'マーケティング部']];
 const DEPT_ICON = { lead: '👔 ', hq: '★ ', secretary: '✎ ' };
 const HQ_ONLY_DEPTS = ['hq', 'secretary'];   // 全体・戦略の事業の中だけに置ける部門
 const INV_MARK = '⟦?⟧';
@@ -858,8 +859,8 @@ function unverifiedRow(bid, bname, x, showBiz) {
 const runText = (who) => (who ? `${who.name}（${who.status === 'running' ? '動作中' : '停止中'}）` : '');
 function leadBtn(b) {
   const stopped = !!(b.stopped || b.globalStop);
-  return el('button', { className: 'on', textContent: b.hq ? '▶ 全体・戦略部門を動かす' : '▶ 営業を開始', disabled: stopped, style: stopped ? 'opacity:.45;cursor:not-allowed' : '',
-    title: stopped ? '停止中です。停止を解いてから始めます' : (b.hq ? '全体・戦略部門' : '社長') + 'を起動（いなければ作る）して、Hub が書いた「始めてください」の指示を渡します。動いていれば、前に出すだけです。',
+  return el('button', { className: 'on', textContent: '▶ 社長を動かす', disabled: stopped, style: stopped ? 'opacity:.45;cursor:not-allowed' : '',
+    title: stopped ? '停止中です。停止を解いてから始めます' : '社長（全社で 1 人）を起動（いなければ作る）して、Hub が書いた「始めてください」の指示を渡します。動いていれば、前に出すだけです。',
     onclick: async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true; // 返事が来るまで、二度押しさせない
@@ -914,7 +915,7 @@ function globalStopBtn(on) {
 async function setHqFlow(id) {
   const g = await window.hub.invoke('company:get', id);
   const lead = g.ok && (g.value.departments || []).find((x) => x.dept === 'lead');
-  const leadTo = lead && confirm(`この事業には「社長」（${lead.name}）がいます。全体・戦略の事業には、社長ではなく「全体・戦略部門」を置きます。\n\nOK：${lead.name} を、全体・戦略部門に移す\nキャンセル：${lead.name} の部門を外す`) ? 'hq' : '';
+  const leadTo = lead && confirm(`この事業には「前の版の社長」（${lead.name}）がいます。全体・戦略の事業には、全社の社長（1 人）を置きます。\n\nOK：${lead.name} を、全社の社長にする\nキャンセル：${lead.name} の部門を外す`) ? 'hq' : '';
   const v = await coDo('company:setHq', [id, leadTo], '決めました', 'all');
   if (v && v.notice) alert(v.notice);
 }
@@ -951,21 +952,21 @@ async function openCompany(scope = coScope) {
 async function coAll(ov) {
   const live = ov.businesses;
   const hq = live.find((b) => b.hq);
-  const out = [el('p', { textContent: 'あなた（オーナー）の仕事は、目標を書く・承認する・日報を読む、の 3 つです。各事業の社長（Claude Code）は、作業フォルダの company/ のファイルを使って、部門（開発・品質保証・セキュリティ・マーケティング）に仕事を振ります。全体・戦略部門は、全事業を見て、方針を社長に伝えます。秘書は、あなた付きの補佐で、全事業の日報・承認待ちを読んで「まとめ」を作ります（承認・却下・停止はしません）。' }),
+  const out = [el('p', { textContent: 'あなた（オーナー）の仕事は、目標を書く・承認する・日報を読む、の 3 つです。V10 では、社長（Claude Code）は全社で 1 人で、全体・戦略に指定した事業にいます。社長は部門長（開発・品質保証・セキュリティ・マーケティング）に頼み、部門長は課長に、課長は課員に頼みます。秘書は、あなた付きの補佐で、全事業の日報・承認待ちを読んで「まとめ」を作ります（承認・却下・停止はしません）。' }),
     el('div', { className: 'cobox' + (ov.globalStop ? ' stop' : '') }, el('div', { className: 'corow' }, el('b', { textContent: ov.globalStop ? '⏸ 全体を停止しています' : '全体の緊急停止' }),
       el('span', { className: 'codim', textContent: 'すべての事業で、AI からのセッションの起動・入力・連絡を、Hub が断ります（人の画面の操作は、そのまま）。' }), el('span', { className: 'grow' }), globalStopBtn(ov.globalStop)))];
   if (!hq) {
     const sel = el('select', { style: 'width:auto' }, ...live.map((b) => el('option', { value: b.id, textContent: b.name })));
     out.push(el('div', { className: 'cobox warn' },
-      el('div', { textContent: '「全体・戦略」にする事業が、まだ決まっていません。全体の目標・日報・承認は、その事業の作業フォルダの company/ に置きます（ほかの事業と同じ形）。全体・戦略部門と秘書は、この事業に置きます。' }),
+      el('div', { textContent: '「全体・戦略」にする事業が、まだ決まっていません。全体の目標・日報・承認は、その事業の作業フォルダの company/ に置きます（ほかの事業と同じ形）。社長・秘書・部門長は、この事業に置きます。' }),
       el('div', { className: 'corow' }, sel, el('button', { className: 'on', textContent: '全体・戦略にする', onclick: () => { if (sel.value) setHqFlow(sel.value); } }), el('button', { textContent: '＋ 事業を追加', onclick: openBizEditorNew }))));
   } else {
     out.push(el('div', { className: 'cobox' + (ov.globalStop ? ' stop' : '') },
       el('div', { className: 'corow' }, el('b', { textContent: `★ 全体・戦略：${hq.name}` }),
-        el('span', { className: 'codim', textContent: '全体・戦略部門：' + (runText(hq.lead) || 'まだいません') + '　秘書：' + (runText(hq.secretary) || 'まだいません') }), el('span', { className: 'grow' }),
+        el('span', { className: 'codim', textContent: '社長：' + (runText(hq.lead) || 'まだいません') + '　秘書：' + (runText(hq.secretary) || 'まだいません') }), el('span', { className: 'grow' }),
         ...(hq.installed ? [leadBtn(hq), secretaryBtn(hq)] : [installBtn(hq)]),
         el('button', { textContent: '全体の目標・日報', onclick: () => openCompany(hq.id) }),
-        el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。全体・戦略部門・秘書の部門は外れます）')) coDo('company:setHq', [''], '外しました', 'all').then((v) => { if (v && v.notice) alert(v.notice); }); } })),
+        el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。社長・秘書の部門は外れ、部門長は役から外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。社長・秘書の部門は外れ、部門長は役から外れます）')) coDo('company:setHq', [''], '外しました', 'all').then((v) => { if (v && v.notice) alert(v.notice); }); } })),
       hq.goals ? el('pre', { className: 'copre', textContent: cutHead(hq.goals, 700) }) : el('div', { className: 'codim', textContent: '全体の目標（GOALS.md）が、まだありません。「全体の目標・日報」から書けます。' })));
   }
   const th = (t) => el('th', { textContent: t });
@@ -977,7 +978,8 @@ async function coAll(ov) {
           el('td', { className: b.pendingItems.length || b.unverifiedItems.length ? 'coattn' : '', textContent: (b.pendingItems.length || '') + (b.unverifiedItems.length ? ` ⚠${b.unverifiedItems.length}` : '') }),
           el('td', { textContent: b.latestReport ? b.latestReport.replace(/\.md$/, '') : '—' }),
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
-    el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}` : '—' })));
+    el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
+  out.push(await coOrg(ov));
   out.push(el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows));
   out.push(coLimits(ov));
   const pl = await window.hub.invoke('company:plans', null);
@@ -989,6 +991,124 @@ async function coAll(ov) {
   const gch = live.filter((b) => b.goalsVerified === false);
   if (gch.length) out.push(coH('⚠ 目標が、画面の外で変わった事業'), ...gch.map((b) => el('div', { className: 'coitem warn' }, el('div', { className: 'cotext', textContent: `${b.name}：GOALS.md が、最後に画面で保存した内容と違います。` }), el('div', { className: 'coacts' }, el('button', { textContent: '見る', onclick: () => openCompany(b.id) })))));
   return out;
+}
+// ---------------------------------------------------------------- 全社の組織（V10）：社長・秘書・部門長・課長・課員
+// 部門長・課長を付ける・外す・起動するのは、人の画面だけ（IPC：org:setHead・org:setChief・org:startRole・org:clearOldLead）。MCP は読むだけ（不変条件 16）。
+// 役は Hub が、そのつど割り出す（保存した値が合わなくなったら、役なし）。名前・課の名前は、textContent・value だけで差し込む。
+const ORG_DEPT_LABEL = { dev: '開発部', qa: '品質保証部', security: 'セキュリティ部', marketing: 'マーケティング部' };
+const GATE_LABEL = { qa: '品質保証', security: 'セキュリティ' };
+const gatesText = (g) => ((g || []).length ? g.map((k) => GATE_LABEL[k] || k).join(' → ') : 'なし');
+const personText = (p) => (p ? `${p.status === 'running' ? '●' : '○'} ${p.name}` : '');
+// 組織の操作を 1 つ行い、全体の画面の組織の節に戻る
+async function orgDo(ch, args, okMsg) {
+  coFocus = 'org';
+  const v = await coDo(ch, args, '', 'all');
+  if (!v) { coFocus = ''; return null; }
+  toast(v.message || okMsg);
+  return v;
+}
+function orgStartBtn(kind, key, label, stopped, why) {
+  return el('button', { className: 'on', textContent: '▶ 起動', disabled: !!(stopped || why), style: stopped || why ? 'opacity:.45;cursor:not-allowed' : '',
+    title: why || (stopped ? '停止中です。停止を解いてから起動します' : `${label}を起動します（いなければ作って、役を付けます。いれば続きから再開）。Hub が書いた「始める準備」の指示を渡します。仕事は、あなたが頼みます。`),
+    onclick: async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;   // 返事が来るまで、二度押しさせない
+      const r = await window.hub.invoke('org:startRole', kind, key);
+      btn.disabled = false;
+      if (!r.ok) return toast(r.error);
+      coFocus = 'org';
+      toast(r.value.action === 'running' ? `「${r.value.name}」は、もう動いています` : r.value.action === 'resumed' ? `「${r.value.name}」を再開しました` : `「${r.value.name}」を作って、${label}にして、起動しました`);
+      openCompany('all');
+    } });
+}
+async function coOrg(ov) {
+  const r = await window.hub.invoke('org:chart');
+  if (!r.ok) return el('div', { className: 'cobox warn', textContent: r.error });
+  const O = r.value;
+  const stopped = !!ov.globalStop;
+  const th = (t) => el('th', { textContent: t });
+  const td = (...k) => el('td', {}, ...k);
+  const dim = (t) => el('span', { className: 'codim', textContent: t });
+  const kids = [el('p', { textContent: '社長（全社で 1 人）→ 部門長（全社の事業に置く）→ 課長（課ごとに 1 人）→ 課員、の順に頼みます。役を付ける・外す・起動するのは、あなた（人）だけです（AI からは付けられません）。付けた役は、次の起動・再開から、自己紹介に入ります。いまの段階では、AI どうしの文は「仕事」としては受けず、相談・報告として読みます（上の役からの指示の記録〔台帳〕は、次の段階で入ります）。' })];
+  if (!O.hq) {
+    kids.push(el('div', { className: 'cobox warn', textContent: '先に、「全体・戦略」にする事業を決めてください。社長・秘書・部門長は、その事業に置きます。' }));
+  } else {
+    kids.push(el('div', { className: 'corow' }, el('b', { textContent: `社長：${personText(O.president) || 'まだいません'}` }), dim(`　秘書：${personText(O.secretary) || 'まだいません'}`), el('span', { className: 'grow' }), dim('（起動は、上の「▶ 社長を動かす」「▶ 秘書を起動」）')));
+    // 部門長
+    const cands = O.headCandidates || [];
+    const heads = (O.heads || []).map((h) => {
+      const cur = h.head ? h.head.id : '';
+      const sel = el('select', { style: 'width:auto' }, el('option', { value: '', textContent: '（いない）' }),
+        ...cands.map((p) => el('option', { value: p.id, textContent: `${p.name}（${p.orgRoleLabel || '部門なし'}）`, selected: p.id === cur })));
+      const set = el('button', { textContent: '決める', onclick: () => {
+        const v = sel.value;
+        if (v === cur) return toast('変わっていません');
+        const p = cands.find((x) => x.id === v);
+        if (!confirm(v ? `「${p ? p.name : v}」を${h.label}にします。部門は${ORG_DEPT_LABEL[h.dept]}になり、課からは外れます（次の起動・再開から、自己紹介に入ります）。よいですか？` : `${h.label}を外します（セッションは残ります）。よいですか？`)) { sel.value = cur; return; }
+        orgDo('org:setHead', [h.dept, v], v ? `${h.label}を決めました` : `${h.label}を外しました`);
+      } });
+      return el('tr', {}, td(el('b', { textContent: h.label })),
+        td(h.head ? el('span', { textContent: personText(h.head) }) : dim('いない'), ...(h.stale ? [el('span', { className: 'cowarn', textContent: ' ⚠ 付けた人が、いまは部門長として効いていません（片付けた・部門を変えた・全社の事業を移した）' })] : [])),
+        td(sel, set), td(orgStartBtn('head', h.dept, h.label, stopped)));
+    });
+    kids.push(el('div', { className: 'cosub', textContent: `部門長（全社の事業「${O.hqName}」の Claude Code から選びます。いなければ「▶ 起動」で作ります）` }),
+      el('table', { className: 'cotable' }, el('tr', {}, th('部門'), th('部門長'), th('付ける・外す'), th('')), ...heads));
+  }
+  // 課と課長
+  const units = O.units || [];
+  const unitRows = units.map((u) => {
+    const cc = u.chiefCandidates || [];
+    const cur = u.chief ? u.chief.id : '';
+    let chiefPick;
+    if (!u.dept) chiefPick = dim(`課の部門を決めると、課長を付けられます${u.deptCandidate ? `（候補：${ORG_DEPT_LABEL[u.deptCandidate]}）` : ''}`);
+    else {
+      const sel = el('select', { style: 'width:auto' }, el('option', { value: '', textContent: '（いない）' }),
+        ...cc.map((p) => el('option', { value: p.id, textContent: `${p.name}（${p.orgRoleLabel || '部門なし'}）`, selected: p.id === cur })));
+      const set = el('button', { textContent: '決める', onclick: () => {
+        const v = sel.value;
+        if (v === cur) return toast('変わっていません');
+        const p = cc.find((x) => x.id === v);
+        if (!confirm(v ? `「${p ? p.name : v}」を、課「${u.name}」の課長にします。課に入り、部門は${ORG_DEPT_LABEL[u.dept]}になります（次の起動・再開から、自己紹介に入ります）。よいですか？` : `課「${u.name}」の課長を外します（課員として課に残ります）。よいですか？`)) { sel.value = cur; return; }
+        orgDo('org:setChief', [u.id, v], v ? '課長を決めました' : '課長を外しました');
+      } });
+      chiefPick = el('span', {}, sel, set);
+    }
+    const edit = el('button', { textContent: '変える', title: '課の名前・担当範囲・部門・工程・既定の起動を変えます', onclick: async () => {
+      const g = await window.hub.invoke('company:get', u.business);
+      if (!g.ok) return toast(g.error);
+      const cu = (g.value.units || []).find((x) => x.id === u.id);
+      if (!cu) return toast('課が見つかりません');
+      openUnitEditor(g.value, cu);
+    } });
+    return el('tr', {}, td(el('b', { textContent: u.name }), el('div', { className: 'codim', textContent: u.businessName })),
+      td(u.dept ? el('span', { textContent: ORG_DEPT_LABEL[u.dept] || u.dept }) : el('span', { className: 'cowarn', textContent: '⚠ 決めていない' })),
+      td(u.chief ? el('div', { textContent: personText(u.chief) }) : '', chiefPick),
+      td(el('span', { textContent: gatesText(u.gates) + (u.gatesSet ? '' : '（既定）') })),
+      td(el('span', { textContent: `${(u.members || []).length} 人` })),
+      td(edit, orgStartBtn('chief', u.id, `課「${u.name}」の課長`, stopped, u.dept ? '' : '先に、課の部門を決めてください'),
+        ...(u.warn || []).map((w) => el('div', { className: 'cowarn', textContent: '⚠ ' + w }))));
+  });
+  kids.push(el('div', { className: 'cosub', textContent: '課と課長（課を作る・メンバーを入れるのは、各事業の「組織（課）」）' }),
+    unitRows.length ? el('table', { className: 'cotable' }, el('tr', {}, th('課'), th('部門'), th('課長'), th('工程'), th('課員'), th('')), ...unitRows)
+      : dim('課が、まだありません。各事業の画面の「組織（課）」で作れます。'));
+  // 前の版の社長（役なし）：課長にするか、役を外す
+  const olds = O.oldLeads || [];
+  if (olds.length) {
+    kids.push(el('div', { className: 'cosub', textContent: '前の版の「事業の社長」（V10 では役なし。AI からは起動されません）：課長にするか、役を外してください' }),
+      ...olds.map((p) => {
+        const us = units.filter((u) => u.business === p.business && u.dept && !u.chief);
+        const sel = el('select', { style: 'width:auto' }, ...us.map((u) => el('option', { value: u.id, textContent: `${u.name}（${ORG_DEPT_LABEL[u.dept]}）` })));
+        return el('div', { className: 'corow' }, el('span', { textContent: personText(p) }), dim(bizOf(p.business).name || p.business), el('span', { className: 'grow' }),
+          ...(us.length ? [sel, el('button', { textContent: '課長にする', onclick: () => {
+            const u = us.find((x) => x.id === sel.value);
+            if (u && confirm(`「${p.name}」を、課「${u.name}」の課長にします。部門は${ORG_DEPT_LABEL[u.dept]}になります。よいですか？`)) orgDo('org:setChief', [u.id, p.id], '課長にしました');
+          } })] : [dim('（課長のいない、部門を決めた課が、この事業にありません）')]),
+          el('button', { textContent: '役を外す', onclick: () => { if (confirm(`「${p.name}」の役（前の版の社長）を外して、部門なしにします。よいですか？`)) orgDo('org:clearOldLead', [p.id], '役を外しました'); } }));
+      }));
+  }
+  const sec = coSection(`全社の組織：部門長 ${(O.heads || []).filter((h) => h.head).length}／${(O.heads || []).length}・課 ${units.length}${olds.length ? `・⚠ 前の版の社長 ${olds.length}` : ''}`, true, ...kids);
+  sec.dataset.co = 'org';
+  return sec;
 }
 // AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。変えるのは、人の画面だけ（IPC：company:setLimits）。MCP は読むだけ。
 // 枠に達した事業では、AI からの起動・再開を Hub が断る（人の「▶」は止めない。超えて動いている事業には ⚠ を出す）。値は textContent・value だけで入れる。
@@ -1082,8 +1202,9 @@ async function coBiz(id) {
   if (c.error) return [el('div', { className: 'cobox warn', textContent: '読めません：' + c.error })];
   const out = [el('div', { className: 'cobox' + (c.stopped || c.globalStop ? ' stop' : '') },
     el('div', { className: 'corow' }, el('b', { textContent: (c.hq ? '★ 全体・戦略　' : '') + c.name }), el('code', { className: 'copath', textContent: c.dir, title: c.dir }), el('span', { className: 'grow' }),
-      ...(c.installed ? [leadBtn(c), ...(c.hq ? [secretaryBtn(c)] : [])] : [installBtn(c)]), stopBtn(c), el('button', { textContent: 'フォルダを開く', onclick: () => api('company:openDir', c.id) })),
-    el('div', { className: 'codim', textContent: (c.hq ? '全体・戦略部門' : '社長') + '：' + (runText(c.lead) || 'まだいません（「▶」で作ります）') + (c.hq ? '　秘書：' + (runText(c.secretary) || 'まだいません（「▶ 秘書を起動」で作ります）') : '') }),
+      ...(c.installed ? (c.hq ? [leadBtn(c), secretaryBtn(c)] : []) : [installBtn(c)]), stopBtn(c), el('button', { textContent: 'フォルダを開く', onclick: () => api('company:openDir', c.id) })),
+    el('div', { className: 'codim', textContent: c.hq ? '社長：' + (runText(c.lead) || 'まだいません（「▶」で作ります）') + '　秘書：' + (runText(c.secretary) || 'まだいません（「▶ 秘書を起動」で作ります）')
+      : 'この事業の仕事は、課（課長・課員）が受け持ちます（V10 では、事業ごとの社長はいません。社長は全社で 1 人）。' + (c.lead ? `前の版の社長「${runText(c.lead)}」は役なしです（「🏛 全体」の組織で、課長にするか、役を外してください）。` : '') }),
     c.globalStop ? el('div', { className: 'costop', textContent: '⏸ 全体が停止中です。AI からの起動・入力・連絡を、Hub が断っています。' }) : c.stopped ? el('div', { className: 'costop', textContent: '⏸ この事業は停止中です。AI からの起動・入力・連絡を、Hub が断っています。' }) : '')];
   const pl = await window.hub.invoke('company:plans', c.id);
   if (pl.ok && pl.value.length) out.push(coSection(`📝 計画の承認待ち（${pl.value.length}）`, true, ...pl.value.map((p) => planBox(p))));
@@ -1152,14 +1273,15 @@ async function coBiz(id) {
 function coDepts(c) {
   const rows = (c.departments || []).filter((x) => x.kind === 'claude').map((x) => {
     // 全体・戦略の事業：社長は置かない。ほかの事業：全体・戦略部門・秘書は置かない（いまの値は、そのまま出す）
-    const opts = DEPT_OPTS.filter(([v]) => v === x.dept || (c.hq ? v !== 'lead' : !HQ_ONLY_DEPTS.includes(v)));
+    // V10：前の版の社長（lead）は、新しくは付けない（いまの値は、そのまま出す）
+    const opts = DEPT_OPTS.filter(([v]) => v === x.dept || (v !== 'lead' && (c.hq || !HQ_ONLY_DEPTS.includes(v))));
     const sel = el('select', { style: 'width:auto' }, ...opts.map(([v, l]) => el('option', { value: v, textContent: l, selected: v === x.dept })));
     sel.onchange = () => coDo('session:dept', [x.id, sel.value], '部門を変えました（次の起動・再開から効きます）');
     return el('div', { className: 'corow' }, el('span', { className: 'dot ' + (x.status === 'running' ? 'st-running' : 'st-stopped') }), el('span', { style: 'flex:1', textContent: (DEPT_ICON[x.dept] || '') + x.name }),
       el('span', { className: 'codim', textContent: launchText(x.launch) }), el('button', { textContent: '⚙', title: '起動の設定（モデル・effort・mode）', onclick: () => openSessionLaunch(sessOf(x.id) || { id: x.id, name: x.name }) }), sel);
   });
   return coSection(`部門（この事業の Claude Code：${rows.length}）`, !rows.some((r) => r.querySelector('select').value),
-    el('p', { textContent: '部門を決めると、Hub が、そのセッションの自己紹介に、部門の決まり（社長の「1 サイクルの流れ」・開発部の報告の形・秘書のまとめの形 など）を入れます。次の起動・再開から効きます。社長は、部門に session_send で仕事を振ります。社長・全体・戦略部門・秘書は、人がここで決めます（AI からは付けられません）。' + (c.hq ? '秘書は、全体・戦略の事業にだけ置けます。' : '') }),
+    el('p', { textContent: '部門を決めると、Hub が、そのセッションの自己紹介に、部門の決まり（社長の「1 サイクルの流れ」・開発部の報告の形・秘書のまとめの形 など）と、役（部門長・課長・課員）を入れます。次の起動・再開から効きます。社長・秘書は、人がここで決めます（AI からは付けられません）。部門長・課長は、「🏛 全体」の組織で付けます。' + (c.hq ? '秘書は、全体・戦略の事業にだけ置けます。' : '') }),
     ...rows,
     el('div', { className: 'cosub', textContent: '部門ごとの既定（モデル・effort・mode）：社長が部門のセッションを作る・起こすと、この設定で起動します。セッションの ⚙ の設定が、これより優先します。AI（社長など）が部門を付けたセッションには、mode は plan だけが効きます（ほかの mode は、人が作った・人が部門を付けたセッションだけ）。' }),
     deptLaunchTable(c),
@@ -1190,14 +1312,18 @@ function unitCard(c, u, editable) {
     const m = v.members || 0;   // 実際に課なしに戻った人数（Hub が返す）
     toast(`課「${u.name}」を消しました${m ? `（${m} 人は、課なしに戻りました）` : ''}`);
   };
+  const chief = u.chief ? members.find((m) => m.id === u.chief) : null;
   return el('div', { className: 'cobox counit' + (u.shared ? ' shared' : '') },
     el('div', { className: 'corow' }, el('b', { textContent: u.name }),
-      u.shared ? el('span', { className: 'cotag coshared', textContent: '全社' }) : '',
+      u.shared ? el('span', { className: 'cotag coshared', textContent: '全社（前の版）' }) : '',
       !editable ? el('span', { className: 'codim', textContent: `（全体・戦略の事業「${bizOf(u.business).name}」に置いた課）` }) : '',
       el('span', { className: 'grow' }),
       ...(editable ? [el('button', { textContent: '変える', onclick: () => openUnitEditor(c, u) }), el('button', { textContent: '消す', onclick: del })] : [])),
     line('担当範囲', el('span', { textContent: u.scope || '決めていない' })),
-    line('通す先', el('span', { textContent: checks.length ? checks.join(' → ') : '決めていない（社長は、いつもの決まりのとおり、品質保証部などに確かめさせます）' })),
+    line('部門', u.dept ? el('span', { textContent: u.deptLabel || u.dept }) : el('span', { className: 'cowarn', textContent: '⚠ 決めていない（決めるまで、課の人は「部門のみ」で、課長を付けられません）' })),
+    line('課長', el('span', { textContent: chief ? chief.name : 'いない（「🏛 全体」の組織で付けます）' })),
+    line('通す工程', el('span', { textContent: gatesText(u.gates) })),
+    ...(checks.length ? [line('前の版の通す先', el('span', { className: 'codim', textContent: checks.join(' → ') + '（V10 では使いません。残してあります）' }))] : []),
     line('メンバー', ...(members.length
       ? members.map((m) => el('span', { className: 'counitm' }, el('span', { className: 'dot ' + (m.status === 'running' ? 'st-running' : 'st-stopped') }), el('span', { textContent: `${m.name}（${m.deptLabel || '部門なし'}）` })))
       : [el('span', { className: 'codim', textContent: editable ? 'まだいません（下の「メンバー」で入れます）' : 'まだいません' })])),
@@ -1227,65 +1353,40 @@ function coUnits(c) {
       el('span', { style: 'flex:1', textContent: (DEPT_ICON[x.dept] || '') + x.name }), el('span', { className: 'codim', textContent: x.deptLabel || '部門なし' }), pick);
   });
   const sec = coSection(`組織（課）：${own.length ? `${own.length} 課` : 'なし'}${fromHq.length ? `・全社の課 ${fromHq.length}` : ''}`, units.length > 0 || coFocus === 'units',
-    el('p', { textContent: '部門の下に「課」を置けます（任意）。課ごとに、担当範囲と、完了の前に通す先（確かめる課の順）を決めて、開発部・品質保証部・セキュリティ部・マーケティング部のセッションを入れます。1 つの課に部門の違う人を入れて、課の中で確かめることもできます。社長は、担当範囲が合う課に仕事を振り、通す先の順に確かめさせてから完了にします。課を置かなければ、これまでどおり部門だけで動きます。' + (c.hq ? '全体・戦略の事業には、ほかの事業の仕事も受ける「全社で共有の課」を置けます。' : '') }),
+    el('p', { textContent: '部門の下に「課」を置けます（任意）。課ごとに、部門・担当範囲・通す工程（品質保証・セキュリティ）を決めて、同じ部門のセッションを入れます（課の部門と違う人は、「部門のみ」として扱います）。課長は「🏛 全体」の組織で付けます。前の版の「通す先」「全社で共有」は、V10 では使いません（消さずに残してあります）。' }),
     el('div', { className: 'codim', textContent: UNIT_NOTE }),
     ...own.map((u) => unitCard(c, u, true)),
     el('div', { className: 'corow' }, el('button', { className: 'on', textContent: '＋ 課を作る', onclick: () => openUnitEditor(c, null) })),
-    ...(fromHq.length ? [el('div', { className: 'cosub', textContent: `全社で共有の課（この事業の仕事も受けます。ここでは読むだけ。変えるのは、全体・戦略の事業「${bizOf(fromHq[0].business).name}」で）` }), ...fromHq.map((u) => unitCard(c, u, false))] : []),
+    ...(fromHq.length ? [el('div', { className: 'cosub', textContent: `前の版で「全社で共有」にした課（V10 では、共有の決まりは使いません。ここでは読むだけ。変えるのは、全体・戦略の事業「${bizOf(fromHq[0].business).name}」で）` }), ...fromHq.map((u) => unitCard(c, u, false))] : []),
     el('div', { className: 'cosub', textContent: `メンバー（この事業の Claude Code：${rows.length}）：課を選ぶと、その課に入ります` }),
     ...(rows.length ? rows : [el('div', { className: 'codim', textContent: 'この事業には、Claude Code のセッションがありません。' })]));
   sec.dataset.co = 'units';
   return sec;
 }
 // 課を作る・変える（c：company:get の中身、u：変える課。作るときは null）
+// V10：部門・通す工程・課の既定の起動（モデル・effort。mode は持たない）を決める。前の版の「通す先」「全社で共有」は送らない（Hub が今の値を残す）
 function openUnitEditor(c, u) {
-  const vis = (c.units || []).filter((x) => !u || x.id !== u.id);   // 通す先に選べる課（この事業から見える課。自分は「課の中」）
   const name = el('input', { value: u ? u.name : '', maxLength: 40, placeholder: '例：開発1課' });
   const scope = el('input', { value: u ? u.scope : '', maxLength: 200, placeholder: '例：画面（ui/）と設定の変更' });
-  const checks = u ? (u.checks || []).map((x) => (x.inside ? 'self' : x.id)) : [];   // 'self'＝課の中で確かめる
-  const labelOf = (id) => {
-    if (id === 'self') return '課の中で確かめる（この課の品質保証部のメンバー）';
-    const v = vis.find((x) => x.id === id);
-    return v ? v.name + (v.shared ? '（全社）' : '') : id;
-  };
-  const list = el('div', { className: 'counitchecks' });
-  const add = el('select', { style: 'width:auto' });
-  const addBtn = el('button', { textContent: '＋ 足す', onclick: () => { if (add.value && !checks.includes(add.value)) { checks.push(add.value); renderChecks(); } } });
-  const move = (i, d) => { const j = i + d; if (j < 0 || j >= checks.length) return; [checks[i], checks[j]] = [checks[j], checks[i]]; renderChecks(); };
-  function renderChecks() {
-    list.replaceChildren(...(checks.length
-      ? checks.map((id, i) => el('div', { className: 'corow counitck' },
-        el('span', { className: 'codim', textContent: `${i + 1}.` }), el('span', { style: 'flex:1', textContent: labelOf(id) }),
-        el('button', { textContent: '↑', title: '前へ', disabled: i === 0, onclick: () => move(i, -1) }),
-        el('button', { textContent: '↓', title: '後へ', disabled: i === checks.length - 1, onclick: () => move(i, 1) }),
-        el('button', { textContent: '外す', onclick: () => { checks.splice(i, 1); renderChecks(); } })))
-      : [el('div', { className: 'codim', textContent: '決めていません（社長は、いつもの決まりのとおり、品質保証部などに確かめさせます）。' })]));
-    const opts = [['self', '課の中で確かめる'], ...vis.map((x) => [x.id, x.name + (x.shared ? '（全社）' : '')])].filter(([v]) => !checks.includes(v));
-    add.replaceChildren(...opts.map(([v, l]) => el('option', { value: v, textContent: l })));
-    add.disabled = addBtn.disabled = !opts.length;
-  }
-  renderChecks();
-  // 全社で共有（全体・戦略の事業だけ）と、受け持つ事業（選ばなければ、全事業）
-  let shared = null, serves = [], goneNote = '';
-  if (c.hq) {
-    shared = el('input', { type: 'checkbox', checked: !!(u && u.shared) });
-    serves = S.businesses.filter((b) => !b.archived && b.id !== c.id).map((b) => ({ id: b.id, name: b.name, cb: el('input', { type: 'checkbox', checked: !!(u && (u.serves || []).includes(b.id)) }) }));
-    // 受け持つ事業のうち、片付けた事業は選べない（出さない）。どれも選ばずに保存すると「全事業」に広がるので、知らせる
-    const gone = u ? (u.serves || []).filter((id) => !serves.some((x) => x.id === id)) : [];
-    if (gone.length) goneNote = el('p', { className: 'codim', textContent: `受け持つ事業のうち、片付けた事業（${gone.map((id) => bizOf(id).name || id).join('・')}）は、ここに出ません。ほかを選ばずに保存すると、「全事業」を受け持つ課になります。` });
-    const syncServes = () => serves.forEach((x) => { x.cb.disabled = !shared.checked; });
-    shared.onchange = syncServes;
-    syncServes();
-  }
+  const dept = el('select', { style: 'width:auto' }, el('option', { value: '', textContent: '（決めていない）' }),
+    ...UNIT_DEPTS.map((k) => el('option', { value: k, textContent: ORG_DEPT_LABEL[k], selected: !!(u && u.dept === k) })));
+  // 通す工程：既定（開発の課は品質保証）か、選ぶ
+  const gDef = el('input', { type: 'checkbox', checked: !(u && u.gatesSet) });
+  const gBox = Object.fromEntries(['qa', 'security'].map((k) => [k, el('input', { type: 'checkbox', checked: !!(u && u.gatesSet && (u.gates || []).includes(k)) })]));
+  const syncGates = () => Object.values(gBox).forEach((x) => { x.disabled = gDef.checked; });
+  gDef.onchange = syncGates;
+  syncGates();
+  const L = (u && u.launch) || {};
+  const mk = (opts, v) => el('select', { style: 'width:auto' }, ...opts.map(([k, l]) => el('option', { value: k, textContent: l, selected: k === (v || '') })),
+    ...(v && !opts.some(([k]) => k === v) ? [el('option', { value: v, textContent: v, selected: true })] : []));
+  const model = mk(MODEL_OPTS, L.model), effort = mk(EFFORT_OPTS, L.effort);
+  const old = u ? [...((u.checks || []).length ? [`通す先：${u.checks.map((x) => (x.inside ? '課の中' : x.name)).join(' → ')}`] : []), ...(u.shared ? [`全社で共有（受け持つ事業：${unitServesText(u)}）`] : [])] : [];
   const save = async () => {
     if (!name.value.trim()) return toast('課の名前を書いてください');
-    const o = { name: name.value, scope: scope.value, checks: checks.slice() };
-    // 全社で共有・受け持つ事業は、全体・戦略の事業のときだけ送る（ほかでは省いて、今の値を残す。全体・戦略の指定を移したあとに、名前を変えただけで共有の印を消さない）
-    if (c.hq) {
-      const on = !!(shared && shared.checked);
-      o.shared = on;
-      o.serves = on ? serves.filter((x) => x.cb.checked).map((x) => x.id) : [];
-    }
+    if (u && u.chief && u.dept !== dept.value && !confirm('課の部門を変えると、いまの課長は外れます（課員として残ります）。よいですか？')) return;
+    const o = { name: name.value, scope: scope.value, dept: dept.value,
+      gates: gDef.checked ? 'default' : Object.keys(gBox).filter((k) => gBox[k].checked),
+      launch: { model: model.value, effort: effort.value } };
     if (u) o.id = u.id;
     coFocus = 'units';
     saveBtn.disabled = true;   // 二重に押させない（返事が来るまで）
@@ -1296,14 +1397,14 @@ function openUnitEditor(c, u) {
   modal([el('h3', { textContent: `${u ? '課を変える' : '課を作る'}：${c.name}` }),
     el('label', { textContent: '名前（1 行・40 文字まで）' }), name,
     el('label', { textContent: '担当範囲（1 行・200 文字まで）：この課に振る仕事' }), scope,
-    el('label', { textContent: '通す先（完了の前に確かめる課。上から順に）' }), list,
-    el('div', { className: 'corow' }, add, addBtn),
-    ...(c.hq ? [el('label', { className: 'cocheck' }, shared, '全社で共有の課にする（ほかの事業の社長からも、仕事を受ける）'),
-      el('div', { className: 'cosub', textContent: '受け持つ事業（選ばなければ、全事業）' }),
-      el('div', { className: 'counitserves' }, ...(serves.length ? serves.map((x) => el('label', { className: 'cocheck' }, x.cb, x.name)) : [el('span', { className: 'codim', textContent: '（ほかの事業がありません）' })])),
-      goneNote,
-      el('p', { textContent: '共有をやめる・受け持つ事業を減らすと、見えなくなった事業の課の「通す先」から、この課を外します。' })] : []),
-    el('p', { textContent: UNIT_NOTE + 'メンバーの出し入れは、経営の画面の「組織（課）」で行います。' }),
+    el('label', { textContent: '部門（課の人は、この部門のセッション。決めるまで、課長を付けられません）' }), dept,
+    el('label', { textContent: '通す工程（完了の前に確かめる部門）' }),
+    el('div', { className: 'corow' }, el('label', { className: 'cocheck' }, gDef, '既定（開発の課は品質保証・ほかは、なし）'),
+      ...Object.keys(gBox).map((k) => el('label', { className: 'cocheck' }, gBox[k], GATE_LABEL[k]))),
+    el('label', { textContent: '課の既定の起動（課長が課員を作る・起こすときに使う。mode は、ここでは決めません）' }),
+    el('div', { className: 'corow' }, el('span', { className: 'codim', textContent: 'モデル' }), model, el('span', { className: 'codim', textContent: 'effort' }), effort),
+    ...(old.length ? [el('div', { className: 'codim', textContent: `前の版の設定（V10 では使いません。保存しても、消さずに残します）：${old.join('／')}` })] : []),
+    el('p', { textContent: UNIT_NOTE + 'メンバーの出し入れは、経営の画面の「組織（課）」、課長は「🏛 全体」の組織で行います。' }),
     el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: () => { coFocus = 'units'; openCompany(c.id); } }), saveBtn)]);
   name.focus();
 }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Buildersloop-hub-v9",
-  "version": "9.1.0",
-  "identifier": "com.buildersloop.hub.v9",
+  "productName": "Buildersloop-hub-v10",
+  "version": "10.0.0",
+  "identifier": "com.buildersloop.hub.v10",
   "build": { "frontendDist": "ui" },
   "app": {
     "withGlobalTauri": true,

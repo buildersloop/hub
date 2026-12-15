@@ -551,6 +551,13 @@ impl Hub {
                     res.push(json!({ "name": it_name, "action": "飛ばした（シェル・コマンドのセッションは、人が画面で再開する）", "id": ex.id }));
                     continue;
                 }
+                // V10：役のある相手は、直属の上（確かめた呼び出し元）だけが起こせる（session_resume と同じ決まり）
+                if by == By::Agent {
+                    if let Err(e) = self.org_assert_agent_may_start(&ex, from, from_verified) {
+                        res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id }));
+                        continue;
+                    }
+                }
                 // AI の枠（#62）：枠に達していれば、飛ばす（起動の直前に、start_session でも数え直す）
                 if by == By::Agent {
                     if let Some(why) = self.agent_limit_reason(&ex.id, &ex.business_id) {
@@ -559,7 +566,7 @@ impl Hub {
                     }
                 }
                 // 上で確かめたあとに、別の起動が入って枠に達したときは、その項目だけ飛ばす（プロファイル全体をエラーにしない）
-                match self.start_session(&ex.id, if by == By::Agent { By::Agent } else { By::Human }) {
+                match self.start_session_as(&ex.id, if by == By::Agent { By::Agent } else { By::Human }, from, from_verified) {
                     Ok(_) => res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id })),
                     Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id })),
                     Err(e) => return Err(e),
@@ -715,6 +722,8 @@ impl Hub {
                 if ex.archived && (crate::company::is_human_dept(&ex.dept) || crate::company::is_human_dept(self.dept_of(&ex))) {
                     bail!("片付けた社長・全体・戦略部門・秘書のセッションは、エージェントからは戻せません。人が画面で行ってください");
                 }
+                // V10：片付けた部門長・課長・課員も、AI からは戻さない（部門長の指定・課長の印が残っているので、戻すと役が効く）
+                self.org_assert_agent_may_unarchive(&ex)?;
             }
             let conflict_note = {
                 let mut d = self.store.data.lock();
