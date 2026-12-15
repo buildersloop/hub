@@ -236,7 +236,7 @@ fn cancel_descendants(d: &mut Data, id: u64, who: &str, why: &str) -> usize {
     n
 }
 /// 預かった文の 1 行目にある、Hub が付けた【指示：台帳 #N の番号（AI の本文の【】は［］に置き換えてあるので、1 行目の【指示：は Hub だけが書ける）
-pub(crate) fn held_order_id(text: &str) -> Option<u64> {
+fn held_order_id(text: &str) -> Option<u64> {
     let first = text.lines().next()?;
     if !first.starts_with("【送信元：") {
         return None;
@@ -529,6 +529,7 @@ impl Hub {
                 extra,
                 new_id: Some(new_id.clone()),
                 order_tag,
+                order_no: committed.as_ref().map(|o| o.id),
                 start: Some(true),
                 ..Default::default()
             },
@@ -881,6 +882,10 @@ impl Hub {
                         }
                         if p.kind == "child" {
                             bail!("親の指示 #{} は、部門長が受ける指示ではありません", p.id);
+                        }
+                        // 人が部門長を別の部門に付け替えたとき：前の部門の部門長として受けた指示の下には、出さない（親は、いまの役で受けたものだけ）
+                        if p.to_key != role_key(&rf) {
+                            bail!("親の指示 #{} は、いまの役（{}）で受けた指示ではありません。前の役で受けた指示の下には、出せません", p.id, if lf.is_empty() { "役なし".to_string() } else { lf.clone() });
                         }
                         if r.gate != *k || (p.kind == "handoff" && p.gate != r.gate) {
                             bail!("根の指示 #{} のいまの工程は「{}」です。あなたの工程（{}）ではないので、子の指示は出せません", r.id, gate_label(&r.gate), gate_label(k));
@@ -1546,15 +1551,35 @@ impl Hub {
         self.org_archive_closed(now);
     }
 
-    /// 閉じて 30 日を過ぎたもの・閉じたものが 1000 件を超えた分（古いものから）を、hub.json から org/orders-YYYY-MM.jsonl へ移す
-    /// （書けなければ、移さずに残す）
+    /// 閉じて 30 日を過ぎたものと、閉じたものが 1000 件を超えた分を、hub.json から org/orders-YYYY-MM.jsonl へ移す（書けなければ、移さずに残す）。
+    /// 件数で移すのは、根ごと閉じた木（同じ根の指示が、すべて閉じたもの）だけで、古い木から、木ごと移す（開いている根の下の、閉じた子は移さない）
     pub(crate) fn org_archive_closed(&self, now: i64) {
         let old: Vec<Order> = {
             let d = self.store.data.lock();
             let age = |o: &Order| o.updated_at.max(o.created_at);
-            let mut closed: Vec<&Order> = d.orders.iter().filter(|o| !is_open(o)).collect();
-            closed.sort_by_key(|o| std::cmp::Reverse((age(o), o.id)));
-            closed.into_iter().enumerate().filter(|(i, o)| *i >= KEEP_CLOSED_MAX || now - age(o) > KEEP_CLOSED_MS).map(|(_, o)| o.clone()).collect()
+            let mut pick: HashSet<u64> = d.orders.iter().filter(|o| !is_open(o) && now - age(o) > KEEP_CLOSED_MS).map(|o| o.id).collect();
+            let closed_n = d.orders.iter().filter(|o| !is_open(o) && !pick.contains(&o.id)).count();
+            if closed_n > KEEP_CLOSED_MAX {
+                // 根ごとの木：（いちばん新しい時刻、番号、すべて閉じているか）
+                let mut trees: HashMap<u64, (i64, Vec<u64>, bool)> = HashMap::new();
+                for o in &d.orders {
+                    let e = trees.entry(o.root).or_insert((0, Vec::new(), true));
+                    e.0 = e.0.max(age(o));
+                    e.1.push(o.id);
+                    e.2 &= !is_open(o);
+                }
+                let mut closed_trees: Vec<(i64, u64, Vec<u64>)> = trees.into_iter().filter(|(_, v)| v.2).map(|(r, v)| (v.0, r, v.1)).collect();
+                closed_trees.sort_by_key(|(at, r, _)| (*at, *r));
+                let mut over = closed_n - KEEP_CLOSED_MAX;
+                for (_, _, ids) in closed_trees {
+                    if over == 0 {
+                        break;
+                    }
+                    over = over.saturating_sub(ids.iter().filter(|i| !pick.contains(i)).count());
+                    pick.extend(ids);
+                }
+            }
+            d.orders.iter().filter(|o| pick.contains(&o.id)).cloned().collect()
         };
         if old.is_empty() {
             return;
@@ -2438,6 +2463,43 @@ mod tests {
         assert_eq!(ro.gates, vec!["dev", "qa"]);
         assert!(ro.history.iter().any(|e| e.what == "memo" && e.note.contains("送っているあいだのメモ")), "ほかの人のメモは残る");
         assert!(hub.store.data.lock().orders.iter().all(|x| x.id != o.id));
+        // 送っているあいだに、根の段階が変わり、足した工程がいまの工程になった：段階は消さず、いまの工程は戻さない
+        let before = order(&hub, r);
+        let (o3, added3) = hub.order_instruct_commit(&t.dev_head, &sc, &sp, "三課へ", "", "").unwrap();
+        assert_eq!(added3, vec!["security".to_string()]);
+        {
+            let mut dd = hub.store.data.lock();
+            let x = dd.orders.iter_mut().find(|x| x.id == r).unwrap();
+            x.state = "returned".into();
+            x.returns += 1;
+            x.gate = "security".into();
+        }
+        hub.order_rollback(o3.id, &added3);
+        let ro = order(&hub, r);
+        assert_eq!((ro.state.as_str(), ro.returns, ro.gate.as_str()), ("returned", before.returns + 1, "security"), "段階は消さない");
+        assert_eq!(ro.gates, vec!["dev", "qa", "security"], "いまの工程は戻さない");
+        {
+            // この先の試験のため、元に戻す
+            let mut dd = hub.store.data.lock();
+            let x = dd.orders.iter_mut().find(|x| x.id == r).unwrap();
+            x.state = before.state.clone();
+            x.returns = before.returns;
+            x.gate = before.gate.clone();
+            x.gates = before.gates.clone();
+        }
+        // 書き込みに失敗した（動いているのに書き込めない）：送れなかったことにして、台帳を戻す（「記録しました」と答えない）
+        let count = hub.store.data.lock().orders.len();
+        hub.ptys.mock.lock().as_mut().unwrap().fail_writes = true;
+        let e = err(&send(&hub, &t.dev_head, &sc, "", json!({ "act": "instruct", "parent": r, "title": "書けない" })));
+        assert!(e.contains("書き込めませんでした") && e.contains("台帳の記録は戻しました"), "{e}");
+        assert_eq!(hub.store.data.lock().orders.len(), count);
+        assert_eq!(order(&hub, r).gates, vec!["dev", "qa"], "足した工程も戻す");
+        let e = err(&send(&hub, &t.chief, &t.dev_head, "", json!({ "act": "report", "ref": c, "result": "partial" })));
+        assert!(e.contains("書き込めませんでした"), "{e}");
+        assert_eq!(order(&hub, c).state, "started");
+        let e = err(&send(&hub, &t.chief, &t.dev_head, "x", json!({ "act": "about", "ref": c })));
+        assert!(e.contains("書き込めませんでした"), "{e}");
+        hub.ptys.mock.lock().as_mut().unwrap().fail_writes = false;
         // ほかの子の課が使う工程・いまの工程は、戻さない
         ok(&send(&hub, &t.dev_head, &sc, "", json!({ "act": "instruct", "parent": r, "title": "三課へ（本当）" })));
         let (o2, _) = {
@@ -2536,26 +2598,41 @@ mod tests {
         assert_eq!(ro.history.len(), HISTORY_MAX);
         assert_eq!(ro.history[0].what, "instruct");
         assert!(ro.history.last().unwrap().note.contains("メモ 59"));
-        // 閉じたもの：30 日を過ぎたものと、1000 件を超えた古い分を、jsonl へ移す（開いたものは移さない）
+        // 閉じたもの：30 日を過ぎたものと、1000 件を超えた古い分を、jsonl へ移す（開いたものは移さない）。
+        // 件数で移すのは、根ごと閉じた木だけ（古い木から、木ごと）。開いている根の下の、閉じた子は移さない
         let now = now_ms();
         {
             let mut dd = hub.store.data.lock();
             dd.orders.clear();
-            dd.orders.push(Order { id: 1, kind: "root".into(), root: 1, state: "done".into(), created_at: now - KEEP_CLOSED_MS - 1000, updated_at: now - KEEP_CLOSED_MS - 1000, ..Default::default() });
-            dd.orders.push(Order { id: 2, kind: "root".into(), root: 2, state: "started".into(), created_at: now - KEEP_CLOSED_MS - 1000, updated_at: now - KEEP_CLOSED_MS - 1000, ..Default::default() });
+            let mk_o = |id: u64, root: u64, kind: &str, state: &str, at: i64| Order { id, kind: kind.into(), root, parent: if root == id { 0 } else { root }, state: state.into(), created_at: at, updated_at: at, ..Default::default() };
+            dd.orders.push(mk_o(1, 1, "root", "done", now - KEEP_CLOSED_MS - 1000));
+            dd.orders.push(mk_o(2, 2, "root", "started", now - KEEP_CLOSED_MS - 1000));
+            // 開いている根 3 の下の、閉じた子（いちばん古い）
+            dd.orders.push(mk_o(3, 3, "root", "started", now - 10_000));
+            for i in 4..=8u64 {
+                dd.orders.push(mk_o(i, 3, "child", "canceled", now - 300_000));
+            }
+            // 根ごと閉じた木（根と子 2 件。単独の木より古い）
+            dd.orders.push(mk_o(5000, 5000, "root", "done", now - 150_000));
+            dd.orders.push(mk_o(5001, 5000, "child", "done", now - 160_000));
+            dd.orders.push(mk_o(5002, 5000, "child", "canceled", now - 160_000));
             for i in 0..(KEEP_CLOSED_MAX as u64 + 5) {
-                dd.orders.push(Order { id: 10 + i, kind: "root".into(), root: 10 + i, state: "canceled".into(), created_at: now - 100_000 + i as i64, updated_at: now - 100_000 + i as i64, ..Default::default() });
+                dd.orders.push(mk_o(10 + i, 10 + i, "root", "canceled", now - 100_000 + i as i64));
             }
         }
         hub.org_archive_closed(now);
         let left: Vec<u64> = hub.store.data.lock().orders.iter().map(|o| o.id).collect();
         assert!(!left.contains(&1), "30 日を過ぎた閉じたものは移す");
-        assert!(left.contains(&2), "開いたものは移さない");
-        assert_eq!(left.iter().filter(|x| **x >= 10).count(), KEEP_CLOSED_MAX, "閉じたものは 1000 件まで");
-        assert!(!left.contains(&10) && !left.contains(&14) && left.contains(&15), "古いものから移す");
+        assert!(left.contains(&2) && left.contains(&3), "開いたものは移さない");
+        assert!((4..=8u64).all(|i| left.contains(&i)), "開いている根の下の閉じた子は、件数では移さない");
+        assert!(![5000u64, 5001, 5002].iter().any(|i| left.contains(i)), "閉じた木は、木ごと移す");
+        // 閉じたもの（1 を除く）は 5 + 3 + 1005 = 1013 件：古い木から 13 件分（木 5000 の 3 件と、単独の 10〜19）
+        assert!(!left.contains(&10) && !left.contains(&19) && left.contains(&20), "古い木から移す：{:?}", &left[..12.min(left.len())]);
+        let closed_left = hub.store.data.lock().orders.iter().filter(|o| !is_open(o)).count();
+        assert_eq!(closed_left, KEEP_CLOSED_MAX);
         let files: Vec<_> = std::fs::read_dir(hub.store.dir().join("org")).unwrap().flatten().map(|e| e.path()).collect();
         let lines: usize = files.iter().map(|p| std::fs::read_to_string(p).unwrap().lines().count()).sum();
-        assert_eq!(lines, 6, "{files:?}");
+        assert_eq!(lines, 14, "{files:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2600,6 +2677,99 @@ mod tests {
         assert_eq!(order(&hub, h).stall, "human");
         let l = hub.order_list(None, &json!({}));
         assert_eq!(l["orders"][0]["stalled"]["label"], json!("人の答え待ち"), "{l}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 2 回目の見直しの【低】：打つところ（見直しのあとの確認の画面・書き込みの失敗）・最初の指示の番号・部門長の付け替え・起動の渡し直し
+    #[test]
+    fn typing_step_checks_prompt_after_recheck_and_keeps_unwritten_items() {
+        let (hub, d) = mk_hub("hub-ord15-");
+        let t = mk_t(&hub);
+        let item = |text: &str| crate::store::InboxItem { at: now_ms(), text: text.into(), from: Some("x".into()), from_id: None, body: Some(text.into()), tag_v10: true };
+        *hub.test_send_opts.lock() = Some(Vec::new());
+        // 1. 打つ直前の見直しのあいだに確認の画面が出た：打たずに「確認の画面」としてあきらめる（預かりは残る）
+        hub.store.data.lock().sessions.iter_mut().find(|x| x.id == t.member).unwrap().inbox = Some(vec![item("連絡A")]);
+        hub.deliver_inbox(&t.member);
+        let mut o = take_opts(&hub, &t.member);
+        let inner = o.recheck.take().unwrap();
+        let h = hub.clone();
+        o.recheck = Some(Box::new(move || {
+            let r = inner();
+            h.ptys.mock.lock().as_mut().unwrap().read_text = "Do you want to proceed?\n❯ 1. Yes\n  2. No".into();
+            r
+        }));
+        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+        // あきらめの知らせだけを受ける（Hub の 30 秒後の渡し直しは、この試験では動かさない）
+        o.on_give_up = Some(Box::new(move |w| {
+            let _ = tx.send(w);
+        }));
+        let writes_before = hub.ptys.mock.lock().as_ref().unwrap().writes.len();
+        hub.send_now(&t.member, "連絡A".into(), o);
+        assert_eq!(rx.try_recv().ok(), Some("prompt"));
+        assert_eq!(hub.ptys.mock.lock().as_ref().unwrap().writes.len(), writes_before, "打たない");
+        assert_eq!(inbox_texts(&hub, &t.member).len(), 1, "預かりは残る");
+        hub.ptys.mock.lock().as_mut().unwrap().read_text = String::new();
+        // 2. 書き込みに失敗した：打てなかった項目を、預かりから外さない
+        hub.delivering.lock().remove(&t.member);
+        hub.deliver_inbox(&t.member);
+        let o = take_opts(&hub, &t.member);
+        hub.ptys.mock.lock().as_mut().unwrap().fail_writes = true;
+        hub.send_now(&t.member, "連絡A".into(), o);
+        hub.ptys.mock.lock().as_mut().unwrap().fail_writes = false;
+        let ib = inbox_texts(&hub, &t.member);
+        assert_eq!(ib.len(), 1, "書けなかった分は残る：{ib:?}");
+        // 書ければ、打った分を外す
+        hub.delivering.lock().remove(&t.member);
+        hub.deliver_inbox(&t.member);
+        let o = take_opts(&hub, &t.member);
+        hub.send_now(&t.member, "連絡A".into(), o);
+        assert!(inbox_texts(&hub, &t.member).is_empty());
+        assert!(typed(&hub, &t.member).contains("連絡A"));
+
+        // 3. 最初の指示：台帳の見出しがあるのに番号が無ければ、確かめられないので打たない（見出しの読み取りに頼らない）
+        let v = hub
+            .create_session(
+                CreateArgs {
+                    business_id: "office".into(),
+                    name: Some("番号なし".into()),
+                    kind: Some("claude".into()),
+                    prompt: Some("やって".into()),
+                    order_tag: "【指示：台帳 #1／親 #1（直属の上から。Hub が確かめて記録）】".into(),
+                    start: Some(true),
+                    ..Default::default()
+                },
+                By::Human,
+            )
+            .unwrap();
+        let sid = v["id"].as_str().unwrap().to_string();
+        let mut o = take_opts(&hub, &sid);
+        assert!((o.recheck.take().expect("見直しがある"))().is_none(), "番号が無ければ打たない");
+
+        // 4. 人が部門長を別の部門に付け替えた：前の役で受けた指示の下には、子の指示を出せない
+        let (r, c) = root_and_child(&hub, &t);
+        ok(&upd(&hub, &t.chief, c, "start"));
+        ok(&send(&hub, &t.chief, &t.dev_head, "", json!({ "act": "report", "ref": c, "result": "done" })));
+        ok(&upd(&hub, &t.dev_head, c, "ok"));
+        ok(&upd(&hub, &t.dev_head, r, "pass"));
+        assert_eq!(order(&hub, r).gate, "qa");
+        ipc(&hub, "org:setHead", &[json!("dev"), json!("")]).unwrap();
+        ipc(&hub, "org:setHead", &[json!("qa"), json!("")]).unwrap();
+        hub.set_dept(&t.dev_head, "").unwrap();
+        ipc(&hub, "org:setHead", &[json!("qa"), json!(t.dev_head)]).unwrap();
+        assert_eq!(hub.org_role(&hub.session(&t.dev_head).unwrap()), OrgRole::Head("qa"));
+        let e = err(&send(&hub, &t.dev_head, &t.qa_chief, "", json!({ "act": "instruct", "parent": r, "title": "前の役の指示の下" })));
+        assert!(e.contains("いまの役"), "{e}");
+
+        // 参考：役のセッションの起動で、最初の指示を確認の画面であきらめたら、預かりを渡し直す
+        hub.store.data.lock().sessions.iter_mut().find(|x| x.id == t.dev_head).unwrap().inbox = Some(vec![item("連絡B")]);
+        hub.stop_session(&t.dev_head);
+        ipc(&hub, "org:startRole", &[json!("head"), json!("qa")]).unwrap();
+        let o = take_opts(&hub, &t.dev_head);
+        let n_before = hub.test_sent_ready.lock().as_ref().unwrap().iter().filter(|(sid, _)| *sid == t.dev_head).count();
+        (o.on_give_up.unwrap())("prompt");
+        let sent: Vec<String> = hub.test_sent_ready.lock().as_ref().unwrap().iter().filter(|(sid, _)| *sid == t.dev_head).map(|x| x.1.clone()).collect();
+        assert_eq!(sent.len(), n_before + 1, "預かりを渡し直す");
+        assert!(sent.last().unwrap().contains("連絡B"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

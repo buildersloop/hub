@@ -275,6 +275,8 @@ pub struct CreateArgs {
     pub new_id: Option<String>,
     /// 最初の指示の見出しのうしろに付ける、台帳の見出し（Hub が書いたもの）
     pub order_tag: String,
+    /// その台帳の番号（打つ直前の見直しに使う。見出しの読み取りに頼らない）
+    pub order_no: Option<u64>,
 }
 
 impl Hub {
@@ -923,7 +925,8 @@ impl Hub {
                 let hub = self.clone();
                 let name = sess.name.clone();
                 // V10：台帳の【指示】つきの最初の指示（課長が作った課員）は、打つ直前に台帳と関係を見直す（待つあいだに取り消されたら、打たない）
-                let order_n = if a.order_tag.is_empty() { None } else { crate::orders::held_order_id(&text) };
+                // 番号は、台帳に載せたときの値（order_no）を使う。見出しがあるのに番号が無ければ、確かめられないので打たない（0 は台帳に無い）
+                let order_n = if a.order_tag.is_empty() && a.order_no.is_none() { None } else { Some(a.order_no.unwrap_or(0)) };
                 let recheck: Option<Box<dyn FnOnce() -> Option<String> + Send>> = order_n.map(|n| {
                     let (h, sid, t) = (self.clone(), id.clone(), text.clone());
                     Box::new(move || h.org_first_order_ok(&sid, n).then_some(t)) as Box<dyn FnOnce() -> Option<String> + Send>
@@ -1703,28 +1706,44 @@ impl Hub {
                             }
                         }
                     }
-                    // 打つ直前に、もう一度確かめる（V10：待っているあいだに台帳で取り消された【指示】などを、打たない）
-                    let text = match recheck {
-                        Some(f) => match f() {
-                            Some(t) => t,
-                            None => {
-                                if let Some(g) = on_give_up {
-                                    g("dropped");
-                                }
-                                return;
-                            }
-                        },
-                        None => text,
-                    };
-                    hub.type_and_submit(&id, &text, true, on_sent);
-                    if let Some(f) = on_typed {
-                        f();
-                    }
+                    hub.send_now(&id, text, SendOpts { timeout, agent_origin, on_typed, on_sent, on_give_up, recheck });
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
+    }
+
+    /// send_when_ready の最後（待ち終わって、打つところ）：
+    ///  1. 打つ直前の見直し（recheck。V10：待っているあいだに台帳で取り消された【指示】などを、打たない）
+    ///  2. 見直しのあいだに確認の画面が出ていないか、もう一度見る（画面の文字と Claude Code の状態。出ていれば打たずに on_give_up("prompt")）
+    ///  3. 打つ。書き込めたときだけ on_typed（書き込めなければ、打てなかった分を預かりから外さない）
+    pub(crate) fn send_now(self: &Arc<Self>, id: &str, text: String, opts: SendOpts) {
+        let SendOpts { on_typed, on_sent, on_give_up, recheck, .. } = opts;
+        let text = match recheck {
+            Some(f) => match f() {
+                Some(t) => t,
+                None => {
+                    if let Some(g) = on_give_up {
+                        g("dropped");
+                    }
+                    return;
+                }
+            },
+            None => text,
+        };
+        self.refresh_status(false);
+        if self.prompt_visible(id) || self.is_waiting(id) {
+            if let Some(g) = on_give_up {
+                g("prompt");
+            }
+            return;
+        }
+        if self.type_and_submit(id, &text, true, on_sent) {
+            if let Some(f) = on_typed {
+                f();
+            }
+        }
     }
 
     /// 文字を入れてから、間を置いて Enter を送る（Claude Code は、貼り付けの直後の Enter を無視するため）。
@@ -2153,6 +2172,11 @@ impl Hub {
                     }
                     if why == "prompt" {
                         hub2.notice(&format!("「{ex_name}」に、{what}を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
+                    }
+                    // 起動のあいだは、預かった送信を渡すのを止めていた（delivering）。動いていれば、預かりを渡し直す（確認の画面が消えるのを待って渡す）
+                    let has = hub2.session(&ex_id2).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
+                    if has && hub2.ptys.is_running(&ex_id2) {
+                        hub2.deliver_inbox(&ex_id2);
                     }
                 })),
                 ..Default::default()
