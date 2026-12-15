@@ -322,6 +322,21 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     check('V10：片付けた課員を、AI は戻せない', or.isError === true && /戻せません/.test(txt(or)), txt(or));
     or = await call('business_archive', { id: 'orgapp', archived: true });
     check('V10：課のある事業を、AI は片付けられない', or.isError === true && /課・役のある人/.test(txt(or)), txt(or));
+    // V10 ②：台帳と課員の作成は、Hub が確かめた呼び出し元だけ（通しの試験は共通の合言葉なので、名乗り・未確認）。台帳は読める
+    or = await call('session_send', { id: ORG.head, from: ORG.pres, text: '頼みます', order: { act: 'instruct', business: 'orgapp', title: 'e2e の指示' } });
+    check('V10：名乗り・未確認の AI は、台帳に指示を書けない', or.isError === true && /名乗り・未確認/.test(txt(or)), txt(or));
+    or = await call('order_update', { ref: 1, act: 'start', from: ORG.head });
+    check('V10：名乗り・未確認の AI は、台帳の段階を変えられない', or.isError === true && /名乗り・未確認/.test(txt(or)), txt(or));
+    or = await call('session_create', { unit: 'u-e2e', from: ORG.chief, duty: 'e2e の担当' });
+    check('V10：名乗り・未確認の AI は、課員を作れない', or.isError === true && /名乗り・未確認/.test(txt(or)), txt(or));
+    const ol = JSON.parse(txt(await call('order_list', { state: 'all' })));
+    check('V10：order_list は読める（台帳と、選べるモデル・課員の上限）', Array.isArray(ol.orders) && ol.orders.length === 0 && ol.settings.agentLaunch.membersPerUnit === 4 && ol.settings.agentLaunch.models.includes('opus'), JSON.stringify(ol.settings));
+    or = await call('session_create', { business: 'gamma', name: 'e2e mode', mode: 'auto' });
+    check('V10：session_create の mode は断る', or.isError === true && /mode/.test(txt(or)), txt(or));
+    or = await call('session_create', { business: 'gamma', name: 'e2e 部門だけ', dept: 'dev' });
+    check('V10：session_create の dept だけの指定は断る（課員は課長が unit で作る）', or.isError === true && /dept/.test(txt(or)), txt(or));
+    const tl = (await client.listTools()).tools;
+    check('V10：台帳の道具（order_update・order_list）がある', ['order_update', 'order_list'].every((n) => tl.some((t) => t.name === n)), tl.length + ' 個');
   } else {
     console.log(`SKIP V10 の全社の組織（サーバーの版：${sver}）`);
   }
