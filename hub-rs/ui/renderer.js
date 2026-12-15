@@ -1121,7 +1121,7 @@ async function coLedger() {
   if (!sr.ok) return el('div', { className: 'cobox warn', textContent: sr.error });
   const S2 = sr.value;
   const A = S2.agentLaunch || {};
-  const th = (t) => el('th', { textContent: t });
+  const th = (t) => el('th', { textContent: t, style: 'white-space:nowrap' });
   const dim = (t) => el('div', { className: 'codim', textContent: t });
   // 選べるモデル（, で区切る）・effort・課員の上限
   const modelsIn = el('input', { type: 'text', value: (A.models || []).join(', '), placeholder: '（空＝課長はモデルを選べない）', style: 'width:280px' });
@@ -1190,8 +1190,9 @@ async function coLedger() {
         el('div', { className: 'codim', textContent: [o.kindLabel, o.businessName || o.business, o.unitName].filter(Boolean).join('・') }),
         ...(last && last.note ? [el('div', { className: 'codim', textContent: `最後：${last.whoName || last.who}「${last.note}」` })] : [])),
       el('td', {}, el('div', { textContent: `${o.from.name || '—'} → ${o.to.name || '—'}` }), el('div', { className: 'codim', textContent: `${o.from.role || '役なし'} → ${o.to.role || '役なし'}` })),
-      el('td', { className: ORDER_STATE_CLS[o.state] || '', textContent: o.stateLabel + (o.resultLabel ? `（${o.resultLabel}）` : '') + (o.returns ? `・差し戻し ${o.returns} 回` : '') }),
-      el('td', { textContent: o.kind === 'root' ? `${(o.gates || []).map(gateName).join(' → ')} → 社長の確認（いま：${o.gateLabel}）` : '' }),
+      el('td', { className: ORDER_STATE_CLS[o.state] || '', textContent: o.stateLabel + (o.resultLabel && ['reported', 'done'].includes(o.state) ? `（${o.resultLabel}）` : '')
+        + (!o.returns ? '' : o.state === 'returned' ? `（${o.returns} 回目）` : `（差し戻し ${o.returns} 回）`) }),
+      el('td', { textContent: o.kind === 'root' ? `${(o.gates || []).map(gateName).join(' → ')} → 社長の確認${open ? `（いま：${o.gateLabel}）` : ''}` : '' }),
       el('td', { className: o.stalled ? 'cowarn' : '', textContent: o.stalled ? `⚠ ${o.stalled.label}` : '' }),
       el('td', {}, ...acts));
   });
