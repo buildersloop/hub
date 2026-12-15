@@ -367,6 +367,7 @@ mod tests {
         assert!(allowed("state:get"));
         assert!(allowed("pty:write"));
         assert!(allowed("ui:office"));
+        assert!(allowed("ui:changelog"));
         assert!(allowed("chatlog:info"));
         assert!(allowed("chatlog:read"));
         assert!(allowed("company:overview"));

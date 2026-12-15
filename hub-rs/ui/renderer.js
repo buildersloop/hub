@@ -368,7 +368,7 @@ async function openChangelog(all = false) {
   modal([el('h3', { textContent: whole ? '📄 変更の記録（すべての版）' : `📄 ${r.name} の変更点` }),
     el('div', { style: 'font-size:13px;line-height:1.6' }, ...mdLite(whole ? r.full : r.section)),
     el('div', { className: 'btns' },
-      r.section ? el('button', { textContent: whole ? `${r.name} だけ` : 'すべての版', onclick: () => openChangelog(!whole) }) : '',
+      r.section ? el('button', { textContent: whole ? `${r.name} だけ` : 'すべての版', onclick: () => openChangelog(!whole).catch(() => {}) }) : '',
       el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))], true);
 }
 
@@ -1146,7 +1146,8 @@ async function init() {
   apply(await api('state:get'));
   (await api('state:get')).audit.forEach(addLog);
   S.tabs = await api('browser:tabs');
-  if (S.settings.version) { $('.brand').textContent = `◆ BuildersLoop Hub ${S.settings.version}`; $('.brand').title = (S.settings.inheritedFrom ? `${S.settings.inheritedFrom} の設定を引き継いで始めた版\n` : '') + '押すと、この版の変更点を見られます'; }
+  // 狭い画面では「BuildersLoop Hub」だけを隠し、版の名前（押すと変更点）は残す
+  if (S.settings.version) { $('.brand').replaceChildren('◆ ', el('span', { className: 'bn', textContent: 'BuildersLoop Hub ' }), S.settings.version); $('.brand').title = (S.settings.inheritedFrom ? `${S.settings.inheritedFrom} の設定を引き継いで始めた版\n` : '') + '押すと、この版の変更点を見られます'; }
   $('.brand').style.cursor = 'pointer';
   $('.brand').onclick = () => openChangelog().catch(() => {});
   renderSide(); renderPanes(); renderDock();

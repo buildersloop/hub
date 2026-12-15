@@ -1,4 +1,5 @@
-// 変更の記録（CHANGELOG.md）から、版の主な変更を取り出す（純粋な関数）。JS 版（changelog.js）と同じ規則。
+// 変更の記録（CHANGELOG.md）から、版の主な変更を取り出す（純粋な関数）。節と項目の取り出し方は、JS 版（changelog.js）と同じ規則。
+// お知らせの文は、わざと違う（V9 は画面で変更点を開ける〔左上の版の名前〕ので、その案内にする。V8 は CHANGELOG.md を案内する）。
 // 新しい版を初めて起動したとき（前の版を引き継いだとき）の、起動時のお知らせに使う。
 
 /// 同梱の変更の記録（リポジトリの CHANGELOG.md を、組み立てのときに取り込む）
@@ -101,5 +102,12 @@ mod tests {
     fn bundled_changelog_has_v9() {
         // 版を上げて、CHANGELOG の節を書き忘れると、起動時のお知らせが黙って出なくなる。それを、ここで落として気づく
         assert!(version_notice(CHANGELOG, "V9", 3).starts_with("V9 の主な変更："), "CHANGELOG.md に「## V9（9.0.0）」の節と、「- **主な変更**」の項目を書いてください");
+    }
+
+    #[test]
+    fn bundled_changelog_has_this_build() {
+        // 組み立ての版（Cargo.toml）を上げて、その版の節を書き忘れると、画面の変更点は黙って全文に落ち、同じ版の中の更新のお知らせも出なくなる
+        let name = release_name(env!("CARGO_PKG_VERSION"));
+        assert!(!version_section(CHANGELOG, &name).is_empty(), "CHANGELOG.md に「## {name}（{}）」の節を書いてください", env!("CARGO_PKG_VERSION"));
     }
 }
