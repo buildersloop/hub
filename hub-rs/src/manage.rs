@@ -716,6 +716,7 @@ impl Hub {
             role: None,
             dept: String::new(),
             dept_by: String::new(),
+            unit: String::new(),
             launch: None,
             note: slice_utf16(note.unwrap_or(""), 2000),
             archived: false,

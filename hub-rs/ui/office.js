@@ -450,6 +450,7 @@
   let officeReady = false;       // 初回 ui:office の応答が済んだか
   let officeSeq = 0;             // 停止や再開をまたぐ古い応答を捨てる番号
   let officeMap = new Map();     // id -> { asking }
+  let unitById = new Map();      // id -> { id, name, shared }（課。ui:office から。止めても消さず、開き直したときすぐ島を分ける）
   let layout = null, lastLayoutKey = '';
   let actors = new Map();        // id -> { x, y, path, t0, dur, zone }
   let hoverId = null, hoverX = 0, hoverY = 0;
@@ -506,6 +507,17 @@
     if (d) return OFFICE_DEPT_LABEL[d];
     const r = String(s.role || '').trim();
     return r || s.name || '担当';
+  }
+  // 課（部門の下の組織。#61）：人が「🏛 経営」で決めたもの。Hub が効いているものだけを返す（ui:office の unit）
+  const unitOf = (s) => unitById.get(s.id) || null;
+  // 課の島の名札。全社で共有の課は「全社」と分かるように、頭に付ける（名前が「全社」で始まるときは、そのまま。名札の色も変える）
+  const unitLabel = (u) => (u.shared && !u.name.startsWith('全社') ? `全社・${u.name}` : u.name);
+  // 島の分け方：課に入っていれば課ごと、課が無ければ、いまどおり部門・役割ごと
+  function islandOf(s) {
+    const u = unitOf(s);
+    if (u) return { key: 'u:' + u.id, label: unitLabel(u), unit: u };
+    const r = roleOf(s);
+    return { key: 'r:' + r, label: r, unit: null };
   }
   // 経営の承認待ち（画面で人が決めるもの）。決裁箱と社長室の札に出す
   function companyDecisions() {
@@ -674,22 +686,36 @@
     const ss = claudeSessions().map((s) => {
       const st = sessionState(s);
       const loc = st === 'slept' ? 'S' : st === 'crashed' ? 'C' : 'D';
-      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${deptOf(s)}:${loc}`;
+      const u = unitOf(s);   // 課が変わったら（入れる・外す・名前・共有）、島を組み直す
+      return `${s.id}:${s.businessId}:${s.name}:${s.role || ''}:${deptOf(s)}:${u ? `${u.id}/${u.name}/${u.shared ? 1 : 0}` : ''}:${loc}`;
     }).join('|');
     return `${getLayoutMode()}#${getPanelOpen() ? 1 : 0}#${w}x${h}#${bs}#${ss}`;
+  }
+
+  // 島の名札の文字の幅（ドット）。描くときと同じ字体で測る（長い名前は、描くときに「…」で切る）
+  const ISL_FONT = '600 11px "Yu Gothic UI","Segoe UI",sans-serif';
+  const UNIT_LABEL_MAX = 150;
+  function islandLabelDots(text) {
+    if (!ctx) return 0;
+    ctx.save();
+    ctx.font = ISL_FONT;
+    const px = ctx.measureText(String(text || '')).width;
+    ctx.restore();
+    return Math.min(UNIT_LABEL_MAX, Math.ceil((px + 10) / SCALE));
   }
 
   function buildIslandRoom(id, title, color, kind, sessions, maxInnerW, opts = {}) {
     const wallS = opts.wallS != null ? opts.wallS : WALL_S;
     const wallT = opts.wallT != null ? opts.wallT : WALL_T;
     const roomIn = opts.roomIn != null ? opts.roomIn : ROOM_IN;
-    // 役割ごとに島を作る（出てきた順を保つ）
+    // 課ごと・役割ごとに島を作る（出てきた順を保つ）。課に入っている人は課の島（名札は課の名前）、ほかは、いまどおり役割ごと
     const groups = [];
-    const byRole = new Map();
+    const byKey = new Map();
     for (const s of sessions) {
-      const r = opts.groupFn ? opts.groupFn(s) : roleOf(s);
-      let g = byRole.get(r);
-      if (!g) { g = { role: r, sessions: [] }; byRole.set(r, g); groups.push(g); }
+      let k;
+      if (opts.groupFn) { const r = opts.groupFn(s); k = { key: 'r:' + r, label: r, unit: null }; } else k = islandOf(s);
+      let g = byKey.get(k.key);
+      if (!g) { g = { role: k.label, unit: k.unit, sessions: [] }; byKey.set(k.key, g); groups.push(g); }
       g.sessions.push(s);
     }
     const maxDeskCols = Math.max(1, Math.floor((maxInnerW - ISL_PAD * 2 + DESK_GX) / (DESK_W + DESK_GX)));
@@ -698,9 +724,11 @@
       const pref = n <= 1 ? 1 : n <= 4 ? 2 : n <= 6 ? 3 : 4;
       const cols = Math.max(1, Math.min(pref, maxDeskCols, n));
       const rows = Math.ceil(n / cols);
-      const w = ISL_PAD * 2 + cols * DESK_W + (cols - 1) * DESK_GX;
+      const deskW = ISL_PAD * 2 + cols * DESK_W + (cols - 1) * DESK_GX;
+      // 課の島は、名札（課の名前）が読める幅まで広げる（部屋の幅まで。机は真ん中に寄せる）
+      const w = g.unit ? Math.max(deskW, Math.min(islandLabelDots(g.role), maxInnerW)) : deskW;
       const h = ISL_HEAD + ISL_PAD * 2 + rows * DESK_H + (rows - 1) * DESK_GY;
-      return { role: g.role, sessions: g.sessions, cols, rows, w, h, rx: 0, ry: 0 };
+      return { role: g.role, unit: g.unit, sessions: g.sessions, cols, rows, w, h, offX: Math.floor((w - deskW) / 2), rx: 0, ry: 0 };
     });
 
     let cx = 0, cy = 0, rowH = 0, contentW = 0, contentH = 0;
@@ -1066,7 +1094,7 @@
         isl.sessions.forEach((s, idx) => {
           const col = idx % isl.cols;
           const row = Math.floor(idx / isl.cols);
-          const dx = isl.x + ISL_PAD + col * (DESK_W + DESK_GX);
+          const dx = isl.x + ISL_PAD + (isl.offX || 0) + col * (DESK_W + DESK_GX);
           const dy = isl.y + ISL_HEAD + ISL_PAD + row * (DESK_H + DESK_GY);
           const desk = {
             id: s.id, x: dx, y: dy, w: DESK_W, h: DESK_H,
@@ -2392,8 +2420,8 @@
 
       if (r.islands) {
         for (const isl of r.islands) {
-          ctx.font = '600 11px "Yu Gothic UI","Segoe UI",sans-serif';
-          ctx.fillStyle = sk.roleText;
+          ctx.font = ISL_FONT;
+          ctx.fillStyle = isl.unit && isl.unit.shared ? sk.accent : sk.roleText;   // 全社で共有の課は、名札の色も変える
           ctx.textAlign = 'left';
           ctx.fillText(trimLabel(ctx, isl.role, isl.w * SCALE - 8), isl.x * SCALE + 4, (isl.y + 5) * SCALE);
         }
@@ -2511,11 +2539,13 @@
     const st = sessionState(s);
     const doing = doingOf(s.id);
     const inbox = s.inbox || 0;
+    const u = unitOf(s);
     tip.replaceChildren(
       el('div', { className: 'off-tn' },
         el('span', { className: 'dot', style: `background:${toHex(...parseHex(b.color))}` }),
         el('span', { textContent: s.name })),
       el('div', { className: 'off-tm', textContent: `役割：${roleOf(s)}` }),
+      ...(u ? [el('div', { className: 'off-tm', textContent: `課：${u.name}${u.shared ? '（全社で共有）' : ''}` })] : []),
       el('div', { className: 'off-tm', textContent: `事業：${b.name}` }),
       el('div', { className: 'off-tm', textContent: `状態：${stateLabelJa(s, st)}` }),
       el('div', { className: 'off-tm', style: inbox ? 'color:#f0e2b6' : '', textContent: `預かっている連絡：${inbox} 件` }),
@@ -2571,8 +2601,14 @@
       const list = await api('ui:office');
       if (!isActive() || mySeq !== officeSeq || !Array.isArray(list)) return;
       const next = new Map();
-      for (const x of list) next.set(x.id, { asking: !!x.asking });
+      const units = new Map();
+      for (const x of list) {
+        next.set(x.id, { asking: !!x.asking });
+        const u = x.unit;
+        if (u && typeof u.id === 'string' && u.id) units.set(x.id, { id: u.id, name: String(u.name || ''), shared: !!u.shared });
+      }
       officeMap = next;
+      unitById = units;
       if (!officeReady) {
         // 初回の応答で基準状態を作り、戻るたびに余計な差分を積まない
         officeReady = true;

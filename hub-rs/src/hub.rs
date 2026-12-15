@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversation, read_pending_plan, ActivityReader, PendingPlan};
 use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
-use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
+use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, unit_label, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
 use crate::guard::{
     control_char_in, has_invisible, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, mark_invisible, permission_words_in,
     to_terminal_input, KEYS,
 };
 use crate::pty::{PtyEvent, PtyManager, StartOpts};
-use crate::store::{Business, InboxItem, LaunchConfig, Session, Store};
+use crate::store::{Business, InboxItem, LaunchConfig, Session, Store, Unit};
 use crate::util::{clean_label, home_dir, now_ms, resolve, slice_utf16, transcript_path};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -663,7 +663,9 @@ impl Hub {
         let dept = self.dept_of(&s);
         // 部門の見出しは、Hub が呼び出し元を確かめたときだけ付ける（経営の部門は、この見出しで依頼を受けるため。名乗りだけでは付けない）
         let dept_tag = if !dept.is_empty() && verified {
-            format!("【送信元の部門：{}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
+            // 課に入っていれば、課の名前を添える（開発部・品質保証部・セキュリティ部・マーケティング部だけ。社長・秘書・全体・戦略部門は、いまのまま）
+            let unit = self.unit_of(&s).map(|u| unit_label(&u.name)).filter(|n| !n.is_empty()).map(|n| format!("（{n}）")).unwrap_or_default();
+            format!("【送信元の部門：{}{unit}／事業 id={}（Hub が確かめた送信元）】", dept_def(dept).unwrap().label, s.business_id)
         } else {
             String::new()
         };
@@ -795,6 +797,7 @@ impl Hub {
                     ""
                 }
                 .to_string(),
+                unit: String::new(),
                 launch: None,
                 note: String::new(),
                 archived: false,
@@ -1657,12 +1660,14 @@ impl Hub {
                 let p = self.public_session(x);
                 let bn = d.businesses.iter().find(|b| b.id == x.business_id).map(|b| b.name.clone()).unwrap_or_else(|| x.business_id.clone());
                 let dl = Self::dept_label_with_hq(x, &hq);
-                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
+                // 課（人が画面で決めたもの）の名前。入っていなければ空
+                let unit = Self::unit_of_locked(&d, &hq, x).map(|u| unit_label(&u.name)).unwrap_or_default();
+                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "unit": unit, "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
             })
             .collect()
     }
 
-    fn dept_of_with_hq(s: &Session, hq: &str) -> &'static str {
+    pub(crate) fn dept_of_with_hq(s: &Session, hq: &str) -> &'static str {
         let d = s.dept.as_str();
         let Some(def) = dept_def(d) else { return "" };
         if is_hq_dept(d) {
@@ -1685,11 +1690,17 @@ impl Hub {
         dept_def(self.dept_of(s)).map(|dd| dd.label).unwrap_or("")
     }
 
-    /// 部門の決まり（Hub が書いた文だけ。名前・役割のような、エージェントが付けた文は入れない）
+    /// 部門の決まり（Hub が書いた文だけ。名前・役割のような、エージェントが付けた文は入れない）。
+    /// 課（人が画面で決めたもの）が関わるときは、その節も足す（社長：この事業の組織／課のメンバー：あなたの課）
     fn dept_block(&self, s: &Session) -> String {
-        self.rules_text(self.dept_of(s), &s.business_id)
+        let unit = self.unit_of(s);
+        self.rules_text_with_unit(self.dept_of(s), &s.business_id, unit.as_ref(), true)
     }
+    /// 最初の指示に入れる部門の決まり（自己紹介を渡せないとき）。課のメンバーの名前（AI が付けたもの）は省く（不変条件 12）
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
+        self.rules_text_with_unit(dept, business_id, None, false)
+    }
+    fn rules_text_with_unit(&self, dept: &str, business_id: &str, unit: Option<&Unit>, names: bool) -> String {
         let Some(d) = dept_def(dept) else { return String::new() };
         let bname = self.business_name(business_id);
         let where_s = if is_hq_dept(dept) {
@@ -1697,7 +1708,7 @@ impl Hub {
         } else {
             format!("事業「{}」（id={}）", if bname.is_empty() { business_id.to_string() } else { clean_label(&bname, 40) }, business_id)
         };
-        format!("\n\n【あなたの部門の決まり：{}（{}。Hub が渡しています）】\n{}", d.label, where_s, d.rules)
+        format!("\n\n【あなたの部門の決まり：{}（{}。Hub が渡しています）】\n{}", d.label, where_s, self.unit_rules_ex(d, business_id, unit, names))
     }
 
     pub fn identity_text(&self, s: &Session) -> String {
@@ -1777,12 +1788,19 @@ impl Hub {
         }
         let before = self.dept_label(&s).to_string();
         let sname = clean_label(&s.name, 80);
-        self.with_session(id, |x| {
+        let unit_cleared = self.with_session(id, |x| {
             x.dept = dept.to_string();
             x.dept_by = if dept.is_empty() { String::new() } else { "human".into() };
             let cur_role = x.role.as_deref().unwrap_or("");
             if cur_role.is_empty() || cur_role == x.name || (!before.is_empty() && cur_role == before) {
                 x.role = Some(dept_def(dept).map(|dd| dd.label.to_string()).unwrap_or_default());
+            }
+            // 課に入れるのは、開発部・品質保証部・セキュリティ部・マーケティング部だけ。部門を外した・社長などに変えたら、課からも外す
+            if !x.unit.is_empty() && !AGENT_DEPTS.contains(&dept) {
+                x.unit.clear();
+                true
+            } else {
+                false
             }
         })?;
         self.store.save();
@@ -1790,8 +1808,9 @@ impl Hub {
             "人",
             "company",
             &format!(
-                "「{sname}」の部門を{}ました",
-                dept_def(dept).map(|dd| format!("「{}」に", dd.label)).unwrap_or_else(|| "外し".into())
+                "「{sname}」の部門を{}ました{}",
+                dept_def(dept).map(|dd| format!("「{}」に", dd.label)).unwrap_or_else(|| "外し".into()),
+                if unit_cleared { "（課からも外しました）" } else { "" }
             ),
         );
         self.emit_session(id);
@@ -2704,10 +2723,20 @@ impl Hub {
     }
     /// オフィス表示用の状態（アーカイブしていない claude のセッションごと）
     /// 重い `claude agents --json` は起動せず、状態のファイルとプロセスの一覧を 1 回ずつだけ読む。
+    /// 課（人が画面で決めたもの。#61）に入っていれば、島を課ごとに分けるため、unit（id・名前・全社で共有か）も返す（効いているものだけ。人の画面だけの IPC）。
     pub fn office_state(&self) -> Value {
-        let sessions: Vec<Session> = {
+        let (sessions, units): (Vec<Session>, HashMap<String, Value>) = {
             let d = self.store.data.lock();
-            d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect()
+            let hq = Self::hq_id_locked(&d);
+            let ss: Vec<Session> = d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect();
+            let us = ss
+                .iter()
+                .filter_map(|s| {
+                    // 全社で共有として効くのは、全体・戦略の事業に置いた課だけ（指定が移ったら、ふつうの課）
+                    Self::unit_of_locked(&d, &hq, s).map(|u| (s.id.clone(), json!({ "id": u.id, "name": unit_label(&u.name), "shared": Self::unit_shared_eff(u, &hq) })))
+                })
+                .collect();
+            (ss, us)
         };
         let running: Vec<(String, Option<u32>)> = sessions
             .iter()
@@ -2734,7 +2763,11 @@ impl Hub {
                 let asking = is_running && (waiting || self.ptys.prompt_visible_cached(&s.id));
                 let slept = !is_running && Self::was_slept(s);
                 let crashed = !is_running && Self::was_crashed(s);
-                json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed })
+                let mut v = json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed });
+                if let Some(u) = units.get(&s.id) {
+                    v["unit"] = u.clone();
+                }
+                v
             })
             .collect();
         Value::Array(items)
@@ -3222,6 +3255,7 @@ mod tests {
             role: None,
             dept: String::new(),
             dept_by: String::new(),
+            unit: String::new(),
             launch: None,
             note: String::new(),
             archived: false,
@@ -3516,6 +3550,47 @@ mod tests {
         assert_eq!(by_id["c-ok"], &json!({ "id": "c-ok", "asking": false, "slept": false, "crashed": false }));
         assert_eq!(by_id["c-stop"], &json!({ "id": "c-stop", "asking": false, "slept": false, "crashed": false }));
         assert_eq!(by_id["c-quit"], &json!({ "id": "c-quit", "asking": false, "slept": false, "crashed": false }));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn office_state_reports_effective_unit_for_islands() {
+        // オフィス（人の画面だけの ui:office）：課に入っているセッションに、課の id・名前・全社で共有か（#61。島を課ごとに分ける）。
+        // 効いていない課（部門なし・ほかの事業の課）には付けない
+        let (hub, d) = test_hub();
+        let mk = |id: &str, biz: &str, dept: &str, unit: &str| {
+            let mut s = mk_session(id, id, "");
+            s.kind = "claude".into();
+            s.business_id = biz.into();
+            s.dept = dept.into();
+            s.unit = unit.into();
+            s
+        };
+        let unit = |id: &str, biz: &str, name: &str, shared: bool| crate::store::Unit { id: id.into(), business_id: biz.into(), name: name.into(), shared, ..Default::default() };
+        {
+            let mut data = hub.store.data.lock();
+            let mut hq = data.businesses[0].clone();
+            hq.id = "hqb".into();
+            data.businesses.push(hq);
+            data.settings.hq_business = "hqb".into();
+            data.units.extend([unit("u1", "general", "開発1課", false), unit("u2", "hqb", "全社マーケ課", true)]);
+            data.sessions.extend([
+                mk("c-dev", "general", "dev", "u1"),
+                mk("c-mk", "hqb", "marketing", "u2"),
+                mk("c-plain", "general", "", "u1"),
+                mk("c-other", "general", "qa", "u2"),
+                mk("c-none", "general", "qa", ""),
+            ]);
+        }
+        let of = |id: &str| hub.office_state().as_array().unwrap().iter().find(|x| x["id"] == json!(id)).cloned().unwrap();
+        assert_eq!(of("c-dev")["unit"], json!({ "id": "u1", "name": "開発1課", "shared": false }));
+        assert_eq!(of("c-mk")["unit"], json!({ "id": "u2", "name": "全社マーケ課", "shared": true }));
+        assert!(of("c-plain").get("unit").is_none(), "部門の無いセッションの課は効かない");
+        assert!(of("c-other").get("unit").is_none(), "ほかの事業の課は効かない");
+        assert!(of("c-none").get("unit").is_none());
+        // 全体・戦略の指定が移ると、共有は効かない（課の島には残るが、「全社」ではない）
+        hub.store.data.lock().settings.hq_business = "general".into();
+        assert_eq!(of("c-mk")["unit"]["shared"], false);
         let _ = std::fs::remove_dir_all(&d);
     }
 

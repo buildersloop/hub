@@ -118,6 +118,17 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .cosub { color:var(--dim); font-size:12px; margin:8px 0 2px; } .coline { padding:3px 2px; line-height:1.6; word-break:break-word; border-bottom:1px dashed #2e2e2e; }
 .coline.warn { background:#2b2a1e; }
 .card textarea.cogoals { height:240px; font:12px Consolas,"Yu Gothic UI",monospace; }
+/* 経営の組織（課） */
+.counit.shared { border-color:#6b5a2a; }
+.counitline { font-size:12px; line-height:1.7; word-break:break-word; }
+.counitm { display:inline-flex; align-items:center; gap:4px; margin-right:10px; }
+.cotag.coshared { background:#4a3f1e; color:#f0d58a; }
+.counitchecks { border:1px solid #333; border-radius:4px; padding:4px 8px; background:#1c1c1c; }
+.counitck { margin:0; padding:2px 0; border-bottom:1px dashed #2e2e2e; } .counitck:last-child { border-bottom:none; }
+.counitck button { padding:0 7px; font-size:12px; }
+.card label.cocheck { display:inline-flex; align-items:center; gap:5px; margin:4px 14px 2px 0; color:var(--fg); font-size:12px; }
+.card label.cocheck input { width:auto; margin:0; }
+.counitserves { margin:2px 0 4px; }
 
 /* オフィス表示（上から見たドット絵の事務所） */
 #office { flex:1; min-height:0; min-width:0; position:relative; overflow:hidden; background:#181a20; display:flex; flex-direction:column; }
