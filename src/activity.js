@@ -154,4 +154,4 @@ function overlaps(a, b) {
   return x === y || x.startsWith(y + '/') || y.startsWith(x + '/');
 }
 
-module.exports = { readActivity, readConversation, findConflicts, overlaps, norm, dirOf };
+module.exports = { readActivity, readConversation, findConflicts, overlaps, norm, dirOf, cutHead };

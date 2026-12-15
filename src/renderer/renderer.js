@@ -208,14 +208,14 @@ function makePane(s) {
     try {
       const r = await window.hub.invoke('ui:paste');
       if (!r.ok || !r.value) return;
-      if (s.kind !== 'claude' && /[\r\n]/.test(r.value) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + r.value.slice(0, 300))) return;
+      if (s.kind !== 'claude' && /[\r\n]/.test(r.value) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + cutHead(r.value, 300))) return;
       term.paste(r.value);
     } catch { /* 貼り付けできなくても、何もしない */ }
   });
   // Ctrl+V の貼り付けも、シェルに改行を含む文を貼るときは確かめる（xterm より先に受け取る）
   body.addEventListener('paste', (e) => {
     const v = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
-    if (s.kind !== 'claude' && /[\r\n]/.test(v) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + v.slice(0, 300))) { e.preventDefault(); e.stopPropagation(); }
+    if (s.kind !== 'claude' && /[\r\n]/.test(v) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + cutHead(v, 300))) { e.preventDefault(); e.stopPropagation(); }
   }, true);
   // 人がこの区画を操作した時刻（OSC 52 の受け付けに使う）
   const touch = () => { t.userAt = Date.now(); };

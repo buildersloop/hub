@@ -3812,11 +3812,15 @@ mod tests {
         // 予約語：AI が付ける名前・役割・事業名に「秘書」は使えない（人は使える）
         assert!(Hub::assert_not_reserved("社長秘書", "").unwrap_err().to_string().contains("秘書"));
         // 空白（半角・全角）をはさんだ形も、予約語とみなす
-        for v in ["社 長", "秘\u{3000}書", "全体・ 戦略", "部\t門"] {
+        for v in ["社 長", "秘\u{3000}書", "全体・ 戦略", "部\t門", "全体\u{FF65}戦略", "全体\u{00B7}戦略", "全体 戦略", "全体戦略", "社・長", "社.長", "部－門"] {
             assert!(Hub::assert_not_reserved(v, "").is_err(), "{v}");
             assert!(Hub::assert_not_reserved("x", v).is_err(), "役割 {v}");
         }
         assert!(Hub::assert_not_reserved("社員", "開発").is_ok());
+        assert!(Hub::assert_not_reserved("全体の戦略", "部の門番").is_ok(), "記号でない文字をはさむ形は、予約語ではない");
+        // エージェントがセッションを作るときも、同じく断る（人は付けられる）
+        let r = hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some("社 長".into()), start: Some(false), ..Default::default() }, By::Agent);
+        assert!(r.unwrap_err().to_string().contains("使えません"), "AI は「社 長」を付けられない");
         for (name, role) in [("秘書", ""), ("x", "秘書")] {
             assert!(hub
                 .create_session(CreateArgs { business_id: "alpha".into(), name: Some(name.into()), role: Some(role.into()), start: Some(false), ..Default::default() }, By::Agent)

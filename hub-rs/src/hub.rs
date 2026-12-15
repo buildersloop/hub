@@ -38,6 +38,10 @@ pub fn safe_arg_path(p: &str) -> bool {
 
 /// エージェント（MCP）が付ける名前・役割に使わせない語。部門（社長など）は、Hub が確かめた値（【部門：…】）だけで表す。
 static RESERVED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"社長|全体・戦略|部門|秘書").unwrap());
+/// 予約語を、書き方の違いをならした形（name_key から、間にはさむ記号を除いたもの）で比べる
+static RESERVED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"社長|全体戦略|部門|秘書").unwrap());
+/// 予約語の間にはさまっても、同じとみなす記号（中黒・点・線など）
+const RESERVED_SEPS: &str = "・･·•‧∙⋅.．。,，、-‐‑–—―_/／|｜:：";
 
 /// 起動の設定（モデル・effort・mode）：人が画面で決める（セッションごと・事業の部門ごと）。MCP からは変えられない（不変条件 3）。
 /// mode に、権限の確認を省くもの（bypassPermissions）・確認を出さずに断るもの（dontAsk）は、選べない（不変条件 7）。
@@ -1998,8 +2002,9 @@ impl Hub {
     pub(crate) fn assert_not_reserved(name: &str, role: &str) -> Result<()> {
         for v in [name, role] {
             let x = clean_label(v, 80);
-            // 空白・全角・半角の書き方の違いをはさんだ形（例：「社 長」）も、同じとみなす（name_key）
-            if !x.is_empty() && (RESERVED_RE.is_match(&x) || RESERVED_RE.is_match(&Self::name_key(v))) {
+            // 空白・全角・半角の違いや、中黒などの記号をはさんだ形（例：「社 長」「全体･戦略」）も、同じとみなす（name_key から記号を除く）
+            let k: String = Self::name_key(v).chars().filter(|c| !RESERVED_SEPS.contains(*c)).collect();
+            if !x.is_empty() && (RESERVED_RE.is_match(&x) || RESERVED_KEY_RE.is_match(&k)) {
                 bail!("名前・役割に「社長」「全体・戦略」「部門」「秘書」は使えません（部門は、人が画面で決めます）：{x}");
             }
         }
