@@ -341,6 +341,27 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     console.log(`SKIP V10 の全社の組織（サーバーの版：${sver}）`);
   }
 
+  // ---- V10 ③：日報・数字・経営会議（書けるのは、確かめた呼び出し元だけ。共通の合言葉の呼び出しは、名乗り・未確認なので断る）
+  if (tools.includes('daily_report')) {
+    let dr = await call('daily_report', { did: 'e2e の日報' });
+    check('V10 ③：名乗り・未確認の daily_report は断られる', dr.isError === true && /名乗り・未確認/.test(txt(dr)), txt(dr));
+    dr = await call('daily_report', { from: ORG.member, did: 'e2e の日報（名乗り）' });
+    check('V10 ③：from で課員を名乗っても、daily_report は断られる', dr.isError === true && /名乗り・未確認/.test(txt(dr)), txt(dr));
+    let mr = await call('meeting_record', { act: 'open', agenda: 'e2e' });
+    check('V10 ③：名乗り・未確認の meeting_record（開く）は断られる', mr.isError === true && /名乗り・未確認/.test(txt(mr)), txt(mr));
+    mr = await call('meeting_record', { act: 'agenda', agenda: 'e2e の議題' });
+    check('V10 ③：名乗り・未確認の meeting_record（議題）も断られる', mr.isError === true && /名乗り・未確認/.test(txt(mr)), txt(mr));
+    const om = await call('org_metrics', { period: '7d' });
+    const omv = om.isError ? {} : JSON.parse(txt(om));
+    check('V10 ③：org_metrics が読める（お金に換算しない・台帳の数字は null）', !om.isError && omv.all && omv.all.returns === null && /お金には換算しない/.test(omv.note || ''), txt(om).slice(0, 200));
+    const rp = await call('org_reports', { days: 2 });
+    check('V10 ③：org_reports が読める（名乗りの日報は残っていない）', !rp.isError && JSON.parse(txt(rp)).days.every((d) => d.items.length === 0), txt(rp).slice(0, 200));
+    const ml = await call('meeting_list', {});
+    check('V10 ③：meeting_list が読める（会議は開いていない）', !ml.isError && JSON.parse(txt(ml)).open === null, txt(ml).slice(0, 200));
+  } else {
+    console.log('SKIP V10 ③ の日報・数字・経営会議（道具が無い版）');
+  }
+
   // ---- 共同作業：宣言と競合・ボード
   const c1 = JSON.parse(txt(await call('work_claim', { owner: 'セッションA', areas: ['G:\\p\\src\\app.js'], summary: 'app.js を直す' })));
   check('最初の宣言は、重なりなし', c1.warnings.length === 0, JSON.stringify(c1.warnings));
