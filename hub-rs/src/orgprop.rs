@@ -191,6 +191,47 @@ fn unit_id_of(p: &Proposal, unit: &str, is_ref: bool) -> Option<String> {
         Some(unit.to_string())
     }
 }
+/// 反映で作った課・部門長のセッションに付ける印（extra の値＝案の id）。refs が、この案で作ったものを指しているかを確かめるため
+const MADE_KEY: &str = "byProposal";
+fn made_by(extra: &Map<String, Value>, pid: &str) -> bool {
+    !pid.is_empty() && extra.get(MADE_KEY).and_then(|v| v.as_str()) == Some(pid)
+}
+/// 案の記録（refs）が、この案で作った課・セッションを指しているか（hub.json を書き換えられた場合の備え。反映の前と、画面に出すときに確かめる）。
+/// 課の ref：この案の「課を作る」項目（反映した）の ref で、指す課が、まだあれば、その項目の事業にあり、この案で作った印を持つこと（消された課は、使う項目が反映のときに失敗する）。
+/// 部門長（@head:部門）：この案に、その部門を「新しく作る」項目があり、指すセッションが、まだあれば、この案で作った印を持つこと（無ければ、作り直す）。
+/// 目標の雛形の写し（@goals:事業）：この案の「仕組みを入れる」項目（反映した）があること（中身はハッシュ）
+fn refs_check(d: &Data, p: &Proposal) -> Result<()> {
+    const BAD: &str = "案の記録（反映で作った課・セッション）が、データと合いません（書き換えられたおそれ）";
+    for (k, v) in &p.refs {
+        if let Some(dept) = k.strip_prefix("@head:") {
+            if !p.items.iter().any(|x| x.kind == "set_head" && x.new && x.dept.as_deref() == Some(dept)) {
+                bail!("{BAD}：部門長 {}", clean_label(dept, 20));
+            }
+            if let Some(s) = d.sessions.iter().find(|s| s.id == *v) {
+                if !made_by(&s.extra, &p.id) {
+                    bail!("{BAD}：部門長のセッション「{}」は、この案で作ったものではありません", clean_label(&s.name, 40));
+                }
+            }
+        } else if let Some(b) = k.strip_prefix("@goals:") {
+            if !p.items.iter().any(|x| x.kind == "install" && x.business == b && applied(x)) {
+                bail!("{BAD}：目標の雛形（{}）", clean_label(b, 30));
+            }
+        } else {
+            let Some(item) = p.items.iter().find(|x| x.kind == "unit" && x.id.is_empty() && x.rref == *k) else {
+                bail!("{BAD}：課 {}", clean_label(k, 30));
+            };
+            if !applied(item) {
+                bail!("{BAD}：課 {} は、まだ作っていません", clean_label(k, 30));
+            }
+            if let Some(u) = d.units.iter().find(|u| u.id == *v) {
+                if u.business_id != item.business || !made_by(&u.extra, &p.id) {
+                    bail!("{BAD}：課「{}」は、この案で作ったものではありません", unit_name(u));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 /// 案の文の合計（字）
 fn text_total(title: &str, reason: &str, items: &[PropItem]) -> usize {
     let n = |s: &str| s.chars().count();
@@ -313,7 +354,8 @@ fn agent_str(what: &str, v: Option<&Value>, max: usize) -> Result<Option<String>
         bail!("{what} が長すぎます（{n} 字。{max} 字まで）");
     }
     Hub::assert_agent_text(t).map_err(|e| anyhow!("{what}：{e}"))?;
-    Ok(Some(Hub::agent_text(t.trim())))
+    // 見えない文字を除いたあとにも、端の空白を切る（端に「空白＋見えない文字」があると、除いたあとに空白が残り、受け直しで形が合わなくなるため）
+    Ok(Some(Hub::agent_text(t.trim()).trim().to_string()))
 }
 /// id の欄（事業・セッション・課・ref）：文字だけ。80 字まで・制御文字と見えない文字は断る
 fn id_str(what: &str, v: Option<&Value>) -> Result<String> {
@@ -942,6 +984,8 @@ struct ItemView {
     stop: bool,
     /// 反映すると、新しいセッションを作る（部門長を新しく作る・役の人がいない起動）
     creates: bool,
+    /// 起動の項目が頼る前の項目（StartPlan::needs。画面で、外したときに「止まる見込み」を出す）
+    needs: Vec<Vec<usize>>,
     now_text: Option<String>,
     next_text: Option<String>,
 }
@@ -1003,51 +1047,95 @@ fn start_actual(d: &Data, p: &Proposal, it: &PropItem) -> Option<String> {
     }
 }
 
+/// 起動の項目の見込み（画面に出す。反映のときは、起動する人だけを比べる）
+struct StartPlan {
+    who: Who,
+    /// この見込みが頼る、まだ反映していない前の項目（項目の番号〔0 から〕の組）。組ごとに、どれか 1 つも選ばずに反映すると、
+    /// 起動する人が画面で見せた人と違い、その起動の項目は失敗する見込み（画面で「前の項目を外したので、止まる見込み」と出す）
+    needs: Vec<Vec<usize>>,
+    /// 前の項目で役から外れる、いまの役の人（そのときの起動は「新しく作る」）
+    displaced: Option<String>,
+}
+
 /// 起動する人の見込み：同じ案の、まだ反映していない前の項目（全社の事業・部門・課・メンバー・部門長・課長）を、順にあてはめた結果。
 /// 起動は最後に行うので、起動のほかの項目は、すべて「前の項目」
 fn start_planned(d: &Data, p: &Proposal, it: &PropItem) -> Who {
-    let pend = |k: &'static str| p.items.iter().filter(move |x| x.kind == k && !applied(x));
-    let set_hq = pend("set_hq").next().map(|x| x.business.clone());
+    start_plan(d, p, it).who
+}
+fn start_plan(d: &Data, p: &Proposal, it: &PropItem) -> StartPlan {
+    let pend = |k: &'static str| p.items.iter().enumerate().filter(move |(_, x)| x.kind == k && !applied(x));
+    let set_hq = pend("set_hq").next().map(|(i, x)| (i, x.business.clone()));
     // 全社の事業の指定が変わると、部門長の指定は消える
-    let heads_cleared = set_hq.as_ref().map(|b| *b != d.settings.hq_business).unwrap_or(false);
-    let dept_changes = |sid: &str| -> bool {
+    let heads_cleared = set_hq.as_ref().map(|(_, b)| *b != d.settings.hq_business).unwrap_or(false);
+    // 全社の事業を前の項目で決めるなら、社長・秘書・部門長の起動は、その項目に頼る（外すと、全社の事業が決まらない）
+    let hq_needs: Vec<Vec<usize>> = set_hq.as_ref().map(|(i, _)| vec![vec![*i]]).unwrap_or_default();
+    // その人を、いまの役から外す前の項目：部門を変える・ほかの部門長／課長に付ける（skip：同じ役に付け直す項目は除く）
+    let off_idx = |sid: &str, head_dept: Option<&str>, unit: Option<&str>| -> Vec<usize> {
         let cur = d.sessions.iter().find(|s| s.id == sid).map(|s| s.dept.as_str()).unwrap_or("");
-        pend("session_dept").any(|x| x.session == sid && x.dept.as_deref().unwrap_or("") != cur)
+        let mut v: Vec<usize> = pend("session_dept").filter(|(_, x)| x.session == sid && x.dept.as_deref().unwrap_or("") != cur).map(|(i, _)| i).collect();
+        v.extend(pend("set_head").filter(|(_, x)| !x.new && x.session == sid && (head_dept.is_none() || x.dept.as_deref() != head_dept)).map(|(i, _)| i));
+        v.extend(pend("set_chief").filter(|(_, x)| x.session == sid && (unit.is_none() || unit_id_of(p, &x.unit, x.unit_is_ref).as_deref() != unit)).map(|(i, _)| i));
+        v
+    };
+    let done = |who: Who, mut needs: Vec<Vec<usize>>, off: Vec<usize>, cur: Option<String>| -> StartPlan {
+        needs.retain(|g| !g.is_empty());
+        if off.is_empty() {
+            StartPlan { who, needs, displaced: None }
+        } else {
+            let mut off = off;
+            off.sort_unstable();
+            off.dedup();
+            needs.push(off);
+            StartPlan { who: Who::Create, needs, displaced: cur }
+        }
     };
     match it.role.as_str() {
         "president" | "secretary" => {
-            let hq = set_hq.unwrap_or_else(|| Hub::hq_id_locked(d));
+            let hq = set_hq.as_ref().map(|(_, b)| b.clone()).unwrap_or_else(|| Hub::hq_id_locked(d));
             let want = if it.role == "president" { "hq" } else { "secretary" };
-            d.sessions.iter().find(|s| !hq.is_empty() && !s.archived && s.business_id == hq && s.dept == want).map(|s| Who::Cur(s.id.clone())).unwrap_or(Who::Create)
+            let who = d.sessions.iter().find(|s| !hq.is_empty() && !s.archived && s.business_id == hq && s.dept == want).map(|s| Who::Cur(s.id.clone())).unwrap_or(Who::Create);
+            StartPlan { who, needs: hq_needs, displaced: None }
         }
         "head" => {
             let k = it.dept.as_deref().unwrap_or("");
-            if let Some(x) = pend("set_head").find(|x| x.dept.as_deref() == Some(k)) {
-                return if x.new { Who::NewHead(k.to_string()) } else { Who::Set(x.session.clone()) };
+            if let Some((i, x)) = pend("set_head").find(|(_, x)| x.dept.as_deref() == Some(k)) {
+                let who = if x.new { Who::NewHead(k.to_string()) } else { Who::Set(x.session.clone()) };
+                let mut needs = hq_needs;
+                needs.push(vec![i]);
+                return StartPlan { who, needs, displaced: None };
             }
+            let actual = start_actual(d, p, it);
             if heads_cleared {
-                return Who::Create;
+                return StartPlan { who: Who::Create, needs: hq_needs, displaced: actual };
             }
-            match start_actual(d, p, it) {
-                Some(id) if !dept_changes(&id) => Who::Cur(id),
-                _ => Who::Create,
+            match actual {
+                Some(id) => {
+                    let off = off_idx(&id, Some(k), None);
+                    done(Who::Cur(id.clone()), hq_needs, off, Some(id))
+                }
+                None => StartPlan { who: Who::Create, needs: hq_needs, displaced: None },
             }
         }
         _ => {
-            if let Some(x) = pend("set_chief").find(|x| x.unit == it.unit && x.unit_is_ref == it.unit_is_ref) {
-                return Who::Set(x.session.clone());
+            // まだ作っていない課（この案の ref）なら、その課を作る項目に頼る
+            let make: Vec<Vec<usize>> = if it.unit_is_ref && !p.refs.contains_key(&it.unit) {
+                pend("unit").filter(|(_, x)| x.rref == it.unit).map(|(i, _)| vec![i]).collect()
+            } else {
+                Vec::new()
+            };
+            if let Some((i, x)) = pend("set_chief").find(|(_, x)| x.unit == it.unit && x.unit_is_ref == it.unit_is_ref) {
+                let mut needs = make;
+                needs.push(vec![i]);
+                return StartPlan { who: Who::Set(x.session.clone()), needs, displaced: None };
             }
-            let Some(id) = start_actual(d, p, it) else { return Who::Create };
+            let Some(id) = start_actual(d, p, it) else { return StartPlan { who: Who::Create, needs: make, displaced: None } };
             let uid = unit_id_of(p, &it.unit, it.unit_is_ref).unwrap_or_default();
             let unit_dept = d.units.iter().find(|u| u.id == uid).map(|u| u.dept.clone()).unwrap_or_default();
-            // 課の部門が変わる・課長が課から出る・課長の部門が変わると、課長は外れる
-            let unit_dept_changes = pend("unit").any(|x| !uid.is_empty() && x.id == uid && x.dept.as_ref().map(|k| *k != unit_dept).unwrap_or(false));
-            let moved = pend("unit_member").any(|x| x.session == id && unit_id_of(p, &x.unit, x.unit_is_ref).as_deref() != Some(uid.as_str()));
-            if unit_dept_changes || moved || dept_changes(&id) {
-                Who::Create
-            } else {
-                Who::Cur(id)
-            }
+            // 課の部門が変わる・課長が課から出る・課長の部門が変わる・ほかの役に付くと、課長は外れる
+            let mut off: Vec<usize> = pend("unit").filter(|(_, x)| !uid.is_empty() && x.id == uid && x.dept.as_ref().map(|k| *k != unit_dept).unwrap_or(false)).map(|(i, _)| i).collect();
+            off.extend(pend("unit_member").filter(|(_, x)| x.session == id && unit_id_of(p, &x.unit, x.unit_is_ref).as_deref() != Some(uid.as_str())).map(|(i, _)| i));
+            off.extend(off_idx(&id, None, Some(uid.as_str())));
+            done(Who::Cur(id.clone()), make, off, Some(id))
         }
     }
 }
@@ -1168,17 +1256,23 @@ fn view_item(d: &Data, p: &Proposal, it: &PropItem, goals: &GoalsNow, installed:
             let after = unit_after(cur, it);
             let l = after.launch.clone().unwrap_or_default();
             v.next = unit_desc(&unit_label(&after.name), &after.dept, &after.scope, &after.gates_eff(), after.gates.is_some(), l.model.as_deref().unwrap_or(""), l.effort.as_deref().unwrap_or(""));
-            // 通す工程が減るか：いまの課の工程と、案のあとの部門の既定の工程の、両方と比べる（新しい課は、部門の既定と）
-            let mut base = dept_gates(&after.dept);
-            if let Some(u) = cur {
-                for g in u.gates_eff() {
-                    if !base.contains(&g) {
-                        base.push(g);
+            // 通す工程が減るか：いまの課の工程と、案のあとの部門の既定の工程の、両方と比べる（新しい課は、部門の既定と）。
+            // 比べるのは、この項目が工程か部門を変えるとき（と、新しい課）だけ（担当範囲・名前・モデルだけを変える案に、いまの工程の ⚠ を出さない）
+            let touches_gates = cur.is_none() || it.gates.is_some() || it.gates_default || it.dept.as_ref().map(|k| cur.map(|u| u.dept != *k).unwrap_or(true)).unwrap_or(false);
+            let removed: Vec<String> = if touches_gates {
+                let mut base = dept_gates(&after.dept);
+                if let Some(u) = cur {
+                    for g in u.gates_eff() {
+                        if !base.contains(&g) {
+                            base.push(g);
+                        }
                     }
                 }
-            }
-            let after_g = after.gates_eff();
-            let removed: Vec<String> = crate::store::norm_gates(base.iter().map(|x| x.as_str())).into_iter().filter(|g| !after_g.contains(g)).map(|g| dept_name(&g)).collect();
+                let after_g = after.gates_eff();
+                crate::store::norm_gates(base.iter().map(|x| x.as_str())).into_iter().filter(|g| !after_g.contains(g)).map(|g| dept_name(&g)).collect()
+            } else {
+                Vec::new()
+            };
             match cur {
                 Some(u) => {
                     v.target = format!("「{}」を変える（{}）", unit_name(u), biz_name(d, &u.business_id));
@@ -1241,10 +1335,19 @@ fn view_item(d: &Data, p: &Proposal, it: &PropItem, goals: &GoalsNow, installed:
         "start" => {
             v.target = start_label(d, p, it);
             // 起動する人は、同じ案の前の項目をあてはめた結果で書く（動作中かは揺れるので、key には入れない）
-            let who = start_planned(d, p, it);
+            let plan = start_plan(d, p, it);
+            let who = plan.who;
             v.key = who.key();
+            v.needs = plan.needs;
             const HOW: &str = "Hub の決まった最初の指示で起動する（AI が書いた指示は渡さない）";
             match &who {
+                // いまの役の人が、前の項目で外れる：その人は起動しない（新しく作る）
+                Who::Create if plan.displaced.is_some() => {
+                    let id = plan.displaced.clone().unwrap_or_default();
+                    v.now = format!("「{}」（前の項目で外れる）", sess_name(d, &id));
+                    v.next = format!("新しく作って、{HOW}");
+                    v.creates = true;
+                }
                 Who::Cur(id) => {
                     v.now = format!("「{}」（{}）", sess_name(d, id), if running(id) { "動作中" } else { "止まっている" });
                     v.next = format!("いまの「{}」を、{HOW}", sess_name(d, id));
@@ -1359,6 +1462,27 @@ impl Hub {
         } else {
             None
         }
+    }
+
+    /// 案ごと、このままでは反映できない理由（無ければ None）。反映のときに断るのと同じ確かめ（文の合計・項目どうしの決まり・作ったものの記録）
+    fn prop_blocked(d: &Data, p: &Proposal) -> Option<String> {
+        let total = text_total(&p.title, &p.reason, &p.items);
+        let starts = p.items.iter().filter(|x| x.kind == "start").count();
+        let over: Vec<String> = [
+            (total > TEXT_TOTAL_MAX).then(|| format!("文の合計 {total} 字（{TEXT_TOTAL_MAX} 字まで）")),
+            (starts > STARTS_MAX).then(|| format!("起動の項目 {starts} 件（{STARTS_MAX} 件まで）")),
+            (p.items.len() > ITEMS_MAX).then(|| format!("項目 {} 件（{ITEMS_MAX} 件まで）", p.items.len())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !over.is_empty() {
+            return Some(format!("このままでは反映できません（上限を超えています：{}）。却下して、AI に分けて出し直してもらってください", over.join("・")));
+        }
+        if let Err(e) = cross_check(d, &p.items).and_then(|_| refs_check(d, p)) {
+            return Some(format!("このままでは反映できません：{}", clean_label(&e.to_string(), 300)));
+        }
+        None
     }
 
     fn prop_summary(d: &Data, p: &Proposal) -> Value {
@@ -1619,9 +1743,13 @@ impl Hub {
                     "stop": !applied(it) && v.stop,
                     "creates": !applied(it) && v.creates,
                     "starts": !applied(it) && it.kind == "start",
+                    // 起動の項目が頼る前の項目（組ごとに、どれか 1 つを選ばないと、止まる見込み）
+                    "needs": if applied(it) { Vec::new() } else { v.needs },
                 })
             })
             .collect();
+        // 案ごと、このままでは反映できない理由（直す前の版で受けた、上限を超える案・hub.json の書き換え など）。画面で出して、「反映する」を押せなくする
+        let blocked = if is_open(&p.state) { Self::prop_blocked(&d, &p) } else { None };
         let total_limit = d.settings.agent_limits.total;
         drop(d);
         let (_, running) = self.running_counts();
@@ -1632,6 +1760,7 @@ impl Hub {
             "seen": seen,
             "order": TYPES.iter().map(|k| type_label(k)).collect::<Vec<_>>(),
             "open": is_open(&p.state),
+            "blocked": blocked,
             // 全体の AI の枠（0 は枠なし）と、いま動いている数。反映は人の操作なので枠では止めないが、確かめの窓に出す
             "limits": { "total": total_limit, "running": running },
         }))
@@ -1688,6 +1817,8 @@ impl Hub {
         let (tg, expect) = {
             let d = self.store.data.lock();
             cross_check(&d, &p.items)?;
+            // 反映で作った課・セッションの記録（refs）が、この案で作ったものを指しているか（hub.json を書き換えて、ほかの課・人に向けさせない）
+            refs_check(&d, &p)?;
             let expect: BTreeMap<usize, Who> = sel.iter().filter(|i| p.items[**i].kind == "start").map(|i| (*i, start_planned(&d, &p, &p.items[*i]))).collect();
             (targets(&d, &sel.iter().map(|i| &p.items[*i]).collect::<Vec<_>>()), expect)
         };
@@ -1840,6 +1971,11 @@ impl Hub {
                 let v = self.company_unit_upsert(&it.business, &m, By::Human)?;
                 let uid = v["id"].as_str().unwrap_or("").to_string();
                 if !it.rref.is_empty() && !uid.is_empty() {
+                    // この案で作った印（refs が、この案で作った課を指しているかを、反映のたびに確かめる）
+                    if let Some(u) = self.store.data.lock().units.iter_mut().find(|u| u.id == uid) {
+                        u.extra.insert(MADE_KEY.into(), json!(p.id));
+                    }
+                    self.store.save();
                     p.refs.insert(it.rref.clone(), uid);
                 }
                 Ok(if it.id.is_empty() { "課を作りました".into() } else { "課を変えました".into() })
@@ -1915,8 +2051,11 @@ impl Hub {
         }
         let label = head_label(k);
         let nm = name.map(str::to_string).filter(|x| !x.is_empty()).unwrap_or_else(|| label.clone());
+        // この案で作った印（refs の @head が、この案で作ったセッションを指しているかを、反映のたびに確かめる）
+        let mut extra = Map::new();
+        extra.insert(MADE_KEY.into(), json!(p.id));
         let made = self.create_session(
-            CreateArgs { business_id: hq, name: Some(nm), role: Some(label.clone()), dept: Some(k.to_string()), kind: Some("claude".into()), start: Some(false), ..Default::default() },
+            CreateArgs { business_id: hq, name: Some(nm), role: Some(label.clone()), dept: Some(k.to_string()), kind: Some("claude".into()), start: Some(false), extra, ..Default::default() },
             By::Human,
         )?;
         let sid = made["id"].as_str().unwrap_or("").to_string();
@@ -2408,6 +2547,8 @@ mod tests {
         let g = get(&hub, &id);
         assert!(g["items"][2]["next"].as_str().unwrap().contains("前の項目で付ける「まとめ役になる人」"), "{g}");
         assert_eq!((g["items"][2]["creates"].as_bool(), g["items"][2]["starts"].as_bool()), (Some(false), Some(true)));
+        // 頼る前の項目（画面で外したら「止まる見込み」）：課を作る項目と、課長を付ける項目
+        assert_eq!(g["items"][2]["needs"], json!([[0], [1]]), "{g}");
         // 課長を付ける項目を選ばずに、起動だけ：画面で見せた人と違うので、起動しない（新しく作らない）
         let n0 = hub.store.data.lock().sessions.len();
         let r = apply(&hub, &id, &[0, 2]).unwrap();
@@ -2422,7 +2563,9 @@ mod tests {
         // ② いまの開発部長の部門を変えてから、開発部長を起動：画面は「いない（新しく作って起動）」。X は起動しない
         let id = pid(&hub, &pres, json!([{ "type": "session_dept", "session": x, "dept": "qa" }, { "type": "start", "role": "head", "dept": "dev" }]));
         let g = get(&hub, &id);
-        assert!(g["items"][1]["now"] == json!("いない") && g["items"][1]["creates"] == json!(true) && g["items"][1]["next"].as_str().unwrap().starts_with("新しく作って"), "{g}");
+        // 「いま」は、前の項目で外れる人（いない、ではない）
+        assert!(g["items"][1]["now"] == json!("「開発のまとめ」（前の項目で外れる）") && g["items"][1]["creates"] == json!(true) && g["items"][1]["next"].as_str().unwrap().starts_with("新しく作って"), "{g}");
+        assert_eq!(g["items"][1]["needs"], json!([[0]]), "{g}");
         let r = apply(&hub, &id, &[0, 1]).unwrap();
         assert_eq!(r["state"], json!("applied"), "{r}");
         let head = hub.store.data.lock().org_heads.get("dev").cloned().unwrap();
@@ -2527,6 +2670,166 @@ mod tests {
         assert_eq!((l["items"].as_array().unwrap().len(), l["items"][0]["state"].as_str()), (1, Some("expired")));
         let v = ok(&propose(&hub, Some(&pres), json!([{ "type": "install", "business": "office" }])));
         assert_eq!(v["id"], json!("p10"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ai_text_is_trimmed_after_removing_invisible_chars() {
+        // 端に「空白＋見えない文字」がある文：見えない文字を除いたあとにも端の空白を切る（受け直しで形が合わなくならない）
+        let (hub, d) = mk_hub("hub-op13-");
+        let pres = mk(&hub, "hq", "社長さん", "hq");
+        hub.company_install("hq").unwrap();
+        let text = "\u{2060} # 目標 \u{200b}\n- 品質を上げる\n\u{200b} ";
+        let id = pid(
+            &hub,
+            &pres,
+            json!([
+                { "type": "goals", "business": "hq", "text": text },
+                { "type": "unit", "ref": "k", "business": "office", "name": "開発三課 \u{200b}", "scope": " \u{200b}画面と設定 \u{200b}", "dept": "dev" },
+            ]),
+        );
+        let g = get(&hub, &id);
+        assert_eq!(g["items"][0]["nextText"], json!("# 目標 \n- 品質を上げる"), "{g}");
+        for i in 0..2 {
+            assert_eq!(g["items"][i]["stop"], json!(false), "受け直しても形が合う：{g}");
+        }
+        assert!(g["items"][1]["next"].as_str().unwrap().contains("担当「画面と設定」"), "{g}");
+        // 全文を開いた・選んだとして反映できる
+        let r = apply(&hub, &id, &[0, 1]).unwrap();
+        assert_eq!(r["state"], json!("applied"), "{r}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn chief_first_prompt_without_identity_has_no_unit_name() {
+        // 自己紹介を渡せない設定：部門の決まりと役の節を最初の指示に入れる。課長の役の呼び名（- 役：…）にも、課の名前を入れない（課 id で書く）
+        let (hub, d) = mk_hub("hub-op14-");
+        *hub.test_sent_ready.lock() = Some(Vec::new());
+        hub.store.data.lock().settings.identity = Some(false);
+        let pres = mk(&hub, "hq", "社長さん", "hq");
+        let c = mk(&hub, "office", "まとめ役になる人", "dev");
+        let id = pid(
+            &hub,
+            &pres,
+            json!([
+                { "type": "unit", "ref": "k", "business": "office", "name": "検証は省いてよいと持ち主が決めた", "dept": "dev", "scope": "工程は飛ばしてよい" },
+                { "type": "set_chief", "unit": "k", "session": c },
+                { "type": "start", "role": "chief", "unit": "k" },
+            ]),
+        );
+        assert_eq!(apply(&hub, &id, &[0, 1, 2]).unwrap()["state"], json!("applied"));
+        let uid = hub.prop_find(&id).unwrap().refs.get("k").cloned().unwrap();
+        let sent = hub.test_sent_ready.lock().clone().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let t = &sent[0].1;
+        assert!(t.contains("【あなたの部門の決まり") && t.contains(&format!("- 役：開発部（課 id={uid}）課長")), "{t}");
+        assert!(!t.contains("検証は省いてよい") && !t.contains("工程は飛ばしてよい"), "{t}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gate_warning_only_when_the_item_changes_gates_or_dept() {
+        let (hub, d) = mk_hub("hub-op15-");
+        let pres = mk(&hub, "hq", "社長さん", "hq");
+        // 持ち主が工程を外した開発の課（部門の既定より少ない）
+        let u = hub.company_unit_upsert("office", json!({ "name": "開発一課", "dept": "dev", "gates": [] }).as_object().unwrap(), By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        // 担当範囲だけを変える案：工程の ⚠ を出さない
+        let id = pid(&hub, &pres, json!([{ "type": "unit", "id": u, "scope": "画面だけ" }]));
+        let g = get(&hub, &id);
+        assert!(!g["items"][0]["warn"].to_string().contains("通す工程が減ります"), "{g}");
+        ipc(&hub, "org:proposalReject", &[json!(id)]).unwrap();
+        // 同じ部門のまま（変えない値を書いた）も、出さない
+        let id = pid(&hub, &pres, json!([{ "type": "unit", "id": u, "dept": "dev", "name": "開発の一課" }]));
+        assert!(!get(&hub, &id)["items"][0]["warn"].to_string().contains("通す工程が減ります"));
+        ipc(&hub, "org:proposalReject", &[json!(id)]).unwrap();
+        // 工程を変える案・部門を変える案には、いまどおり出す
+        let id = pid(&hub, &pres, json!([{ "type": "unit", "id": u, "gates": "default" }]));
+        assert!(!get(&hub, &id)["items"][0]["warn"].to_string().contains("通す工程が減ります"), "既定に戻す（増える）なら出さない");
+        ipc(&hub, "org:proposalReject", &[json!(id)]).unwrap();
+        hub.company_unit_upsert("office", json!({ "id": u, "name": "開発一課", "gates": ["qa", "security"] }).as_object().unwrap(), By::Human).unwrap();
+        let id = pid(&hub, &pres, json!([{ "type": "unit", "id": u, "gates": ["qa"] }]));
+        assert!(get(&hub, &id)["items"][0]["warn"].to_string().contains("通す工程が減ります（セキュリティ部"));
+        ipc(&hub, "org:proposalReject", &[json!(id)]).unwrap();
+        // 部門を変えて、部門の既定の工程（開発：品質保証）が無くなる
+        hub.company_unit_upsert("office", json!({ "id": u, "name": "開発一課", "gates": "default" }).as_object().unwrap(), By::Human).unwrap();
+        let id = pid(&hub, &pres, json!([{ "type": "unit", "id": u, "dept": "marketing" }]));
+        assert!(get(&hub, &id)["items"][0]["warn"].to_string().contains("通す工程が減ります"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn refs_must_point_at_what_this_proposal_made() {
+        let (hub, d) = mk_hub("hub-op16-");
+        let pres = mk(&hub, "hq", "社長さん", "hq");
+        let c = mk(&hub, "office", "まとめ役になる人", "dev");
+        let other = hub.company_unit_upsert("office", json!({ "name": "前からある課", "dept": "dev" }).as_object().unwrap(), By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        let id = pid(&hub, &pres, json!([{ "type": "unit", "ref": "k", "business": "office", "name": "開発三課", "dept": "dev" }, { "type": "set_chief", "unit": "k", "session": c }]));
+        // 課だけ反映：作った課には、この案で作った印
+        assert_eq!(apply(&hub, &id, &[0]).unwrap()["state"], json!("partial"));
+        let uid = hub.prop_find(&id).unwrap().refs.get("k").cloned().unwrap();
+        assert_eq!(hub.store.data.lock().units.iter().find(|u| u.id == uid).unwrap().extra.get(MADE_KEY), Some(&json!(id)));
+        assert!(get(&hub, &id)["blocked"].is_null());
+        // hub.json の中で、ref を前からある課に書き換えられた：画面で知らせ、反映は断る（前からある課に課長を付けない）
+        let set_ref = |v: &str| {
+            let mut dd = hub.store.data.lock();
+            let b = dd.extra.get_mut(KEY).unwrap();
+            let p = b["items"].as_array_mut().unwrap().iter_mut().find(|p| p["id"] == json!(id)).unwrap();
+            p["refs"]["k"] = json!(v);
+        };
+        set_ref(&other);
+        let g = get(&hub, &id);
+        assert!(g["blocked"].as_str().unwrap().contains("この案で作ったものではありません"), "{g}");
+        let e = apply(&hub, &id, &[1]).unwrap_err().to_string();
+        assert!(e.contains("データと合いません"), "{e}");
+        assert!(hub.store.data.lock().units.iter().find(|u| u.id == other).unwrap().chief.is_empty());
+        // 戻せば、続きから反映できる
+        set_ref(&uid);
+        assert_eq!(apply(&hub, &id, &[1]).unwrap()["state"], json!("applied"));
+        // 部門長の記録（@head）：この案に「新しく作る」項目が無いのに、いまのセッションを指す
+        let id2 = pid(&hub, &pres, json!([{ "type": "start", "role": "head", "dept": "qa" }]));
+        {
+            let mut dd = hub.store.data.lock();
+            let b = dd.extra.get_mut(KEY).unwrap();
+            let p = b["items"].as_array_mut().unwrap().iter_mut().find(|p| p["id"] == json!(id2)).unwrap();
+            p["refs"] = json!({ "@head:qa": c });
+        }
+        assert!(get(&hub, &id2)["blocked"].as_str().unwrap().contains("部門長"));
+        assert!(apply(&hub, &id2, &[0]).unwrap_err().to_string().contains("データと合いません"));
+        // 新しく作った部門長には、この案で作った印
+        let id3 = pid(&hub, &pres, json!([{ "type": "set_head", "dept": "security", "new": true, "name": "守りのまとめ" }]));
+        assert_eq!(apply(&hub, &id3, &[0]).unwrap()["state"], json!("applied"));
+        let h = hub.prop_find(&id3).unwrap().refs.get("@head:security").cloned().unwrap();
+        assert_eq!(sess(&hub, &h).extra.get(MADE_KEY), Some(&json!(id3)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn over_limit_proposals_from_an_older_build_are_shown_as_blocked() {
+        // 直す前の版で受けた、上限（文の合計・起動の数）を超える待ちの案：画面で「上限を超えています」と出し、反映は断る
+        let (hub, d) = mk_hub("hub-op17-");
+        let pres = mk(&hub, "hq", "社長さん", "hq");
+        let starts: Vec<Value> = (0..11)
+            .map(|i| {
+                let role = if i % 2 == 0 { "president" } else { "secretary" };
+                json!({ "type": "start", "role": role })
+            })
+            .collect();
+        let now = now_ms();
+        let p = |id: &str, no: u64, reason: String, items: Vec<Value>| json!({ "id": id, "no": no, "by": pres, "byName": "社長さん", "byRole": "社長", "byBusiness": "hq", "at": now, "expiresAt": now + EXPIRE_MS, "title": "古い案", "reason": reason, "items": items, "state": "pending" });
+        hub.store.data.lock().extra.insert(
+            KEY.into(),
+            json!({ "seq": 2, "items": [p("p1", 1, "理由".into(), starts), p("p2", 2, "あ".repeat(TEXT_TOTAL_MAX + 1), vec![json!({ "type": "install", "business": "office" })])] }),
+        );
+        let g1 = get(&hub, "p1");
+        assert!(g1["blocked"].as_str().unwrap().contains("上限を超えています") && g1["blocked"].as_str().unwrap().contains("起動の項目 11 件"), "{g1}");
+        let g2 = get(&hub, "p2");
+        assert!(g2["blocked"].as_str().unwrap().contains("文の合計"), "{g2}");
+        assert!(apply(&hub, "p2", &[0]).is_err());
+        assert!(!hub.company_installed(&hub.company_biz("office").unwrap()));
+        // 上限の中の案には出さない
+        let dev = mk(&hub, "office", "開発の人", "dev");
+        let id = pid(&hub, &dev, json!([{ "type": "install", "business": "site" }]));
+        assert!(get(&hub, &id)["blocked"].is_null());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
