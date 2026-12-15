@@ -17,15 +17,15 @@ function mtgRefresh() { coFocus = 'meetings'; openCompany('all'); }
 // 数字の表の 1 行
 function metricsRow(kind, g) {
   const t = g.total || {};
-  const models = (g.usage || []).map((u) => `${u.model}：${u.replies}`).join('・');
-  const td = (v, cls) => el('td', { className: cls || '', textContent: v });
+  const models = (g.usage || []).map((u) => `${u.model}：${u.replies}`).join('\n');
+  const td = (v, cls) => el('td', { className: cls || '', textContent: v, style: 'white-space:nowrap' });
   return el('tr', {},
     td(kind, 'codim'),
-    el('td', {}, g.label || g.key || '', ...(g.businessName ? [el('span', { className: 'codim', textContent: `｜${g.businessName}` })] : [])),
+    el('td', { style: 'min-width:130px' }, g.label || g.key || '', ...(g.businessName ? [el('span', { className: 'codim', textContent: `｜${g.businessName}` })] : [])),
     td(`${fmtTok(t.input)}／${fmtTok(t.output)}`),
     td(`${fmtTok(t.cacheWrite)}／${fmtTok(t.cacheRead)}`),
     el('td', { textContent: String(t.replies || 0), title: models || '（なし）' }),
-    td(cutHead(models, 80) || '—', 'codim'),
+    el('td', { className: 'codim', textContent: cutHead(models, 200) || '—', style: 'white-space:pre-line;min-width:190px' }),
     td(fmtMin(g.runMinutes)),
     td(String(g.made || 0)),
     td(String(g.peak || 0)),
@@ -36,7 +36,7 @@ function metricsRow(kind, g) {
 }
 
 function metricsTable(M) {
-  const th = (t, title) => el('th', { textContent: t, title: title || '', style: 'white-space:nowrap' });
+  const th = (t, title) => el('th', { textContent: t, title: title || '' });
   const rows = [metricsRow('全体', M.all), metricsRow('全社', M.hq),
     ...(M.depts || []).map((g) => metricsRow('部門', g)),
     ...(M.units || []).map((g) => metricsRow('課', g)),
