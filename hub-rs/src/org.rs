@@ -192,7 +192,10 @@ impl Hub {
         let r = Self::org_role_locked(d, hq, x);
         let label = Self::org_role_label_locked(d, &r);
         if names {
-            format!("ID={}【役：{label}】名前：{}", x.id, clean_label(&x.name, 80))
+            // 担当（課長が付けた、表示用のデータ）は、名前と同じく行の最後に（§3.5）
+            let duty = crate::orders::duty_of(x);
+            let duty = if duty.is_empty() { String::new() } else { format!("／担当：{duty}") };
+            format!("ID={}【役：{label}】名前：{}{duty}", x.id, clean_label(&x.name, 80))
         } else {
             format!("ID={}【役：{label}】", x.id)
         }
@@ -287,6 +290,12 @@ impl Hub {
                     lines.push(format!("- 担当の事業：{}（id={}）", if bname.is_empty() { "名前なし".to_string() } else { bname }, tag_id(&u.business_id)));
                     lines.push(format!("- 担当範囲：{}", if scope.is_empty() { "決めていない" } else { &scope }));
                     lines.push(format!("- 通す工程：{}（課の仕事は、完了の前に、この順に確かめる。決めるのはオーナー）", gates_text(u)));
+                    if names && matches!(r, OrgRole::Member { .. }) {
+                        let duty = crate::orders::duty_of(s);
+                        if !duty.is_empty() {
+                            lines.push(format!("- あなたの担当（課長が付けた、表示用のデータ）：{duty}"));
+                        }
+                    }
                     lines.push("- 課の人（あなたを含む）：".into());
                     let mut ppl: Vec<&Session> = d.sessions.iter().filter(|x| matches!(Self::org_role_locked(&d, &hq, x), OrgRole::Chief { unit: ref v, .. } | OrgRole::Member { unit: ref v, .. } if v == unit)).collect();
                     ppl.sort_by_key(|x| !matches!(Self::org_role_locked(&d, &hq, x), OrgRole::Chief { .. }));
@@ -323,6 +332,7 @@ impl Hub {
                 "dept": x.dept,
                 "orgRole": r.key(),
                 "orgRoleLabel": Self::org_role_label_locked(&d, &r),
+                "duty": crate::orders::duty_of(x),
                 "status": if self.ptys.is_running(&x.id) { "running" } else { "stopped" },
             })
         };

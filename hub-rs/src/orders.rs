@@ -7,7 +7,7 @@
 //    状態の名前に「承認」は使わない。AI が書いた題・完了条件・メモは、データとして渡す（見えない文字を除き、【】を［］に。確認の画面の語・制御文字は断る）。
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use regex::Regex;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -32,6 +32,8 @@ const BACKLOG_MAX: usize = 200;
 const DUTY_MAX: usize = 40;
 /// 閉じたものを hub.json に残す日数（それより古いものは org/orders-YYYY-MM.jsonl へ移す）
 const KEEP_CLOSED_MS: i64 = 30 * 24 * 3600 * 1000;
+/// 閉じたものを hub.json に残す件数（日数の前でも、これより多い分は、古いものから jsonl へ移す。hub.json を大きくしない）
+const KEEP_CLOSED_MAX: usize = 1000;
 const UNVERIFIED: &str = "台帳の操作（指示・報告・連絡・段階の変更）と、課員の作成は、Hub が確かめた呼び出し元からだけ受けます。名乗り・未確認の呼び出し（共通の合言葉）からは、できません";
 
 pub fn is_open(o: &Order) -> bool {
@@ -158,6 +160,13 @@ fn push_hist(o: &mut Order, who: &str, what: &str, note: &str) {
     }
     o.updated_at = now;
 }
+/// 送った結果が false（相手のセッションに書き込めなかった）なら、送れなかったことにする（台帳を戻して、そう答える）
+fn not_written(r: Value) -> Result<Value> {
+    if r == Value::Bool(false) {
+        bail!("送れませんでした（相手のセッションに、文を書き込めませんでした）");
+    }
+    Ok(r)
+}
 fn set_state(o: &mut Order, st: &str) {
     o.state = st.to_string();
     o.state_at = now_ms();
@@ -227,7 +236,7 @@ fn cancel_descendants(d: &mut Data, id: u64, who: &str, why: &str) -> usize {
     n
 }
 /// 預かった文の 1 行目にある、Hub が付けた【指示：台帳 #N の番号（AI の本文の【】は［］に置き換えてあるので、1 行目の【指示：は Hub だけが書ける）
-fn held_order_id(text: &str) -> Option<u64> {
+pub(crate) fn held_order_id(text: &str) -> Option<u64> {
     let first = text.lines().next()?;
     if !first.starts_with("【送信元：") {
         return None;
@@ -529,7 +538,7 @@ impl Hub {
             Ok(v) => v,
             Err(e) => {
                 if let Some(o) = &committed {
-                    self.order_rollback(o.id, None);
+                    self.order_rollback(o.id, &[]);
                 }
                 return Err(e);
             }
@@ -575,6 +584,9 @@ impl Hub {
             }
             if p.kind != "child" {
                 bail!("親の指示 #{parent} は、課長が受ける指示ではありません");
+            }
+            if p.unit != unit || p.to_key != role_key(&rf) {
+                bail!("親の指示 #{parent} は、いまの課（あなたが課長の課）で受けた指示ではありません。前の課の指示の下には、出せません");
             }
             let r = d.orders.iter().find(|o| o.id == p.root).cloned().ok_or_else(|| anyhow!("根の指示 #{} がありません", p.root))?;
             if !is_open(&r) {
@@ -622,14 +634,29 @@ impl Hub {
         d.order_seq
     }
 
-    /// 送れなかった指示を、台帳から外す（根の工程を足していれば、元に戻す）
-    fn order_rollback(&self, id: u64, root_before: Option<Order>) {
+    /// 送れなかった指示を、台帳から外す。根に足した工程（added）は、足した分だけを戻す
+    /// （根を前の写しで上書きしない：送っているあいだの、ほかの人の通過・差し戻し・メモを消さないように）。
+    /// 戻さない工程：いまの工程になっているもの・ほかの子の指示の課が通す工程（その課の仕事のために要る）
+    fn order_rollback(&self, id: u64, added: &[String]) {
         {
             let mut d = self.store.data.lock();
+            let root = d.orders.iter().find(|o| o.id == id).map(|o| o.root).filter(|r| *r != id);
             d.orders.retain(|o| o.id != id);
-            if let Some(r) = root_before {
-                if let Some(x) = d.orders.iter_mut().find(|o| o.id == r.id) {
-                    *x = r;
+            if let (Some(rid), false) = (root, added.is_empty()) {
+                let used: HashSet<String> = d
+                    .orders
+                    .iter()
+                    .filter(|o| o.root == rid && o.kind == "child" && !o.unit.is_empty())
+                    .filter_map(|o| d.units.iter().find(|u| u.id == o.unit))
+                    .flat_map(|u| u.gates_eff())
+                    .collect();
+                if let Some(x) = d.orders.iter_mut().find(|o| o.id == rid) {
+                    let rm: Vec<String> = added.iter().filter(|g| x.gates.contains(g) && x.gate != **g && !used.contains(*g)).cloned().collect();
+                    if !rm.is_empty() {
+                        x.gates.retain(|g| !rm.contains(g));
+                        let note = format!("送れなかったので、足した工程を戻した：{}", rm.iter().map(|g| gate_label(g)).collect::<Vec<_>>().join("・"));
+                        push_hist(x, "hub", "gates", &note);
+                    }
                 }
             }
         }
@@ -686,7 +713,7 @@ impl Hub {
                     self.assert_not_stopped(&sp.business, "指示")?;
                     self.assert_hq_target(Some(&from), true, &sp.business, "指示")?;
                 }
-                let (o, root_before) = self.order_instruct_commit(&from, to_id, &sp, &title, &done, &backlog)?;
+                let (o, added) = self.order_instruct_commit(&from, to_id, &sp, &title, &done, &backlog)?;
                 let mut data = format!("［題］{title}");
                 if !done.is_empty() {
                     data.push_str(&format!("\n［完了条件］{done}"));
@@ -702,15 +729,15 @@ impl Hub {
                     data.push_str(&format!("\n\n{body}"));
                 }
                 let full = format!("{head}{}\n{}", self.order_tag(&o), Self::agent_text(&data));
-                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true) {
+                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true).and_then(not_written) {
                     Ok(r) => {
                         self.audit("MCP", "order", &format!("台帳 #{}：{}を記録しました（{}）", o.id, kind_label(&o.kind), clean_label(&title, 40)));
                         self.emit_ui();
                         Ok((r, format!("台帳 #{} に記録しました（{}・依頼）", o.id, kind_label(&o.kind))))
                     }
                     Err(e) => {
-                        self.order_rollback(o.id, root_before);
-                        Err(e)
+                        self.order_rollback(o.id, &added);
+                        Err(anyhow!("{e}（台帳の記録は戻しました）"))
                     }
                 }
             }
@@ -721,20 +748,25 @@ impl Hub {
                 let prev = self.order_report_commit(&from, to_id, &sp)?;
                 let data = if body.trim().is_empty() { format!("［結果］{}", result_label(&sp.result)) } else { body.to_string() };
                 let full = format!("{head}【報告：台帳 #{}／{}（Hub が記録）】\n{}", prev.id, result_label(&sp.result), Self::agent_text(&data));
-                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true) {
+                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true).and_then(not_written) {
                     Ok(r) => {
                         self.audit("MCP", "order", &format!("台帳 #{}：報告（{}）を記録しました", prev.id, result_label(&sp.result)));
                         self.emit_ui();
                         Ok((r, format!("台帳 #{} に報告（{}）を記録しました", prev.id, result_label(&sp.result))))
                     }
                     Err(e) => {
-                        let mut d = self.store.data.lock();
-                        if let Some(x) = d.orders.iter_mut().find(|o| o.id == prev.id) {
-                            *x = prev;
+                        // 送れなかった：報告で変えた分（段階・結果）だけを戻す（そのあいだに、ほかの人が変えていれば、触らない）
+                        {
+                            let mut d = self.store.data.lock();
+                            if let Some(x) = d.orders.iter_mut().find(|o| o.id == prev.id && o.state == "reported" && o.result == sp.result) {
+                                x.state = prev.state.clone();
+                                x.state_at = prev.state_at;
+                                x.result = prev.result.clone();
+                                push_hist(x, "hub", "undo", "送れなかったので、報告を戻した");
+                            }
                         }
-                        drop(d);
                         self.store.save();
-                        Err(e)
+                        Err(anyhow!("{e}（台帳の記録は戻しました）"))
                     }
                 }
             }
@@ -744,7 +776,7 @@ impl Hub {
                 }
                 let n = self.order_about_check(&from, to_id, &sp)?;
                 let full = format!("{head}【連絡：台帳 #{n} について（Hub が確かめた関係者）】\n{}", Self::agent_text(body));
-                let r = self.send_from_agent_o(to_id, &full, true, Some(body), Some(&from), true, false)?;
+                let r = self.send_from_agent_o(to_id, &full, true, Some(body), Some(&from), true, false).and_then(not_written)?;
                 Ok((r, format!("台帳 #{n} についての連絡として送りました")))
             }
             "" => bail!("order の act（instruct・report・about）が要ります"),
@@ -753,8 +785,8 @@ impl Hub {
     }
 
     /// 指示（根・子・引き継ぎ）の関係を確かめて、台帳に載せる（1 回の鍵の中で、数える・確かめる・載せる）。
-    /// 返すのは（載せた指示、工程を足す前の根〔戻すときに使う〕）
-    fn order_instruct_commit(&self, from: &str, to: &str, sp: &Spec, title: &str, done: &str, backlog: &str) -> Result<(Order, Option<Order>)> {
+    /// 返すのは（載せた指示、根に足した工程〔送れなかったとき、足した分だけを戻す〕）
+    fn order_instruct_commit(&self, from: &str, to: &str, sp: &Spec, title: &str, done: &str, backlog: &str) -> Result<(Order, Vec<String>)> {
         let out = {
             let mut d = self.store.data.lock();
             let hq = Self::hq_id_locked(&d);
@@ -774,6 +806,7 @@ impl Hub {
                 bail!("「{tname}」は、【指示】を受ける役ではありません（{}）。【指示】を受けるのは、部門長・課長・課員だけです", if lt.is_empty() { "役なし".to_string() } else { lt.clone() });
             }
             let mut root_before: Option<Order> = None;
+            let mut added: Vec<String> = Vec::new();
             let (kind, root_id, parent, business, unit, gate, gates);
             if !sp.gate.is_empty() {
                 // ---- 引き継ぎ：前の工程の部門長 → 次の工程の部門長（根の工程が、その工程に進んでいるとき）
@@ -861,6 +894,7 @@ impl Hub {
                         if let Some(ri) = d.orders.iter().position(|o| o.id == r.id) {
                             let before = d.orders[ri].clone();
                             if add_gates(&mut d.orders[ri], &ug) {
+                                added = d.orders[ri].gates.iter().filter(|g| !before.gates.contains(g)).cloned().collect();
                                 let note = format!("課「{}」の工程を足した：{}", unit_name(&u), d.orders[ri].gates.iter().map(|g| gate_label(g)).collect::<Vec<_>>().join(" → "));
                                 push_hist(&mut d.orders[ri], "hub", "gates", &note);
                                 root_before = Some(before);
@@ -874,6 +908,10 @@ impl Hub {
                         }
                         if p.kind != "child" {
                             bail!("親の指示 #{} は、課長が受ける指示ではありません", p.id);
+                        }
+                        // 課を移った課長が、前の課で受けた指示の下に、いまの課の課員へ出さない（親は、いまの課の課長として受けた指示だけ）
+                        if p.unit != *fu || p.to_key != role_key(&rf) {
+                            bail!("親の指示 #{} は、いまの課（あなたが課長の課）で受けた指示ではありません。前の課の指示の下には、出せません", p.id);
                         }
                         let u = d.units.iter().find(|x| x.id == *fu).cloned().ok_or_else(|| anyhow!("課がありません"))?;
                         if !unit_serves(&u, &r.business, &hq) {
@@ -933,7 +971,7 @@ impl Hub {
             };
             push_hist(&mut o, from, "instruct", "");
             d.orders.push(o.clone());
-            (o, root_before)
+            (o, added)
         };
         self.store.save();
         Ok(out)
@@ -1247,7 +1285,7 @@ impl Hub {
             "business": o.business,
             "businessName": d.businesses.iter().find(|b| b.id == o.business).map(|b| clean_label(&b.name, 40)).unwrap_or_default(),
             "from": { "id": o.from, "name": who(&o.from), "role": clean_label(&o.from_role, 80) },
-            "to": { "id": o.to, "name": who(&o.to), "role": clean_label(&o.to_role, 80) },
+            "to": { "id": o.to, "name": who(&o.to), "role": clean_label(&o.to_role, 80), "duty": d.sessions.iter().find(|x| x.id == o.to).map(duty_of).unwrap_or_default() },
             "unit": o.unit,
             "unitName": d.units.iter().find(|u| u.id == o.unit).map(unit_name).unwrap_or_default(),
             "title": data(&o.title, TITLE_MAX),
@@ -1395,6 +1433,24 @@ impl Hub {
         self.emit_session_pub(sid);
         dropped.len()
     }
+    /// 課員の最初の【指示】（session_create の prompt）を、打つ直前に見直す。合わなければ、渡さず台帳に残して false
+    pub(crate) fn org_first_order_ok(&self, sid: &str, n: u64) -> bool {
+        let why = {
+            let mut d = self.store.data.lock();
+            let hq = Self::hq_id_locked(&d);
+            let Some(s) = d.sessions.iter().find(|x| x.id == sid).cloned() else { return false };
+            let Some(why) = Self::held_problem(&d, &hq, n, &s) else { return true };
+            if let Some(o) = d.orders.iter_mut().find(|o| o.id == n) {
+                push_hist(o, "hub", "notDelivered", &format!("最初の指示を渡さなかった：{why}"));
+            }
+            why
+        };
+        self.store.save();
+        let name = self.session(sid).map(|s| clean_label(&s.name, 80)).unwrap_or_default();
+        self.audit("Hub", "order", &format!("「{name}」への最初の指示（台帳 #{n}）は、渡しませんでした（{why}）"));
+        self.emit_ui();
+        false
+    }
     fn held_problem(d: &Data, hq: &str, n: u64, target: &Session) -> Option<String> {
         let Some(o) = d.orders.iter().find(|o| o.id == n) else { return Some("台帳に無い".into()) };
         if !is_open(o) {
@@ -1432,6 +1488,8 @@ impl Hub {
         let (rq, st, rp, gt) = stall;
         let min = |m: u32| m as i64 * 60_000;
         let mut marks: Vec<(u64, String)> = Vec::new();
+        // 「人の答え待ち」は、1 回の見回りの中で、宛先ごとに 1 回だけ確かめる（Claude Code の状態の取得は重いため）
+        let mut human_cache: HashMap<String, bool> = HashMap::new();
         for o in &open {
             let to = sessions.iter().find(|(s, _)| s.id == o.to);
             let stage_idx = o.gates.iter().position(|g| *g == o.gate);
@@ -1447,7 +1505,7 @@ impl Hub {
                             why = "gone".into();
                         } else if !running && s.inbox.as_ref().map(|x| !x.is_empty()).unwrap_or(false) {
                             why = "stopped".into();
-                        } else if running && (self.ptys.prompt_visible_cached(&s.id) || self.is_waiting(&s.id)) {
+                        } else if running && *human_cache.entry(s.id.clone()).or_insert_with(|| self.ptys.prompt_visible_cached(&s.id) || self.is_waiting(&s.id)) {
                             why = "human".into();
                         }
                     }
@@ -1488,11 +1546,15 @@ impl Hub {
         self.org_archive_closed(now);
     }
 
-    /// 閉じて 30 日を過ぎたものを、hub.json から org/orders-YYYY-MM.jsonl へ移す（書けなければ、移さずに残す）
-    fn org_archive_closed(&self, now: i64) {
+    /// 閉じて 30 日を過ぎたもの・閉じたものが 1000 件を超えた分（古いものから）を、hub.json から org/orders-YYYY-MM.jsonl へ移す
+    /// （書けなければ、移さずに残す）
+    pub(crate) fn org_archive_closed(&self, now: i64) {
         let old: Vec<Order> = {
             let d = self.store.data.lock();
-            d.orders.iter().filter(|o| !is_open(o) && now - o.updated_at.max(o.created_at) > KEEP_CLOSED_MS).cloned().collect()
+            let age = |o: &Order| o.updated_at.max(o.created_at);
+            let mut closed: Vec<&Order> = d.orders.iter().filter(|o| !is_open(o)).collect();
+            closed.sort_by_key(|o| std::cmp::Reverse((age(o), o.id)));
+            closed.into_iter().enumerate().filter(|(i, o)| *i >= KEEP_CLOSED_MAX || now - age(o) > KEEP_CLOSED_MS).map(|(_, o)| o.clone()).collect()
         };
         if old.is_empty() {
             return;
@@ -1667,6 +1729,22 @@ mod tests {
     }
     fn send(hub: &Arc<Hub>, who: &str, to: &str, text: &str, order: Value) -> Value {
         call_tool(hub, "session_send", &json!({ "id": to, "text": text, "order": order }), Some(who))
+    }
+    /// 端末（mock）に、最後に打った文（Enter だけの書き込みは除く。貼り付けの囲みを外し、改行に戻す）
+    fn typed(hub: &Hub, id: &str) -> String {
+        let m = hub.ptys.mock.lock();
+        let w = m.as_ref().unwrap().writes.iter().rev().find(|(sid, d)| sid == id && d != "\r").map(|x| x.1.clone()).unwrap_or_default();
+        w.replace("\x1b[200~", "").replace("\x1b[201~", "").replace('\r', "\n")
+    }
+    /// 送った文を、手で回す（send_when_ready の待つところを飛ばす）：取っておいた SendOpts の、最後のもの
+    fn take_opts(hub: &Hub, id: &str) -> crate::hub::SendOpts {
+        let mut g = hub.test_send_opts.lock();
+        let v = g.as_mut().unwrap();
+        let i = v.iter().rposition(|(sid, _)| sid == id).expect("送った SendOpts");
+        v.remove(i).1
+    }
+    fn inbox_texts(hub: &Hub, id: &str) -> Vec<String> {
+        hub.session(id).unwrap().inbox.unwrap_or_default().into_iter().map(|x| x.text).collect()
     }
 
     /// 社長・開発部長・品質保証部長・開発一課（課長・課員 1）・品質一課（課長）。全員を起動ずみ（入力を受けられる）
@@ -1848,9 +1926,17 @@ mod tests {
         let (r, c) = root_and_child(&hub, &t);
         let ro = order(&hub, r);
         assert_eq!((ro.kind.as_str(), ro.gates.clone(), ro.gate.as_str()), ("root", vec!["dev".to_string(), "qa".to_string()], "dev"), "開発なら品質保証を足す");
-        // 届いた文：【送信元】【送信元の部門】【指示】が 1 行目、題は本文（【】は［］）
-        let inbox = hub.test_sent_ready.lock().as_ref().unwrap().clone();
-        let _ = inbox;
+        // 届いた文：【送信元】【送信元の部門】【指示】が 1 行目、題は本文（【】は［］）。根の見出しに「親」は入れない
+        let to_head = typed(&hub, &t.dev_head);
+        let l1 = to_head.lines().next().unwrap();
+        assert!(l1.starts_with("【送信元：") && l1.contains("【送信元の部門：社長／全社（Hub が確かめた送信元）】"), "{to_head}");
+        assert!(l1.ends_with(&format!("【指示：台帳 #{r}（直属の上から。Hub が確かめて記録）】")) && !l1.contains("親 #"), "{to_head}");
+        assert!(to_head.contains("［題］画面を直す\n［完了条件］試験が通る\n［工程］開発 → 品質保証 → 社長の確認\n\nお願いします"), "{to_head}");
+        let to_chief = typed(&hub, &t.chief);
+        let l1 = to_chief.lines().next().unwrap();
+        assert!(l1.starts_with("【送信元：") && l1.contains("【送信元の部門：開発部長／全社（Hub が確かめた送信元）】"), "{to_chief}");
+        assert!(l1.ends_with(&format!("【指示：台帳 #{c}／親 #{r}（直属の上から。Hub が確かめて記録）】")), "{to_chief}");
+        assert_eq!(to_chief.lines().nth(1), Some("［題］画面の文言"), "{to_chief}");
         // ほかの部門の課へ・ほかの課の課員へ・部門長から課員へは断る
         assert!(err(&send(&hub, &t.dev_head, &t.qa_chief, "", json!({ "act": "instruct", "parent": r, "title": "t" }))).contains("自分の部門"));
         assert!(err(&send(&hub, &t.dev_head, &t.member, "", json!({ "act": "instruct", "parent": r, "title": "t" }))).contains("課長を通します"));
@@ -1874,8 +1960,12 @@ mod tests {
         // 子が開いたままの「完了」の報告は断る（一部なら通る）
         assert!(err(&send(&hub, &t.chief, &t.dev_head, "", json!({ "act": "report", "ref": c, "result": "done" }))).contains("開いたまま"));
         ok(&send(&hub, &t.member, &t.chief, "できました", json!({ "act": "report", "ref": m1, "result": "done" })));
-        let sent = hub.test_sent_ready.lock().as_ref().unwrap().iter().rev().find(|(sid, _)| *sid == t.chief).map(|x| x.1.clone());
-        let _ = sent;
+        // 届いた【報告】：1 行目に、確かめた送り主・部門と、台帳の番号・結果（Hub の値）。本文はデータ
+        let rep = typed(&hub, &t.chief);
+        let l1 = rep.lines().next().unwrap();
+        assert!(l1.starts_with("【送信元：") && l1.contains("課員／課 id="), "{rep}");
+        assert!(l1.ends_with(&format!("【報告：台帳 #{m1}／完了（Hub が記録）】")), "{rep}");
+        assert_eq!(rep.lines().nth(1), Some("できました"), "{rep}");
         assert_eq!(order(&hub, m1).state, "reported");
         // order_update の役ごとの可否：OK は出した人だけ
         assert!(err(&upd(&hub, &t.member, m1, "ok")).contains("出した人だけ"));
@@ -1946,6 +2036,12 @@ mod tests {
         ok(&send(&hub, &t.dev_head, &t.qa_head, "確かめて", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" })));
         let h = last_order(&hub);
         assert_eq!((order(&hub, h).kind.as_str(), order(&hub, h).gate.as_str()), ("handoff", "qa"));
+        // 引き継ぎの見出し：根の番号・工程の名前・前の工程の部門長（どれも Hub の値）
+        let ho = typed(&hub, &t.qa_head);
+        let l1 = ho.lines().next().unwrap();
+        assert!(l1.starts_with("【送信元：") && l1.contains("【送信元の部門：開発部長／全社（Hub が確かめた送信元）】"), "{ho}");
+        assert!(l1.ends_with(&format!("【指示：台帳 #{h}／#{r} の品質保証の工程（開発部長からの引き継ぎ。Hub が確かめて記録）】")), "{ho}");
+        assert!(ho.contains("［題］品質の確認") && ho.contains("確かめて"), "{ho}");
         assert!(err(&send(&hub, &t.dev_head, &t.qa_head, "", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "二重" }))).contains("1 件"));
         // 品質保証部長は、自分の部門の課長へ（親は引き継ぎ）。開発部長は、もう子を出せない
         assert!(err(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "まだ" }))).contains("いまの工程"));
@@ -2198,6 +2294,312 @@ mod tests {
         let tm = hub.identity_text(&hub.session(&t.member).unwrap());
         assert!(tm.contains("act:\"report\"") && !tm.contains("課員を作る"), "{tm}");
         let _ = (t.qa_head, t.qu);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 見直し（中）：渡している途中に、取り消しと新しい連絡が来ても、新しい連絡を消さない・取り消した【指示】を打たない
+    #[test]
+    fn delivery_in_progress_keeps_new_messages_and_drops_canceled_instruction() {
+        let (hub, d) = mk_hub("hub-ord9-");
+        let t = mk_t(&hub);
+        let (_r, c) = root_and_child(&hub, &t);
+        ok(&upd(&hub, &t.chief, c, "start"));
+        // 課員を止める（預かる）。課長の【指示】と、ふつうの連絡 A を預かる
+        hub.stop_session(&t.member);
+        ok(&send(&hub, &t.chief, &t.member, "", json!({ "act": "instruct", "parent": c, "title": "取り消す指示" })));
+        let n = last_order(&hub);
+        ok(&call_tool(&hub, "session_send", &json!({ "id": t.member, "text": "連絡A" }), Some(&t.chief)));
+        assert_eq!(inbox_texts(&hub, &t.member).len(), 2);
+        *hub.test_send_opts.lock() = Some(Vec::new());
+        // 1 回目：渡し始める（delivering に入る）
+        hub.deliver_inbox(&t.member);
+        let first = hub.test_sent_ready.lock().as_ref().unwrap().iter().rev().find(|(sid, _)| *sid == t.member).unwrap().1.clone();
+        assert!(first.contains(&format!("台帳 #{n}")) && first.contains("連絡A"), "{first}");
+        assert!(hub.delivering.lock().contains(&t.member));
+        // 待っているあいだに：【指示】を取り消す・新しい連絡 B が来る・もう一度 deliver_inbox が呼ばれる
+        hub.order_cancel_human(n, "やめる", By::Human).unwrap();
+        ok(&call_tool(&hub, "session_send", &json!({ "id": t.member, "text": "連絡B" }), Some(&t.chief)));
+        let sends_before = hub.test_sent_ready.lock().as_ref().unwrap().len();
+        hub.deliver_inbox(&t.member);
+        assert_eq!(hub.test_sent_ready.lock().as_ref().unwrap().len(), sends_before, "渡している途中は、何もしない");
+        assert_eq!(inbox_texts(&hub, &t.member).len(), 3, "渡している途中は、見直しもしない（預かりを変えない）");
+        // 打つ直前の見直し：取り消した【指示】は打たず、台帳に残す。待つあいだに来た B は、この回には入れない
+        let mut o = take_opts(&hub, &t.member);
+        let text = (o.recheck.take().unwrap())().expect("A は打つ");
+        assert!(text.contains("連絡A") && !text.contains(&format!("台帳 #{n}")) && !text.contains("連絡B"), "{text}");
+        assert!(order(&hub, n).history.iter().any(|e| e.what == "notDelivered"), "渡さなかったことを台帳に残す");
+        // 打った：打った A だけを預かりから外す（件数で頭から消さない。B は残る）
+        (o.on_typed.take().unwrap())();
+        let ib = inbox_texts(&hub, &t.member);
+        assert_eq!(ib.len(), 1, "{ib:?}");
+        assert!(ib[0].contains("連絡B"), "{ib:?}");
+        // 送り終わり：続けて B を渡す
+        (o.on_sent.take().unwrap())(true);
+        let next = hub.test_sent_ready.lock().as_ref().unwrap().iter().rev().find(|(sid, _)| *sid == t.member).unwrap().1.clone();
+        assert!(next.contains("連絡B") && !next.contains("連絡A"), "{next}");
+        // この回の分が、打つ直前に無くなった（人が預かりを消した）：打たずに終え、delivering を外す
+        let mut o2 = take_opts(&hub, &t.member);
+        hub.inbox_clear(&t.member).unwrap();
+        assert!((o2.recheck.take().unwrap())().is_none());
+        (o2.on_give_up.take().unwrap())("dropped");
+        assert!(!hub.delivering.lock().contains(&t.member));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 見直し（低）：課員の最初の【指示】も、打つ直前に台帳を見直す。課を移った課長は、前の課の指示の下に出せない
+    #[test]
+    fn first_instruction_is_rechecked_and_moved_chief_cannot_use_old_parent() {
+        let (hub, d) = mk_hub("hub-ord10-");
+        let t = mk_t(&hub);
+        let (r, c) = root_and_child(&hub, &t);
+        ok(&upd(&hub, &t.chief, c, "start"));
+        *hub.test_send_opts.lock() = Some(Vec::new());
+        let mk_member = |title: &str| -> (String, u64) {
+            let v = call_tool(&hub, "session_create", &json!({ "unit": t.u1, "duty": "画面の文言", "prompt": "やって", "order": { "title": title, "parent": c } }), Some(&t.chief));
+            let s: Value = serde_json::from_str(&ok(&v)).unwrap();
+            (s["id"].as_str().unwrap().to_string(), last_order(&hub))
+        };
+        // 取り消さなければ、そのまま打つ
+        let (m1, n1) = mk_member("一人目");
+        let mut o = take_opts(&hub, &m1);
+        let t1 = (o.recheck.take().unwrap())().expect("打つ");
+        assert!(t1.contains(&format!("【指示：台帳 #{n1}／親 #{c}")), "{t1}");
+        // 待つあいだに取り消したら、打たずに台帳に残す
+        let (m2, n2) = mk_member("二人目");
+        ok(&upd(&hub, &t.chief, n2, "cancel"));
+        let mut o = take_opts(&hub, &m2);
+        assert!((o.recheck.take().unwrap())().is_none());
+        assert!(order(&hub, n2).history.iter().any(|e| e.what == "notDelivered" && e.note.contains("最初の指示")));
+        // 担当（duty）は、課長の自己紹介の課員の一覧・課員の自己紹介・directory・台帳の受けた人に出る（行の最後・表示用のデータ）
+        let tc = hub.identity_text(&hub.session(&t.chief).unwrap());
+        assert!(tc.lines().any(|l| l.contains(&format!("ID={m1}【役：")) && l.ends_with("／担当：画面の文言")), "{tc}");
+        let tm = hub.identity_text(&hub.session(&m1).unwrap());
+        assert!(tm.contains("- あなたの担当（課長が付けた、表示用のデータ）：画面の文言"), "{tm}");
+        let dir = hub.directory(Some(&t.chief), false);
+        assert!(dir.iter().any(|x| x["id"] == json!(m1) && x["duty"] == json!("画面の文言")));
+        let l = hub.order_list(None, &json!({ "ref": n1 }));
+        let mine = l["orders"].as_array().unwrap().iter().find(|x| x["id"] == json!(n1)).unwrap().clone();
+        assert_eq!(mine["to"]["duty"], json!("画面の文言"), "{mine}");
+        // 最初の指示（名前を省く形）には、担当も入れない
+        assert!(!hub.org_role_block(&hub.session(&t.chief).unwrap(), false).contains("担当：画面の文言"));
+        // 課を移った課長：前の課で受けた指示（c）の下に、いまの課の課員へは出せない（課員の作成でも）
+        let u2 = unit(&hub, "office", json!({ "name": "開発二課", "dept": "dev" }));
+        let m3 = mk(&hub, "office", "二課の B", "dev");
+        hub.set_session_unit(&m3, &u2, By::Human).unwrap();
+        start(&hub, &m3);
+        ipc(&hub, "org:setChief", &[json!(t.u1), json!("")]).unwrap();
+        hub.set_session_unit(&t.chief, &u2, By::Human).unwrap();
+        ipc(&hub, "org:setChief", &[json!(u2), json!(t.chief)]).unwrap();
+        assert!(matches!(hub.org_role(&hub.session(&t.chief).unwrap()), OrgRole::Chief { ref unit, .. } if *unit == u2));
+        let e = err(&send(&hub, &t.chief, &m3, "", json!({ "act": "instruct", "parent": c, "title": "前の課の指示の下" })));
+        assert!(e.contains("いまの課"), "{e}");
+        let e = err(&call_tool(&hub, "session_create", &json!({ "unit": u2, "prompt": "x", "order": { "title": "t", "parent": c } }), Some(&t.chief)));
+        assert!(e.contains("いまの課"), "{e}");
+        let _ = r;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 見直し（低）：送れなかったとき、足した分だけを戻す（台帳の件数・根の工程・報告）。ほかの人の変更は残す
+    #[test]
+    fn failed_send_rolls_back_only_what_it_added() {
+        let (hub, d) = mk_hub("hub-ord11-");
+        let t = mk_t(&hub);
+        let (r, c) = root_and_child(&hub, &t);
+        // 課の工程（セキュリティ）を持つ課へ、事業の停止中に送る：送れない → 指示は消え、根に足した工程も戻る
+        let su = unit(&hub, "office", json!({ "name": "開発三課", "dept": "dev", "gates": ["qa", "security"] }));
+        let sc = mk(&hub, "office", "三課のまとめ役", "");
+        ipc(&hub, "org:setChief", &[json!(su), json!(sc)]).unwrap();
+        start(&hub, &sc);
+        let count = hub.store.data.lock().orders.len();
+        hub.company_set_stop("office", true, false).unwrap();
+        let e = err(&send(&hub, &t.dev_head, &sc, "", json!({ "act": "instruct", "parent": r, "title": "三課へ" })));
+        assert!(e.contains("台帳の記録は戻しました"), "{e}");
+        assert_eq!(hub.store.data.lock().orders.len(), count, "件数が戻る");
+        let ro = order(&hub, r);
+        assert_eq!(ro.gates, vec!["dev", "qa"], "足した工程が戻る");
+        assert!(ro.history.iter().any(|e| e.what == "gates" && e.note.contains("戻した")));
+        // 報告：送れなければ（宛先の部門長の事業〔全社〕が停止中）、段階と結果だけを戻す
+        hub.company_set_stop("office", false, false).unwrap();
+        ok(&upd(&hub, &t.chief, c, "start"));
+        hub.company_set_stop("hq", true, false).unwrap();
+        let e = err(&send(&hub, &t.chief, &t.dev_head, "", json!({ "act": "report", "ref": c, "result": "partial" })));
+        assert!(e.contains("台帳の記録は戻しました"), "{e}");
+        let co = order(&hub, c);
+        assert_eq!((co.state.as_str(), co.result.as_str()), ("started", ""));
+        assert!(co.history.iter().any(|e| e.what == "undo"));
+        hub.company_set_stop("hq", false, false).unwrap();
+        // 足した分だけを戻す：送っているあいだに、ほかの人が根に残したもの（メモ・段階）は消さない
+        let sp = Spec { act: "instruct".into(), parent: r, title: "三課へ".into(), ..Default::default() };
+        let (o, added) = hub.order_instruct_commit(&t.dev_head, &sc, &sp, "三課へ", "", "").unwrap();
+        assert_eq!(added, vec!["security".to_string()]);
+        hub.order_memo_human(r, "送っているあいだのメモ", By::Human).unwrap();
+        hub.order_rollback(o.id, &added);
+        let ro = order(&hub, r);
+        assert_eq!(ro.gates, vec!["dev", "qa"]);
+        assert!(ro.history.iter().any(|e| e.what == "memo" && e.note.contains("送っているあいだのメモ")), "ほかの人のメモは残る");
+        assert!(hub.store.data.lock().orders.iter().all(|x| x.id != o.id));
+        // ほかの子の課が使う工程・いまの工程は、戻さない
+        ok(&send(&hub, &t.dev_head, &sc, "", json!({ "act": "instruct", "parent": r, "title": "三課へ（本当）" })));
+        let (o2, _) = {
+            // 同じ課の 2 件目（課長の上限の中）：工程は足し済みなので、足した分は無い
+            let sp = Spec { act: "instruct".into(), parent: r, title: "2 件目".into(), ..Default::default() };
+            hub.order_instruct_commit(&t.dev_head, &sc, &sp, "2 件目", "", "").unwrap()
+        };
+        hub.order_rollback(o2.id, &["security".to_string()]);
+        assert_eq!(order(&hub, r).gates, vec!["dev", "qa", "security"], "三課の仕事が使う工程は残す");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 見直し（足りない試験）：休んでいる部門長・課長は、引き継ぎ・報告（台帳）で起きる
+    #[test]
+    fn handoff_and_report_wake_sleeping_head_and_chief() {
+        let (hub, d) = mk_hub("hub-ord12-");
+        let t = mk_t(&hub);
+        let slept = |id: &str| {
+            hub.sleep_session(id, "試験");
+            hub.store.data.lock().sessions.iter_mut().find(|x| x.id == id).unwrap().last_exit = Some(json!({ "reason": "slept" }));
+        };
+        let (r, c) = root_and_child(&hub, &t);
+        ok(&upd(&hub, &t.chief, c, "start"));
+        ok(&send(&hub, &t.chief, &t.member, "", json!({ "act": "instruct", "parent": c, "title": "孫" })));
+        let m = last_order(&hub);
+        ok(&upd(&hub, &t.member, m, "start"));
+        // 課員の【報告】で、休んでいる課長が起きる
+        slept(&t.chief);
+        let rr = send(&hub, &t.member, &t.chief, "できた", json!({ "act": "report", "ref": m, "result": "done" }));
+        assert!(ok(&rr).contains("起こしています"), "{rr}");
+        assert!(hub.ptys.is_running(&t.chief));
+        hub.set_ready_for_test(&t.chief);
+        ok(&upd(&hub, &t.chief, m, "ok"));
+        // 課長の【報告】で、休んでいる部門長が起きる
+        slept(&t.dev_head);
+        let rr = send(&hub, &t.chief, &t.dev_head, "", json!({ "act": "report", "ref": c, "result": "done" }));
+        assert!(ok(&rr).contains("起こしています"), "{rr}");
+        assert!(hub.ptys.is_running(&t.dev_head));
+        hub.set_ready_for_test(&t.dev_head);
+        ok(&upd(&hub, &t.dev_head, c, "ok"));
+        ok(&upd(&hub, &t.dev_head, r, "pass"));
+        // 確かめた引き継ぎで、休んでいる品質保証部長が起きる。ふつうの連絡では起きない
+        slept(&t.qa_head);
+        let rr = call_tool(&hub, "session_send", &json!({ "id": t.qa_head, "text": "雑談" }), Some(&t.dev_head));
+        assert!(ok(&rr).contains("起こさず"), "{rr}");
+        assert!(!hub.ptys.is_running(&t.qa_head));
+        let rr = send(&hub, &t.dev_head, &t.qa_head, "", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" }));
+        assert!(ok(&rr).contains("起こしています"), "{rr}");
+        assert!(hub.ptys.is_running(&t.qa_head));
+        // 関係の連絡（【連絡】）では起こさない
+        hub.set_ready_for_test(&t.qa_head);
+        slept(&t.qa_head);
+        let h = last_order(&hub);
+        let rr = send(&hub, &t.dev_head, &t.qa_head, "急がない", json!({ "act": "about", "ref": h }));
+        assert!(ok(&rr).contains("起こさず"), "{rr}");
+        assert!(!hub.ptys.is_running(&t.qa_head));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 見直し（足りない試験）：上限（課長 10・部門長 20・全体 500・履歴 50）と、閉じたものを移す（30 日・1000 件）
+    #[test]
+    fn ledger_caps_history_and_archive_by_age_and_count() {
+        let (hub, d) = mk_hub("hub-ord13-");
+        let t = mk_t(&hub);
+        // 部門長は 20 件まで
+        for i in 0..20 {
+            ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": format!("根 {i}") })));
+        }
+        let e = err(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "21" })));
+        assert!(e.contains("上限（20 件）"), "{e}");
+        // 課長は 10 件まで
+        let r = last_order(&hub);
+        ok(&upd(&hub, &t.dev_head, r, "start"));
+        for i in 0..10 {
+            ok(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": format!("子 {i}") })));
+        }
+        let e = err(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "11" })));
+        assert!(e.contains("上限（10 件）"), "{e}");
+        // 全体で 500 件まで（開いたもの）
+        {
+            let mut dd = hub.store.data.lock();
+            let base = dd.orders.iter().map(|o| o.id).max().unwrap();
+            let n = ORDERS_OPEN_MAX - dd.orders.iter().filter(|o| is_open(o)).count();
+            for i in 0..n as u64 {
+                dd.orders.push(Order { id: base + 1 + i, kind: "root".into(), root: base + 1 + i, state: "requested".into(), to: "nobody".into(), ..Default::default() });
+            }
+        }
+        let e = err(&send(&hub, &t.pres, &t.qa_head, "", json!({ "act": "instruct", "business": "office", "title": "501" })));
+        assert!(e.contains(&format!("全体の上限（{ORDERS_OPEN_MAX} 件）")), "{e}");
+        hub.store.data.lock().orders.retain(|o| o.to != "nobody");
+        // 履歴は 50 件まで（最初の 1 行〔作ったとき〕は残す）
+        for i in 0..60 {
+            hub.order_memo_human(r, &format!("メモ {i}"), By::Human).unwrap();
+        }
+        let ro = order(&hub, r);
+        assert_eq!(ro.history.len(), HISTORY_MAX);
+        assert_eq!(ro.history[0].what, "instruct");
+        assert!(ro.history.last().unwrap().note.contains("メモ 59"));
+        // 閉じたもの：30 日を過ぎたものと、1000 件を超えた古い分を、jsonl へ移す（開いたものは移さない）
+        let now = now_ms();
+        {
+            let mut dd = hub.store.data.lock();
+            dd.orders.clear();
+            dd.orders.push(Order { id: 1, kind: "root".into(), root: 1, state: "done".into(), created_at: now - KEEP_CLOSED_MS - 1000, updated_at: now - KEEP_CLOSED_MS - 1000, ..Default::default() });
+            dd.orders.push(Order { id: 2, kind: "root".into(), root: 2, state: "started".into(), created_at: now - KEEP_CLOSED_MS - 1000, updated_at: now - KEEP_CLOSED_MS - 1000, ..Default::default() });
+            for i in 0..(KEEP_CLOSED_MAX as u64 + 5) {
+                dd.orders.push(Order { id: 10 + i, kind: "root".into(), root: 10 + i, state: "canceled".into(), created_at: now - 100_000 + i as i64, updated_at: now - 100_000 + i as i64, ..Default::default() });
+            }
+        }
+        hub.org_archive_closed(now);
+        let left: Vec<u64> = hub.store.data.lock().orders.iter().map(|o| o.id).collect();
+        assert!(!left.contains(&1), "30 日を過ぎた閉じたものは移す");
+        assert!(left.contains(&2), "開いたものは移さない");
+        assert_eq!(left.iter().filter(|x| **x >= 10).count(), KEEP_CLOSED_MAX, "閉じたものは 1000 件まで");
+        assert!(!left.contains(&10) && !left.contains(&14) && left.contains(&15), "古いものから移す");
+        let files: Vec<_> = std::fs::read_dir(hub.store.dir().join("org")).unwrap().flatten().map(|e| e.path()).collect();
+        let lines: usize = files.iter().map(|p| std::fs::read_to_string(p).unwrap().lines().count()).sum();
+        assert_eq!(lines, 6, "{files:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 見直し（足りない試験）：止まりの印「長い作業」「確認待ち」「工程の待ち」「人の答え待ち」
+    #[test]
+    fn stall_marks_long_review_gate_wait_and_human() {
+        let (hub, d) = mk_hub("hub-ord14-");
+        let t = mk_t(&hub);
+        let (r, c) = root_and_child(&hub, &t);
+        let age = |n: u64, min: i64| {
+            let mut dd = hub.store.data.lock();
+            let o = dd.orders.iter_mut().find(|o| o.id == n).unwrap();
+            o.state_at -= min * 60_000;
+            o.created_at -= min * 60_000;
+            for e in o.history.iter_mut() {
+                e.at -= min * 60_000;
+            }
+            o.updated_at -= min * 60_000;
+        };
+        // 着手のまま 180 分を超えた：長い作業
+        ok(&upd(&hub, &t.chief, c, "start"));
+        age(c, 181);
+        hub.org_patrol();
+        assert_eq!(order(&hub, c).stall, "long");
+        // 報告のまま 60 分を超えた：確認待ち
+        ok(&send(&hub, &t.chief, &t.dev_head, "", json!({ "act": "report", "ref": c, "result": "done" })));
+        age(c, 61);
+        hub.org_patrol();
+        assert_eq!(order(&hub, c).stall, "review");
+        // 通過して、次の工程の引き継ぎが 180 分ない：工程の待ち
+        ok(&upd(&hub, &t.dev_head, c, "ok"));
+        ok(&upd(&hub, &t.dev_head, r, "pass"));
+        age(r, 181);
+        hub.org_patrol();
+        assert_eq!(order(&hub, r).stall, "gateWait");
+        // 引き継ぎを出すと、工程の待ちは消える。受けた部門長が人の答えを待っている：人の答え待ち
+        ok(&send(&hub, &t.dev_head, &t.qa_head, "", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" })));
+        let h = last_order(&hub);
+        hub.status.set_waiting_for_test(&t.qa_head);
+        hub.org_patrol();
+        assert_eq!(order(&hub, r).stall, "", "引き継ぎがあれば、工程の待ちは付けない");
+        assert_eq!(order(&hub, h).stall, "human");
+        let l = hub.order_list(None, &json!({}));
+        assert_eq!(l["orders"][0]["stalled"]["label"], json!("人の答え待ち"), "{l}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

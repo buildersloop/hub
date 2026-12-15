@@ -307,6 +307,14 @@ impl ClaudeStatus {
         st.at = Some(Instant::now());
     }
 
+    /// 試験：その会話を「人の答えを待っている」にする（取り直すまで）
+    #[cfg(test)]
+    pub(crate) fn set_waiting_for_test(&self, session_id: &str) {
+        let mut st = self.state.lock();
+        st.map.get_or_insert_with(HashMap::new).insert(session_id.to_string(), Entry { status: "waiting".into(), waiting_for: String::new(), updated_at: 0, pid: None });
+        st.at = Some(Instant::now());
+    }
+
     /// true：Claude Code が「この会話は、人の答えを待っている」と知らせている（新しい情報のときだけ）。
     /// 会話の ID で探し、無ければ pid（自身と子孫）で探す（/clear などで、会話の ID が変わったとき）。
     pub fn waiting(&self, session_id: &str, pids: &[u32]) -> bool {

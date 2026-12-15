@@ -63,6 +63,41 @@ pub(crate) fn inbox_text_for_delivery(it: &InboxItem) -> String {
         ANY_DEPT_TAG.replace_all(&t, "").into_owned()
     }
 }
+/// 預かりの項目を見分ける印（受けた時刻・送り主・本文）。渡す直前の見直しで文（見出し）が変わっても、同じ項目と分かるように、文は入れない
+pub(crate) type InboxKey = (i64, Option<String>, Option<String>, Option<String>);
+pub(crate) fn inbox_key(it: &InboxItem) -> InboxKey {
+    (it.at, it.from.clone(), it.from_id.clone(), it.body.clone())
+}
+/// 預かりのうち、印の並び（keys）に当たる項目を、預かりの順に選ぶ（同じ印が 2 つあれば、2 つまで）
+pub(crate) fn inbox_pick(cur: &[InboxItem], keys: &[InboxKey]) -> Vec<InboxItem> {
+    let mut want: Vec<&InboxKey> = keys.iter().collect();
+    let mut out = Vec::new();
+    for it in cur {
+        let k = inbox_key(it);
+        if let Some(i) = want.iter().position(|w| **w == k) {
+            want.remove(i);
+            out.push(it.clone());
+        }
+    }
+    out
+}
+/// 打った項目だけを、預かりから外す（件数で頭から消さない。待つあいだに来た分・見直しで外れた分の数に左右されない）
+pub(crate) fn inbox_remove(ib: &mut Vec<InboxItem>, done: &[InboxKey]) {
+    let mut want: Vec<&InboxKey> = done.iter().collect();
+    ib.retain(|it| {
+        let k = inbox_key(it);
+        match want.iter().position(|w| **w == k) {
+            Some(i) => {
+                want.remove(i);
+                false
+            }
+            None => true,
+        }
+    });
+}
+fn inbox_join(items: &[InboxItem]) -> String {
+    items.iter().map(inbox_text_for_delivery).collect::<Vec<_>>().join("\n\n")
+}
 static MODEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").unwrap());
 
 pub fn clean_launch(x: &LaunchConfig) -> Result<LaunchConfig> {
@@ -191,6 +226,9 @@ pub struct Hub {
     pub(crate) test_transcripts: Mutex<HashMap<String, PathBuf>>,
     #[cfg(test)]
     pub(crate) test_sent_ready: Mutex<Option<Vec<(String, String)>>>,
+    /// 試験：send_when_ready に渡した SendOpts も取っておく（test_sent_ready が Some のときだけ。打つ直前の見直し・打ったあとを、試験が手で動かす）
+    #[cfg(test)]
+    pub(crate) test_send_opts: Mutex<Option<Vec<(String, SendOpts)>>>,
 }
 
 pub struct SendOpts {
@@ -199,10 +237,12 @@ pub struct SendOpts {
     pub on_typed: Option<Box<dyn FnOnce() + Send>>,
     pub on_sent: Option<Box<dyn FnOnce(bool) + Send>>,
     pub on_give_up: Option<Box<dyn FnOnce(&'static str) + Send>>,
+    /// 打つ直前に、もう一度確かめる（V10：台帳と関係）。打つ文を返す。None なら打たない（on_give_up("dropped")）
+    pub recheck: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
 }
 impl Default for SendOpts {
     fn default() -> Self {
-        Self { timeout: Duration::from_secs(90), agent_origin: false, on_typed: None, on_sent: None, on_give_up: None }
+        Self { timeout: Duration::from_secs(90), agent_origin: false, on_typed: None, on_sent: None, on_give_up: None, recheck: None }
     }
 }
 
@@ -278,6 +318,8 @@ impl Hub {
             test_transcripts: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_sent_ready: Mutex::new(None),
+            #[cfg(test)]
+            test_send_opts: Mutex::new(None),
         });
         hub.sync_attached();
         (hub, rx)
@@ -880,10 +922,17 @@ impl Hub {
                 let text = format!("{}{}{}", prompt_tag, if coord { COORDINATION } else { "" }, p);
                 let hub = self.clone();
                 let name = sess.name.clone();
+                // V10：台帳の【指示】つきの最初の指示（課長が作った課員）は、打つ直前に台帳と関係を見直す（待つあいだに取り消されたら、打たない）
+                let order_n = if a.order_tag.is_empty() { None } else { crate::orders::held_order_id(&text) };
+                let recheck: Option<Box<dyn FnOnce() -> Option<String> + Send>> = order_n.map(|n| {
+                    let (h, sid, t) = (self.clone(), id.clone(), text.clone());
+                    Box::new(move || h.org_first_order_ok(&sid, n).then_some(t)) as Box<dyn FnOnce() -> Option<String> + Send>
+                });
                 self.send_when_ready(
                     &id,
                     text,
                     SendOpts {
+                        recheck,
                         agent_origin: by == By::Agent || a.agent_prompt || (by == By::Profile && !prompt_tag.is_empty()),
                         on_give_up: Some(Box::new(move |why| {
                             if why == "company-stop" {
@@ -1233,21 +1282,37 @@ impl Hub {
 
     // 預かった送信を、入力を受けられるようになったら渡す。確認の画面が出ているあいだは渡さない（承認の代わりにしない）。
     pub(crate) fn deliver_inbox(self: &Arc<Self>, id: &str) {
-        // V10：預かった【指示】は、渡す直前に台帳と関係を見直す（取り消された・役や宛先が変わったものは渡さず、台帳に残す。§3.4）
-        self.org_refresh_held(id);
-        let Some(s) = self.session(id) else { return };
-        let items = s.inbox.clone().unwrap_or_default();
-        if items.is_empty() || self.stopped_for(&s) || !self.delivering.lock().insert(id.to_string()) {
+        {
+            let Some(s) = self.session(id) else { return };
+            if s.inbox.as_ref().map(|x| x.is_empty()).unwrap_or(true) || self.stopped_for(&s) {
+                return;
+            }
+        }
+        // 渡している途中なら、何もしない（見直しもしない。渡している途中の分を、ほかの呼び出しが変えないように。渡し終わったら、残りを続けて渡す）
+        if !self.delivering.lock().insert(id.to_string()) {
             return;
         }
+        // V10：預かった【指示】は、渡す直前に台帳と関係を見直す（取り消された・役や宛先が変わったものは渡さず、台帳に残す。§3.4）。
+        // delivering に入れたあとに 1 回と、打つ直前（recheck）に 1 回
+        self.org_refresh_held(id);
+        let s = match self.session(id) {
+            Some(s) if !self.stopped_for(&s) && s.inbox.as_ref().map(|x| !x.is_empty()).unwrap_or(false) => s,
+            _ => {
+                self.delivering.lock().remove(id);
+                return;
+            }
+        };
+        let items = s.inbox.clone().unwrap_or_default();
         // まとめて 1 回で渡す（続けて送ると、Claude Code が 1 つの入力にまとめてしまうため）
-        let text = items.iter().map(inbox_text_for_delivery).collect::<Vec<_>>().join("\n\n");
-        let n = items.len();
+        let text = inbox_join(&items);
+        // この回に渡す項目（打つ直前の見直しで、減ることがある）。打ったあとは、件数ではなく、この項目を選んで預かりから外す
+        let keys: Vec<InboxKey> = items.iter().map(inbox_key).collect();
+        let picked = Arc::new(Mutex::new(items));
         let name = clean_label(&s.name, 80);
-        let (h1, h2, h3) = (self.clone(), self.clone(), self.clone());
-        let (i1, i2, i3) = (id.to_string(), id.to_string(), id.to_string());
+        let (h0, h1, h2, h3) = (self.clone(), self.clone(), self.clone(), self.clone());
+        let (i0, i1, i2, i3) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
+        let (p0, p1, p2, p3) = (picked.clone(), picked.clone(), picked.clone(), picked);
         let name2 = name.clone();
-        let items_for_log = items.clone();
         let sess_for_log = s.clone();
         self.send_when_ready(
             id,
@@ -1255,12 +1320,25 @@ impl Hub {
             SendOpts {
                 timeout: Duration::from_secs(120),
                 agent_origin: true,
+                recheck: Some(Box::new(move || {
+                    // 打つ直前：もう一度、台帳と関係を見直し、この回に選んだ分のうち、まだ預かりにあるものだけを打つ（待つあいだに来た分は、次の回）
+                    h0.org_refresh_held(&i0);
+                    let cur = h0.session(&i0).and_then(|s| s.inbox).unwrap_or_default();
+                    let now = inbox_pick(&cur, &keys);
+                    if now.is_empty() {
+                        p0.lock().clear();
+                        return None;
+                    }
+                    let t = inbox_join(&now);
+                    *p0.lock() = now;
+                    Some(t)
+                })),
                 on_typed: Some(Box::new(move || {
-                    // 文字を打った時点で、預かりから外す（同じ文を二度打たない）
+                    // 文字を打った時点で、打った項目を預かりから外す（同じ文を二度打たない。待つあいだに来た分は残す）
+                    let done: Vec<InboxKey> = p1.lock().iter().map(inbox_key).collect();
                     let _ = h1.with_session(&i1, |s| {
                         if let Some(ib) = s.inbox.as_mut() {
-                            let k = n.min(ib.len());
-                            ib.drain(..k);
+                            inbox_remove(ib, &done);
                         }
                     });
                     h1.store.save();
@@ -1270,8 +1348,9 @@ impl Hub {
                     h2.delivering.lock().remove(&i2);
                     h2.inbox_noticed.lock().remove(&i2);
                     if ok {
-                        h2.audit("Hub", "inbox", &format!("「{name}」に、預かっていた {n} 件を渡しました"));
-                        for it in &items_for_log {
+                        let done = p2.lock().clone();
+                        h2.audit("Hub", "inbox", &format!("「{name}」に、預かっていた {} 件を渡しました", done.len()));
+                        for it in &done {
                             let (from_name, from_id, body) = Self::inbox_log_parts(it);
                             h2.record_send_log(&sess_for_log, &from_name, &from_id, "delivered", &body);
                         }
@@ -1283,6 +1362,15 @@ impl Hub {
                 })),
                 on_give_up: Some(Box::new(move |why| {
                     h3.delivering.lock().remove(&i3);
+                    if why == "dropped" {
+                        // 打つ直前の見直しで、この回の分が無くなった（台帳で取り消された など。台帳に残してある）。残りがあれば、続けて渡す
+                        let more = h3.session(&i3).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
+                        if more {
+                            h3.deliver_inbox(&i3);
+                        }
+                        return;
+                    }
+                    let n = h3.session(&i3).and_then(|s| s.inbox).map(|x| x.len()).unwrap_or(0).max(p3.lock().len());
                     if h3.inbox_noticed.lock().insert(i3.clone()) {
                         let (a, b) = if why == "prompt" {
                             ("確認の画面が出ています", "確認に答えると、渡します。")
@@ -1302,6 +1390,7 @@ impl Hub {
                         });
                     }
                 })),
+                ..Default::default()
             },
         );
     }
@@ -1545,13 +1634,16 @@ impl Hub {
             let mut g = self.test_sent_ready.lock();
             if let Some(v) = g.as_mut() {
                 v.push((id.to_string(), text));
+                if let Some(o) = self.test_send_opts.lock().as_mut() {
+                    o.push((id.to_string(), opts));
+                }
                 return;
             }
         }
         let hub = self.clone();
         let id = id.to_string();
         std::thread::spawn(move || {
-            let SendOpts { timeout, agent_origin, on_typed, on_sent, on_give_up } = opts;
+            let SendOpts { timeout, agent_origin, on_typed, on_sent, on_give_up, recheck } = opts;
             let t0 = Instant::now();
             std::thread::sleep(Duration::from_millis(1500));
             loop {
@@ -1611,6 +1703,19 @@ impl Hub {
                             }
                         }
                     }
+                    // 打つ直前に、もう一度確かめる（V10：待っているあいだに台帳で取り消された【指示】などを、打たない）
+                    let text = match recheck {
+                        Some(f) => match f() {
+                            Some(t) => t,
+                            None => {
+                                if let Some(g) = on_give_up {
+                                    g("dropped");
+                                }
+                                return;
+                            }
+                        },
+                        None => text,
+                    };
                     hub.type_and_submit(&id, &text, true, on_sent);
                     if let Some(f) = on_typed {
                         f();
@@ -1744,7 +1849,8 @@ impl Hub {
                 let unit = Self::unit_of_locked(&d, &hq, x).map(|u| unit_label(&u.name)).unwrap_or_default();
                 // V10 の役（Hub が割り出した値。orgRole：president・secretary・head・chief・member・dept・oldLead・空）
                 let r = Self::org_role_locked(&d, &hq, x);
-                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "unit": unit, "orgRole": r.key(), "orgRoleLabel": Self::org_role_label_locked(&d, &r), "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
+                // 担当（duty。課長が付けた、表示用のデータ）
+                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "unit": unit, "orgRole": r.key(), "orgRoleLabel": Self::org_role_label_locked(&d, &r), "duty": crate::orders::duty_of(x), "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
             })
             .collect()
     }

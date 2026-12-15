@@ -1189,7 +1189,8 @@ async function coLedger() {
       el('td', {}, el('div', { textContent: o.title }),
         el('div', { className: 'codim', textContent: [o.kindLabel, o.businessName || o.business, o.unitName].filter(Boolean).join('・') }),
         ...(last && last.note ? [el('div', { className: 'codim', textContent: `最後：${last.whoName || last.who}「${last.note}」` })] : [])),
-      el('td', {}, el('div', { textContent: `${o.from.name || '—'} → ${o.to.name || '—'}` }), el('div', { className: 'codim', textContent: `${o.from.role || '役なし'} → ${o.to.role || '役なし'}` })),
+      el('td', {}, el('div', { textContent: `${o.from.name || '—'} → ${o.to.name || '—'}` }), el('div', { className: 'codim', textContent: `${o.from.role || '役なし'} → ${o.to.role || '役なし'}` }),
+        ...(o.to.duty ? [el('div', { className: 'codim', textContent: `受けた人の担当：${o.to.duty}` })] : [])),
       el('td', { className: ORDER_STATE_CLS[o.state] || '', textContent: o.stateLabel + (o.resultLabel && ['reported', 'done'].includes(o.state) ? `（${o.resultLabel}）` : '')
         + (!o.returns ? '' : o.state === 'returned' ? `（${o.returns} 回目）` : `（差し戻し ${o.returns} 回）`) }),
       el('td', { textContent: o.kind === 'root' ? `${(o.gates || []).map(gateName).join(' → ')} → 社長の確認${open ? `（いま：${o.gateLabel}）` : ''}` : '' }),
