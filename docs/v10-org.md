@@ -512,7 +512,7 @@ Hub が 1 分ごとに見回り、印を付ける。止まっているものを�
 22. **画面のための IPC を 2 つ足した**：`org:clearOldLead`（前の版の社長の役を外す）と、`company:unitUpsert` の `chief`（`org:setChief` と同じ確かめ方）。どちらも人の画面だけ。
 23. **合わなくなった印を、Hub が片付ける**：部門・課を変えた・全社の事業を移した・部門長を付けたときに、効かなくなった `orgHeads`・課の `chief` を消す（あとで値が合っても、黙って役に戻らないように）。
 24. **前の版で預かった連絡の部門の見出しは、すべて外して渡す**（§2.7 の最後の行）。V10 で預かったものには印（`tagV10`）を付け、印の無いものの【送信元の部門：…】を外す。
-25. **`package.json` の版は変えない**（中身は V8 の Electron 版で、`npm test` が CHANGELOG の V8 の節を確かめるため）。Rust 版の版は `hub-rs/Cargo.toml` と `tauri.conf.json`。CHANGELOG の試験は、まだ出していない V10 を「次の版」の節で確かめる。
+25. **`package.json` の版は変えない**（中身は V8 の Electron 版で、`npm test` が CHANGELOG の V8 の節を確かめるため）。Rust 版の版は `hub-rs/Cargo.toml` と `tauri.conf.json`。CHANGELOG の試験は、作っているあいだは「次の版」の節で確かめ、出すときに「## V10（10.0.0）」の節に移した（`changelog.rs` の `UNRELEASED_BUILDS` から V10 を外した）。
 
 **② を作るときに、設計から変えたこと（どれも安全な側）**
 

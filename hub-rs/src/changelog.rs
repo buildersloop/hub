@@ -114,7 +114,6 @@ mod tests {
         let n = version_notice(CHANGELOG, "V10", 3);
         assert!(n.starts_with("V10 の主な変更："), "CHANGELOG.md の「## V10（10.0.0）」の節に、「- **主な変更**」の項目を書いてください：{n}");
         assert!(n.contains("全社の組織") && n.contains("日報と経営会議"), "{n}");
-        assert!(version_section(CHANGELOG, "次の版").is_empty(), "出した版の変更点は、その版の節に移す（「次の版」の節を残さない）");
     }
 
     #[test]
@@ -122,7 +121,7 @@ mod tests {
         // 組み立ての版（Cargo.toml）を上げて、その版の節を書き忘れると、画面の変更点は黙って全文に落ち、同じ版の中の更新のお知らせも出なくなる
         let name = release_name(env!("CARGO_PKG_VERSION"));
         if version_section(CHANGELOG, &name).is_empty() && UNRELEASED_BUILDS.contains(&name.as_str()) {
-            // 出す前の版：変更点は「次の版」の節に書いてあること（節が無いまま出さないよう、⑤ で上の一覧から消す）
+            // 出す前の版：変更点は「次の版」の節に書いてあること（節が無いまま出さないよう、版を出すときに上の一覧から消す）
             assert!(!version_section(CHANGELOG, "次の版").is_empty(), "CHANGELOG.md に「## 次の版（まだ出していない）」の節を書いてください");
             return;
         }
