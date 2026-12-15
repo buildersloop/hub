@@ -1024,7 +1024,7 @@ async function refreshCompanyBadge() {
   const changed = JSON.stringify(S.company) !== JSON.stringify(r.value);
   S.company = r.value;
   const p = r.value.pending, u = r.value.unverified;
-  const parts = [...(r.value.globalStop ? ['⏸ 全体停止中'] : []), ...(r.value.plans ? ['📝 計画 ' + r.value.plans] : []), ...(p ? ['承認待ち ' + p] : []), ...(u ? ['⚠ ' + u] : [])];
+  const parts = [...(r.value.globalStop ? ['⏸ 全体停止中'] : []), ...(r.value.proposals ? ['⚠ 組織の変更案 ' + r.value.proposals] : []), ...(r.value.plans ? ['📝 計画 ' + r.value.plans] : []), ...(p ? ['承認待ち ' + p] : []), ...(u ? ['⚠ ' + u] : [])];
   const b = $('#btnCompany');
   b.textContent = '🏛 経営' + (parts.length ? `（${parts.join('・')}）` : '');
   b.classList.toggle('attn', parts.length > 0);
@@ -1182,6 +1182,9 @@ async function coAll(ov) {
   const out = [el('p', { textContent: 'あなた（オーナー）の仕事は、目標を書く・承認する・日報を読む、の 3 つです。社長（Claude Code）は全社で 1 人で、全体・戦略に指定した事業にいます。社長は部門長に、部門長は課長に、課長は課員に頼みます（Hub が関係を確かめて、台帳に記録します）。秘書は、あなた付きの補佐です（承認・却下・停止はしません）。' }),
     el('div', { className: 'cobox' + (ov.globalStop ? ' stop' : '') }, el('div', { className: 'corow' }, el('b', { textContent: ov.globalStop ? '⏸ 全体を停止しています' : '全体の緊急停止' }),
       el('span', { className: 'codim', textContent: 'すべての事業で、AI からのセッションの起動・入力・連絡を、Hub が断ります（人の画面の操作は、そのまま）。' }), el('span', { className: 'grow' }), globalStopBtn(ov.globalStop)))];
+  // V10.1：組織の変更案（orgprop.js）。案があるときだけ、組織図の上に出す
+  const props = typeof orgPropBox === 'function' ? await orgPropBox() : null;
+  if (props) out.push(props);
   out.push(O ? orgChart(O, sum) : el('div', { className: 'cobox warn', textContent: cr.error }));
   const badge = {
     ledger: sum.stalledOrders ? `⚠ ${sum.stalledOrders}` : sum.openOrders ? String(sum.openOrders) : '',

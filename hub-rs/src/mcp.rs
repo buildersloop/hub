@@ -347,6 +347,10 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
         "org_reports" => text(hub.org_reports(a)?),
         "org_metrics" => text(hub.org_metrics(a)?),
         "meeting_list" => text(hub.meeting_list(a)?),
+        // ---- 組織の変更案（V10.1。orgprop.rs）：AI は提案まで（org_propose）と、読むだけ（org_proposals）。確かめた呼び出し元（caller）で受ける。
+        // 反映・却下は、人の画面（IPC）だけで、ここからは呼ばない（不変条件 16 の例外 ④）
+        "org_propose" => text(hub.org_propose(caller, a)?),
+        "org_proposals" => text(hub.org_proposals(caller, a)?),
         "ui_layout" => {
             let cols = a.get("cols").and_then(|v| v.as_u64()).filter(|n| (1..=4).contains(n)).ok_or_else(|| anyhow!("cols は 1〜4"))?;
             let mut p = serde_json::Map::new();
@@ -861,7 +865,7 @@ mod tests {
 
     #[test]
     fn tool_definitions_match_v8() {
-        assert_eq!(TOOLS.len(), 63);
+        assert_eq!(TOOLS.len(), 65);
         // MCP に、CLAUDE.md を直接書き換えるツール・安全に関わる設定を変えるツール・接続（秘密の値）を扱うツールを足さない（不変条件 2・3・8）
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
@@ -948,18 +952,38 @@ mod tests {
             "meetings::ipc",
             "MEETING_START_PROMPT",
             "org_metrics_tick",
+            // V10.1：組織の変更案の反映・却下・画面の一覧は、人の画面（IPC）だけ
+            "org_proposal_apply",
+            "org_proposal_reject",
+            "org_proposal_get",
+            "org_proposals_ui",
+            "proposalApply",
+            "proposalReject",
+            "orgprop::ipc",
+            "prop_apply_item",
         ] {
             assert!(!code.contains(bad), "mcp.rs に {bad} を呼ばない");
         }
         // V10 ③：日報・数字・会議の道具は 5 つで、書き込みは daily_report・meeting_record だけ（ほかは読むだけ）
         let mut v10m: Vec<&str> = TOOLS.iter().filter_map(|t| t["name"].as_str()).filter(|n| n.starts_with("org_") || n.starts_with("meeting_") || n.starts_with("daily_")).collect();
         v10m.sort();
-        assert_eq!(v10m, vec!["daily_report", "meeting_list", "meeting_record", "org_metrics", "org_reports"]);
+        // V10.1：組織の変更案は、提案（org_propose）と読むだけ（org_proposals）。反映・却下の道具は足さない（不変条件 2・16 の例外 ④）
+        assert_eq!(v10m, vec!["daily_report", "meeting_list", "meeting_record", "org_metrics", "org_proposals", "org_propose", "org_reports"]);
+        for t in TOOLS.iter() {
+            let n = t["name"].as_str().unwrap();
+            assert!(!(n.contains("apply") || n.contains("reject") || n.contains("approve")), "反映・却下・承認の道具を足さない：{n}");
+        }
+        let op = TOOLS.iter().find(|t| t["name"] == json!("org_propose")).unwrap();
+        let mut op_props: Vec<&String> = op["inputSchema"]["properties"].as_object().unwrap().keys().collect();
+        op_props.sort();
+        assert_eq!(op_props, vec!["items", "reason", "title"], "org_propose が受けるのは、題・理由・項目だけ");
+        let kinds: Vec<&str> = op["inputSchema"]["properties"]["items"]["items"]["properties"]["type"]["enum"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert_eq!(kinds, crate::orgprop::TYPES.to_vec(), "案の種類は、組織の形だけ");
         for (tool, call) in [("org_reports", "hub.org_reports(a)"), ("org_metrics", "hub.org_metrics(a)"), ("meeting_list", "hub.meeting_list(a)")] {
             let arm = code.split(&format!("\"{tool}\" => ")).nth(1).and_then(|x| x.lines().next()).unwrap_or("");
             assert_eq!(arm, format!("text({call}?),"), "{tool} は読むだけ");
         }
-        for tool in ["daily_report", "meeting_record"] {
+        for tool in ["daily_report", "meeting_record", "org_propose", "org_proposals"] {
             let arm = code.split(&format!("\"{tool}\" => ")).nth(1).and_then(|x| x.lines().next()).unwrap_or("");
             assert!(arm.contains("(caller, a)"), "{tool} は、確かめた呼び出し元（caller）で書く：{arm}");
             assert!(!arm.contains("sv(a"), "{tool} は、名乗り（from）を使わない：{arm}");

@@ -337,6 +337,14 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     check('V10：session_create の dept だけの指定は断る（課員は課長が unit で作る）', or.isError === true && /dept/.test(txt(or)), txt(or));
     const tl = (await client.listTools()).tools;
     check('V10：台帳の道具（order_update・order_list）がある', ['order_update', 'order_list'].every((n) => tl.some((t) => t.name === n)), tl.length + ' 個');
+    // V10.1：組織の変更案（AI は提案まで。確かめた呼び出し元だけ。反映・却下は人の画面だけで、道具は無い）
+    if (tl.some((t) => t.name === 'org_propose')) {
+      or = await call('org_propose', { from: ORG.pres, title: 'e2e の案', reason: '試験', items: [{ type: 'install', business: 'orgapp' }] });
+      check('V10.1：名乗り・未確認の AI は、組織の変更案を出せない', or.isError === true && /名乗り・未確認/.test(txt(or)), txt(or));
+      const opl = JSON.parse(txt(await call('org_proposals', {})));
+      check('V10.1：org_proposals は読める（名乗り・未確認には、自分の案を出さない）', Array.isArray(opl.mine) && opl.mine.length === 0 && Array.isArray(opl.others) && opl.openMax === 5, JSON.stringify(opl).slice(0, 200));
+      check('V10.1：組織の変更案の、反映・却下の道具は無い', !tl.some((t) => /apply|reject/.test(t.name)), tl.map((t) => t.name).filter((n) => n.startsWith('org_')).join(','));
+    }
   } else {
     console.log(`SKIP V10 の全社の組織（サーバーの版：${sver}）`);
   }

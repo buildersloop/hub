@@ -753,8 +753,9 @@ impl Hub {
             _ => bail!("kind は president・secretary・head・chief のどれか"),
         }
         let _one_at_a_time = self.company_role_lock.lock();
-        // 起動する事業・部門・役の呼び名・いまの役の人
-        let (biz, dept, label, unit_id, ex): (String, &'static str, String, String, Option<Session>) = {
+        // 起動する事業・部門・役の呼び名・最初の指示に入れる呼び名・いまの役の人。
+        // 最初の指示（見出しの無い文＝人の文として読まれる）には、課の名前（AI が付けられる）を入れず、部門と課の id にする（名前は whoami・directory で読む）
+        let (biz, dept, label, plabel, unit_id, ex): (String, &'static str, String, String, String, Option<Session>) = {
             let d = self.store.data.lock();
             if kind == "head" {
                 if hq.is_empty() {
@@ -762,7 +763,7 @@ impl Hub {
                 }
                 let Some(k) = ORG_DEPTS.iter().copied().find(|k| *k == key.trim()) else { bail!("部門は {} のどれか", ORG_DEPTS.join("・")) };
                 let ex = d.org_heads.get(k).and_then(|id| d.sessions.iter().find(|x| x.id == *id)).filter(|x| Self::org_role_locked(&d, &hq, x) == OrgRole::Head(k)).cloned();
-                (hq.clone(), k, head_label(k), String::new(), ex)
+                (hq.clone(), k, head_label(k), head_label(k), String::new(), ex)
             } else {
                 let u = d.units.iter().find(|u| u.id == key.trim()).cloned().ok_or_else(|| anyhow!("課 {} がありません", clean_label(key, 40)))?;
                 if !Self::biz_live_pub(&d, &u.business_id) {
@@ -772,7 +773,8 @@ impl Hub {
                     bail!("先に、課の部門を決めてください（部門を決めるまで、課長を付けられません）")
                 };
                 let ex = d.sessions.iter().find(|x| x.id == u.chief).filter(|x| matches!(Self::org_role_locked(&d, &hq, x), OrgRole::Chief { unit: ref v, .. } if *v == u.id)).cloned();
-                (u.business_id.clone(), k, format!("{}（{}）課長", dept_def(k).map(|x| x.label).unwrap_or(""), unit_name(&u)), u.id.clone(), ex)
+                let dl = dept_def(k).map(|x| x.label).unwrap_or("");
+                (u.business_id.clone(), k, format!("{dl}（{}）課長", unit_name(&u)), format!("{dl}の課長（課 id={}）", u.id), u.id.clone(), ex)
             }
         };
         let b = self.company_biz(&biz)?;
@@ -795,7 +797,7 @@ impl Hub {
             }
         };
         if let Some(ex) = ex {
-            let prompt = format!("{}{}", rules_prefix(&ex), role_start_prompt(&label));
+            let prompt = format!("{}{}", rules_prefix(&ex), role_start_prompt(&plabel));
             return self.start_role_session(&ex, prompt, "始める準備の指示");
         }
         // 役の人がいない：新しく作り（起動はまだ）、役を付けてから、起動する
@@ -821,7 +823,7 @@ impl Hub {
         self.store.save();
         self.audit("人", "org", &format!("{label}を新しく作りました"));
         let s = self.session(&sid).ok_or_else(|| anyhow!("セッションがありません"))?;
-        let prompt = format!("{}{}", rules_prefix(&s), role_start_prompt(&label));
+        let prompt = format!("{}{}", rules_prefix(&s), role_start_prompt(&plabel));
         let mut r = self.start_role_session(&s, prompt, "始める準備の指示")?;
         r["action"] = json!("created");
         self.emit_ui();

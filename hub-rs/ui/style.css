@@ -269,3 +269,25 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .off-tip .off-tm { color:#a0a8b8; font-size:11px; line-height:1.6; }
 .off-tip .off-td { margin-top:5px; padding-top:5px; border-top:1px solid #333844; color:#c8d0dc; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .off-tip .off-th { margin-top:4px; color:#6f7787; font-size:10px; }
+/* 組織の変更案（V10.1。orgprop.js）：長い題・名前・パスは折り返す。目標の全文は、いま／案を並べる（狭い幅では縦に） */
+.opbox .opwrap { margin:4px 0; }
+.opstate { display:inline-block; font-size:11px; padding:0 7px; border-radius:8px; background:#37373d; flex:none; }
+.opstate.pending { background:#5a4a1e; color:#f0d58a; } .opstate.partial { background:#5a3a1e; color:#f0c08a; }
+.opstate.applied { background:#1f4a3f; color:#9fe0cc; } .opstate.rejected, .opstate.expired { background:#333; color:var(--dim); }
+.optitle { font-weight:700; min-width:0; word-break:break-word; overflow-wrap:anywhere; }
+.opmeta, .opreason { word-break:break-word; overflow-wrap:anywhere; }
+.opreason { font-size:12px; color:#c8c8c8; }
+.opdetail { margin:0 0 8px 18px; }
+.opfull { margin:6px 0; } .opreasonfull { white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; background:#141414; border:1px solid #333; border-radius:4px; padding:6px 8px; max-height:160px; overflow:auto; font-size:12px; }
+.opitem { display:flex; gap:8px; align-items:flex-start; padding:6px 8px; margin:4px 0; border:1px solid #3a3a3a; border-radius:5px; background:#1c1c1c; }
+.opitem.warn { border-color:#6b5a2a; } .opitem.done { opacity:.75; border-color:#2f4f45; }
+.card label.opck { margin:3px 0 0; } .card label.opck input { width:auto; margin:0; }
+.opchg { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; font-size:12px; line-height:1.6; }
+.opnow, .opnext { min-width:0; word-break:break-word; overflow-wrap:anywhere; } .opnow { color:var(--dim); } .opnext { color:#e8e8e8; } .oparrow { color:var(--acc); flex:none; }
+.opres { font-size:12px; margin-top:2px; word-break:break-word; } .opres.ok { color:#9fe0cc; } .opres.ng { color:#f0a0a0; }
+.opgoals > summary { cursor:pointer; color:var(--acc); font-size:12px; }
+.opgoalsgrid { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:8px; }
+.opgoalsgrid .copre { max-height:260px; }
+.cobox.opok { border-color:#2f4f45; }
+.opdone > summary { cursor:pointer; color:var(--dim); font-size:12px; margin-top:6px; }
+.opbtns { margin-top:8px; }

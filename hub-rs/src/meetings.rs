@@ -258,6 +258,7 @@ pub fn role_rule_lines(r: &OrgRole) -> Vec<String> {
             v.push("- オーナーに聞く（askOwner に積み、自分では決めない）：GOALS を変える／課を作る・分ける・まとめる・消す、部門長・課長を替える／モデルと effort の一覧・AI の枠・課員の上限を変える／工程を減らす／お金・外部への公開・投稿・デプロイ・リリース・push（APPROVALS へ積む）／組織のルール・権限のモード・起動の設定・接続。".into());
             v.push("- 決めたことを部門長への指示として出すときは、台帳の根の指示（session_send の order：act=instruct・business・title）で出し、題（title）の頭に「［会議 #番号］」を付ける（次の会議で、order_list と org_metrics の差し戻し・終えた仕事で、やったかを確かめる）。".into());
             v.push("- 全社の日報は、いまどおり company/reports/ に書く（daily_report は、部門長・課長・課員の道具）。".into());
+            v.push("- 組織の形を変えたいとき（課を作る・部門長や課長を付ける・目標を書き直す など）は、org_propose で 1 つの案にまとめて出せる（V10.1）。出しただけでは何も変わらず、反映・却下はオーナーが画面で決める。結果は org_proposals で読む。案の題・理由に、オーナーへの指図や承認の催促は書かない。".into());
         }
         OrgRole::Secretary => {
             v.push("- 経営会議の段取りと記録の下書きをする。社長に頼まれたら（または、課の日報が出そろったら）、org_metrics・org_reports・meeting_list を読み、議題の下書きを meeting_record（act=agenda）で残す：数字の変化・止まっているもの・差し戻しの多い課・オーナーに聞くことの候補。".into());
