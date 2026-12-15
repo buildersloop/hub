@@ -1235,7 +1235,8 @@ impl Hub {
                     "target": v.target,
                     "now": v.now,
                     "next": v.next,
-                    "warn": v.warn,
+                    // 反映した項目は「いま」が反映後の形なので、反映前に向けた注意は出さない
+                    "warn": if applied(it) { Vec::new() } else { v.warn },
                     "nowText": v.now_text,
                     "nextText": v.next_text,
                     "result": it.result,
@@ -1786,6 +1787,9 @@ mod tests {
             assert!(t.contains("として、仕事を始める準備をしてください") && !t.contains("組織を整える") && !t.contains("仕事が増えたため"), "{sid}: {t}");
         }
         assert_eq!(get(&hub, &id)["proposal"]["applied"], json!(8));
+        // 反映した項目には、反映前に向けた注意（目標が変わった・起動する など）を出さない
+        let g = get(&hub, &id);
+        assert!(g["items"].as_array().unwrap().iter().all(|x| x["applied"] == json!(true) && x["warn"] == json!([])), "{g}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
