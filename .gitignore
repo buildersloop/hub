@@ -7,3 +7,5 @@ smoke.out
 # 持ち主の手元だけのもの（公開しない）：個人のパス・運用の記録
 CLAUDE.local.md
 private/
+# 経営の仕組み（社長 AI）のファイル：このリポジトリは公開なので、事業の目標・判断・日報（company/）を入れない
+/company/
