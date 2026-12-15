@@ -311,6 +311,15 @@ fn prune_index(ix: &mut Index) {
 }
 
 /// 今日、開いた会議の数
+/// オフィス（V10 ④。人の画面だけの ui:office・ui:officeOrg）：目次だけを読む（書かない・時間切れの処理もしない）。
+/// 開いている会議（開いて 2 時間を過ぎたものは、閉じたとみなす）の (番号, 開いた時刻) と、印の無い「持ち主が決めること」の数。目次が壊れていれば、無いとみなす
+pub(crate) fn office_meeting_in(d: &crate::store::Data, now: i64) -> (Option<(u64, i64)>, usize) {
+    let Some(v) = d.extra.get("meetings").filter(|v| !v.is_null()) else { return (None, 0) };
+    let Ok(ix) = serde_json::from_value::<Index>(v.clone()) else { return (None, 0) };
+    let open = ix.items.iter().rev().find(|x| x.state == "open" && now - x.opened_at < MEETING_TIMEOUT_MS).map(|x| (x.no, x.opened_at));
+    (open, ix.items.iter().map(|x| x.ask_open).sum())
+}
+
 fn opens_today(ix: &Index, now: i64) -> usize {
     let today = local_day(now);
     ix.items.iter().filter(|x| x.opened_at > 0 && local_day(x.opened_at) == today).count()

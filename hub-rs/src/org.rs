@@ -321,7 +321,44 @@ impl Hub {
     // ---- 役を付ける・外す・初めて起動する（人の画面の IPC だけ。MCP からは呼ばない。不変条件 16）
 
     /// 組織図（画面用）：全社の事業・社長・秘書・部門長・課（部門・課長・工程・課員・候補・⚠）・前の版の社長
+    /// V10 ④：人ごとに、いま受けている指示（`order`：番号・題・段階・止まりの印。無ければ null）と、組織図の人（社長・秘書・部門長・課長・課員）には
+    /// 次の起動のモデル（`model`。空ならいつもの既定）、課に課員の数の上限（`limit`）も添える
     pub fn org_chart(&self) -> Value {
+        let mut out = self.org_chart_locked();
+        // 起動の設定は、データの鍵を取り直して読む（launch_of）ので、組織図を作ったあとで足す
+        let model_of = |v: &mut Value| {
+            if let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) {
+                if let Some(s) = self.session(&id) {
+                    v["model"] = json!(self.launch_of(&s).model.unwrap_or_default());
+                }
+            }
+        };
+        for k in ["president", "secretary"] {
+            if let Some(v) = out.get_mut(k).filter(|v| v.is_object()) {
+                model_of(v);
+            }
+        }
+        if let Some(hs) = out.get_mut("heads").and_then(|v| v.as_array_mut()) {
+            for h in hs {
+                if let Some(v) = h.get_mut("head").filter(|v| v.is_object()) {
+                    model_of(v);
+                }
+            }
+        }
+        if let Some(us) = out.get_mut("units").and_then(|v| v.as_array_mut()) {
+            for u in us {
+                if let Some(v) = u.get_mut("chief").filter(|v| v.is_object()) {
+                    model_of(v);
+                }
+                if let Some(ms) = u.get_mut("members").and_then(|v| v.as_array_mut()) {
+                    ms.iter_mut().for_each(model_of);
+                }
+            }
+        }
+        out
+    }
+
+    fn org_chart_locked(&self) -> Value {
         let d = self.store.data.lock();
         let hq = Self::hq_id_locked(&d);
         let person = |x: &Session| -> Value {
@@ -335,6 +372,7 @@ impl Hub {
                 "orgRoleLabel": Self::org_role_label_locked(&d, &r),
                 "duty": crate::orders::duty_of(x),
                 "status": if self.ptys.is_running(&x.id) { "running" } else { "stopped" },
+                "order": crate::orders::order_brief(&d, &x.id),
             })
         };
         let find_role = |want: &OrgRole| d.sessions.iter().find(|x| Self::org_role_locked(&d, &hq, x) == *want).map(&person);
@@ -412,6 +450,7 @@ impl Hub {
                     "gatesSet": u.gates.is_some(),
                     "launch": u.launch.clone().map(|l| json!({ "model": l.model, "effort": l.effort })).unwrap_or(Value::Null),
                     "members": inside.iter().map(|x| person(x)).collect::<Vec<_>>(),
+                    "limit": d.settings.agent_launch.members_eff(),
                     "chiefCandidates": chief_cands,
                     // 前の版の設定（読むだけ。V10 では使わない）
                     "oldShared": u.shared,

@@ -13,6 +13,7 @@ use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversatio
 use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
 use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, unit_label, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
+use crate::org::OrgRole;
 use crate::guard::{
     control_char_in, has_invisible, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, mark_invisible, permission_words_in,
     to_terminal_input, KEYS,
@@ -1506,7 +1507,8 @@ impl Hub {
                 }
             }
             if let Some(v) = p.get("officeLayout") {
-                if !matches!(v.as_str(), Some("rooms") | Some("floor")) {
+                // dept：部門ごと（V10 の既定）・rooms：事業ごとの部屋・floor：大きなフロア
+                if !matches!(v.as_str(), Some("dept") | Some("rooms") | Some("floor")) {
                     p.remove("officeLayout");
                 }
             }
@@ -2738,11 +2740,12 @@ impl Hub {
     }
     /// verified=false（共通の合言葉からの名乗り）：連絡の記録・預かり・オフィスには、送り主の ID を残さず、名前に「（名乗り・未確認）」を付ける
     pub fn send_from_agent_v(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool) -> Result<Value> {
-        self.send_from_agent_o(id, text, enter, raw_text, from, verified, false)
+        self.send_from_agent_o(id, text, enter, raw_text, from, verified, false, None)
     }
     /// org_wake：台帳の関係で、休んでいる部門長・課長を起こしてよい連絡（直属の上の【指示】・直属の部下の【報告】・確かめた引き継ぎ。Hub が確かめたもの）
+    /// talk：台帳の【指示】【報告】のとき、オフィスの吹き出し（#番号と題の頭。V10 ④）。None なら、いつもの文の頭
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_from_agent_o(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool, org_wake: bool) -> Result<Value> {
+    pub(crate) fn send_from_agent_o(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool, org_wake: bool, talk: Option<&OfficeTalk>) -> Result<Value> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         Self::assert_agent_input_ok(&s)?;
         self.assert_session_not_stopped(&s, "入力・連絡")?;
@@ -2775,7 +2778,7 @@ impl Hub {
             let (from_name, from_id) = self.resolve_from_sender_v(from, verified);
             let mut r = self.queue(id, text, if running { "starting" } else { "stopped" }, &from_name, &from_id, raw)?;
             self.record_send_log(&s, &from_name, &from_id, "queued", raw);
-            self.emit_office_talk(&from_id, &s.id, raw);
+            self.emit_office_talk(&from_id, &s.id, raw, talk);
             // 部門長・課長は、ふつうの連絡では起こさない（預かるだけ）。起こすのは、直属の上の【指示】・直属の部下の【報告】・確かめた引き継ぎ（台帳。§4.4）と、
             // 直属の上の session_resume・人の画面だけ（どれも AI の枠の中）
             // 役は「戻したときの役」で見る（人が事業〔全社の事業を含む〕を片付けても、部門長・課長が「部門のみ」に見えて、ふつうの連絡で起きないように）
@@ -2814,7 +2817,7 @@ impl Hub {
         if ok {
             let (from_name, from_id) = self.resolve_from_sender_v(from, verified);
             self.record_send_log(&s, &from_name, &from_id, "sent", raw);
-            self.emit_office_talk(&from_id, &s.id, raw);
+            self.emit_office_talk(&from_id, &s.id, raw, talk);
         }
         Ok(json!(ok))
     }
@@ -3033,8 +3036,10 @@ impl Hub {
     /// オフィス表示用の状態（アーカイブしていない claude のセッションごと）
     /// 重い `claude agents --json` は起動せず、状態のファイルとプロセスの一覧を 1 回ずつだけ読む。
     /// 課（人が画面で決めたもの。#61）に入っていれば、島を課ごとに分けるため、unit（id・名前・全社で共有か）も返す（効いているものだけ。人の画面だけの IPC）。
+    /// V10 ④：役（`org`：種類・部門・呼び名。役なしなら付けない）・いま受けている指示（`order`：番号・題・段階・止まりの印。無ければ付けない）・
+    /// 会議中（`meeting`：開いている経営会議の番号。社長・秘書・部門長だけ）も足す。題・呼び名は 1 行に掃除した値（画面では textContent・canvas の文字だけで出す）
     pub fn office_state(&self) -> Value {
-        let (sessions, units): (Vec<Session>, HashMap<String, Value>) = {
+        let (sessions, units, extra): (Vec<Session>, HashMap<String, Value>, HashMap<String, Map<String, Value>>) = {
             let d = self.store.data.lock();
             let hq = Self::hq_id_locked(&d);
             let ss: Vec<Session> = d.sessions.iter().filter(|s| !s.archived && s.kind == "claude").cloned().collect();
@@ -3045,7 +3050,30 @@ impl Hub {
                     Self::unit_of_locked(&d, &hq, s).map(|u| (s.id.clone(), json!({ "id": u.id, "name": unit_label(&u.name), "shared": Self::unit_shared_eff(u, &hq) })))
                 })
                 .collect();
-            (ss, us)
+            let (meeting, _) = crate::meetings::office_meeting_in(&d, now_ms());
+            let ex = ss
+                .iter()
+                .map(|s| {
+                    let mut m = Map::new();
+                    let r = Self::org_role_locked(&d, &hq, s);
+                    if r != OrgRole::None {
+                        let dept = match &r {
+                            OrgRole::Head(k) | OrgRole::DeptOnly(k) | OrgRole::Chief { dept: k, .. } | OrgRole::Member { dept: k, .. } => *k,
+                            _ => "",
+                        };
+                        m.insert("org".into(), json!({ "role": r.key(), "dept": dept, "label": Self::org_role_label_locked(&d, &r) }));
+                        if let (Some((no, _)), OrgRole::President | OrgRole::Secretary | OrgRole::Head(_)) = (meeting, &r) {
+                            m.insert("meeting".into(), json!({ "no": no }));
+                        }
+                    }
+                    let o = crate::orders::order_brief(&d, &s.id);
+                    if !o.is_null() {
+                        m.insert("order".into(), o);
+                    }
+                    (s.id.clone(), m)
+                })
+                .collect();
+            (ss, us, ex)
         };
         let running: Vec<(String, Option<u32>)> = sessions
             .iter()
@@ -3076,10 +3104,40 @@ impl Hub {
                 if let Some(u) = units.get(&s.id) {
                     v["unit"] = u.clone();
                 }
+                if let Some(m) = extra.get(&s.id) {
+                    for (k, x) in m {
+                        v[k.as_str()] = x.clone();
+                    }
+                }
                 v
             })
             .collect();
         Value::Array(items)
+    }
+
+    /// オフィスの組織（V10 ④。人の画面だけの ui:officeOrg。読むだけ）：部門ごとの課（島の名札と、課員のいない課の空の島）・
+    /// 開いている指示と止まっている指示の数・印の無い「持ち主が決めること」の数・開いている経営会議
+    pub fn office_org(&self) -> Value {
+        let d = self.store.data.lock();
+        let hq = Self::hq_id_locked(&d);
+        let units: Vec<Value> = d
+            .units
+            .iter()
+            .filter(|u| crate::store::ORG_DEPTS.contains(&u.dept.as_str()) && d.businesses.iter().any(|b| b.id == u.business_id && !b.archived))
+            .map(|u| {
+                let chief = d.sessions.iter().find(|s| !s.archived && s.id == u.chief && matches!(Self::org_role_locked(&d, &hq, s), OrgRole::Chief { .. })).map(|s| s.id.clone());
+                json!({ "id": u.id, "name": unit_label(&u.name), "dept": u.dept, "business": u.business_id, "shared": Self::unit_shared_eff(u, &hq), "chief": chief })
+            })
+            .collect();
+        let open: Vec<&crate::store::Order> = d.orders.iter().filter(|o| crate::orders::is_open(o)).collect();
+        let (meeting, asks) = crate::meetings::office_meeting_in(&d, now_ms());
+        json!({
+            "units": units,
+            "openOrders": open.len(),
+            "stalledOrders": open.iter().filter(|o| !o.stall.is_empty()).count(),
+            "asks": asks,
+            "meeting": meeting.map(|(no, at)| json!({ "no": no, "openedAt": at })),
+        })
     }
     /// いまの Hub の起動の中で、Hub が休ませた会話か（連絡で起こしてよいのは、これだけ）
     pub fn slept_in_this_run(&self, s: &Session) -> bool {
@@ -3263,8 +3321,13 @@ impl Hub {
         let _ = self.chatlog.record_send(&sm);
     }
     /// オフィス表示へ、AI 同士の連絡が届いたことを知らせる（会話の記録がオフでも送る）
-    fn emit_office_talk(&self, from_id: &str, to_id: &str, body: &str) {
-        (self.emit)("ui:officeTalk", json!([office_talk_payload(from_id, to_id, body, now_ms())]));
+    /// 台帳の【指示】【報告】なら、吹き出しを「#番号 題の頭」にし、番号と種類（instruct・report）を添える（V10 ④。値は Hub が知っているものだけ）
+    fn emit_office_talk(&self, from_id: &str, to_id: &str, body: &str, talk: Option<&OfficeTalk>) {
+        let mut v = office_talk_payload(from_id, to_id, talk.map(|t| t.preview.as_str()).unwrap_or(body), now_ms());
+        if let Some(t) = talk {
+            v["order"] = json!({ "no": t.no, "kind": t.kind });
+        }
+        (self.emit)("ui:officeTalk", json!([v]));
     }
     /// 全 Claude Code セッション（停止中も含む）の会話の記録（.jsonl）の増えた分を写す
     pub fn sync_chatlog(&self) {
@@ -3465,6 +3528,13 @@ pub fn office_talk_preview(body: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// オフィスの吹き出しに出す、台帳の【指示】【報告】（V10 ④）：preview は「#番号 題の頭」、kind は instruct・report
+pub(crate) struct OfficeTalk {
+    pub preview: String,
+    pub no: u64,
+    pub kind: &'static str,
 }
 
 /// `ui:officeTalk` で画面へ渡す 1 件分の中身を作る。
@@ -3915,11 +3985,11 @@ mod tests {
             p.insert(k.into(), v);
             hub.set_ui(p);
         };
-        for ok in ["rooms", "floor"] {
+        for ok in ["rooms", "dept", "floor"] {
             set_one("officeLayout", json!(ok));
             assert_eq!(hub.store.data.lock().ui.get("officeLayout"), Some(&json!(ok)));
         }
-        for bad in [json!("grid"), json!("FLOOR"), json!(""), json!(1), json!(null)] {
+        for bad in [json!("grid"), json!("FLOOR"), json!("DEPT"), json!(""), json!(1), json!(null)] {
             set_one("officeLayout", bad);
             assert_eq!(hub.store.data.lock().ui.get("officeLayout"), Some(&json!("floor")));
         }
@@ -4015,6 +4085,15 @@ mod tests {
         assert_eq!(item["to"], json!("s-to"));
         assert_eq!(item["preview"], json!("レビュー お願い"));
         assert!(item["at"].as_i64().unwrap_or(0) > 0);
+        assert!(item.get("order").is_none(), "ふつうの連絡には、台帳の番号を付けない");
+
+        // 台帳の【指示】【報告】（V10 ④）：吹き出しは「#番号 題の頭」で、番号と種類を添える（本文の頭ではない）
+        let talk = OfficeTalk { preview: crate::orders::order_talk_preview(12, "instruct", "", "画面を直す"), no: 12, kind: "instruct" };
+        hub.send_from_agent_o("s-to", "【送信元：開発】\n本文の頭", true, Some("本文の頭"), Some("s-from"), true, false, Some(&talk)).unwrap();
+        let talks: Vec<Value> = events.lock().iter().filter(|(ch, _)| ch == "ui:officeTalk").map(|(_, v)| v.clone()).collect();
+        assert_eq!(talks.len(), 2);
+        assert_eq!(talks[1][0]["preview"], json!("#12 画面を直す"));
+        assert_eq!(talks[1][0]["order"], json!({ "no": 12, "kind": "instruct" }));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
