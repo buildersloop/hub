@@ -4,6 +4,7 @@
 // 題・理由・名前・担当範囲・目標は、AI が書いた文：必ず textContent で入れる（innerHTML は使わない）。
 let opOpen = '';     // 開いている案の id（全体の画面を開き直しても、開いたまま）
 let opLast = null;   // 直前の反映・却下の結果 { id, r }（開き直したあとに出す）
+const opOff = {};    // 案ごとに、チェックを外した項目（開き直しても、外したまま。外した項目は反映しない）
 const OP_STATE = { pending: '待ち', partial: '一部だけ反映した', applied: '反映した', rejected: '却下', expired: '期限切れ' };
 const opIsOpen = (p) => p.state === 'pending' || p.state === 'partial';
 const opAt = (ms) => { if (!ms) return '—'; const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
@@ -76,8 +77,10 @@ async function opDetail(id) {
   out.push(el('div', { className: 'opfull' }, el('div', { className: 'codim', textContent: '理由（AI が書いた文）' }), el('div', { className: 'opreasonfull', textContent: p.reason })));
   const boxes = [];
   const items = v.items.map((it) => {
-    const cb = el('input', { type: 'checkbox', checked: !it.applied && v.open, disabled: it.applied || !v.open });
+    const off = opOff[id] || (opOff[id] = new Set());
+    const cb = el('input', { type: 'checkbox', checked: !it.applied && v.open && !off.has(it.idx), disabled: it.applied || !v.open });
     cb.dataset.idx = it.idx;
+    cb.addEventListener('change', () => { if (cb.checked) off.delete(it.idx); else off.add(it.idx); });
     if (!it.applied && v.open) boxes.push(cb);
     const res = it.result ? el('div', { className: it.result.state === 'applied' ? 'opres ok' : 'opres ng', textContent: (it.result.state === 'applied' ? '✔ 反映した：' : '✖ 失敗：') + it.result.msg + `（${opAt(it.result.at)}）` }) : '';
     const goals = (it.nowText !== null && it.nowText !== undefined) || (it.nextText !== null && it.nextText !== undefined)
@@ -90,7 +93,10 @@ async function opDetail(id) {
       el('label', { className: 'opck' }, cb),
       el('div', { className: 'cotext' },
         el('div', { className: 'corow' }, el('span', { className: 'cotag', textContent: `${it.idx + 1}. ${it.typeLabel}` }), el('b', { className: 'cobreak', textContent: it.target })),
-        el('div', { className: 'opchg' }, el('span', { className: 'opnow', textContent: it.now }), el('span', { className: 'oparrow', textContent: '→' }), el('span', { className: 'opnext', textContent: it.next })),
+        // 反映した項目は、「いま」が反映後の形になるので、案だけを出す
+        it.applied
+          ? el('div', { className: 'opchg' }, el('span', { className: 'opnow', textContent: '案：' }), el('span', { className: 'opnext', textContent: it.next }))
+          : el('div', { className: 'opchg' }, el('span', { className: 'opnow', textContent: it.now }), el('span', { className: 'oparrow', textContent: '→' }), el('span', { className: 'opnext', textContent: it.next })),
         ...it.warn.map((w) => el('div', { className: 'costop', textContent: '⚠ ' + w })), goals, res));
   });
   out.push(el('div', { className: 'codim', textContent: `反映の順：${v.order.join(' → ')}（同じ種類は、案の順）。途中で失敗したら、そこで止まります（反映した項目は、そのまま。直して、もう一度押せます）。` }), ...items);
@@ -100,15 +106,16 @@ async function opDetail(id) {
   }
   const count = el('span', { className: 'codim' });
   const sync = () => { count.textContent = `選んだ項目：${boxes.filter((b) => b.checked).length} / ${boxes.length}`; };
-  boxes.forEach((b) => { b.onchange = sync; });
+  boxes.forEach((b) => b.addEventListener('change', sync));
   sync();
+  const rank = (it) => v.order.indexOf(it.typeLabel);   // 確かめの窓は、反映する順に並べる
   const applyBtn = el('button', { className: 'on', textContent: '反映する…' });
   applyBtn.onclick = async () => {
     const picks = boxes.filter((b) => b.checked).map((b) => Number(b.dataset.idx));
     if (!picks.length) return toast('反映する項目を選んでください');
-    const lines = v.items.filter((it) => picks.includes(it.idx)).map((it) => `・${it.typeLabel}　${opCut(it.target, 40)}：${opCut(it.now, 40)} → ${opCut(it.next, 60)}${it.warn.length ? '（⚠ ' + opCut(it.warn.join('／'), 60) + '）' : ''}`);
+    const lines = v.items.filter((it) => picks.includes(it.idx)).sort((a, b) => rank(a) - rank(b) || a.idx - b.idx).map((it) => `・${it.typeLabel}　${opCut(it.target, 40)}：${opCut(it.now, 40)} → ${opCut(it.next, 60)}${it.warn.length ? '（⚠ ' + opCut(it.warn.join('／'), 60) + '）' : ''}`);
     const shown = lines.length > 25 ? [...lines.slice(0, 25), `…ほか ${lines.length - 25} 項目`] : lines;
-    if (!confirm(`組織の変更案 #${p.no}「${opCut(p.title, 40)}」の、次の ${picks.length} 項目を反映します（${OP_STATE[p.state]}の案）。\n\n${shown.join('\n')}\n\n項目ごとに、いつもの画面の操作と同じ確かめをして、順に行います。よいですか？`)) return;
+    if (!confirm(`組織の変更案 #${p.no}「${opCut(p.title, 40)}」の、次の ${picks.length} 項目を、この順に反映します（${OP_STATE[p.state]}の案）。\n\n${shown.join('\n')}\n\n項目ごとに、いつもの画面の操作と同じ確かめをして行います。途中で失敗したら、そこで止まります。よいですか？`)) return;
     applyBtn.disabled = true;
     const x = await window.hub.invoke('org:proposalApply', id, picks, v.seen);
     applyBtn.disabled = false;
@@ -127,8 +134,8 @@ async function opDetail(id) {
     opRefresh(id);
   };
   out.push(el('div', { className: 'corow opbtns' },
-    el('button', { textContent: 'すべて選ぶ', onclick: () => { boxes.forEach((b) => { b.checked = true; }); sync(); } }),
-    el('button', { textContent: '選ばない', onclick: () => { boxes.forEach((b) => { b.checked = false; }); sync(); } }),
+    el('button', { textContent: 'すべて選ぶ', onclick: () => { boxes.forEach((b) => { b.checked = true; b.dispatchEvent(new Event('change')); }); } }),
+    el('button', { textContent: '選ばない', onclick: () => { boxes.forEach((b) => { b.checked = false; b.dispatchEvent(new Event('change')); }); } }),
     count, el('span', { className: 'grow' }), rejectBtn, applyBtn));
   return out;
 }
