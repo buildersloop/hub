@@ -17,6 +17,7 @@ mod limits;
 mod manage;
 mod mcp;
 mod memory;
+mod org;
 mod platform;
 mod pty;
 mod store;

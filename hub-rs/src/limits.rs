@@ -517,7 +517,7 @@ mod tests {
         // 人の「▶ 営業を開始」も断らない
         hub.company_set_hq("gamma", None).unwrap();
         set(&hub, json!({ "total": 1 })).unwrap();
-        hub.start_lead("alpha").unwrap();
+        hub.start_lead("gamma").unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

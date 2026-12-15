@@ -170,6 +170,8 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 let n = r["count"].as_u64().unwrap_or(0);
                 if r["woke"] == json!(true) {
                     text(format!("「{}」は休止中でした。起こしています。送信を預かりました（{n} 件目）。起きて、入力を受けられるようになったら、自動で渡します。", to.name))
+                } else if let Some(why) = r["wakeHeld"].as_str() {
+                    text(format!("{why}（{n} 件目）。相手が起動したときに、自動で渡します。"))
                 } else if let Some(why) = r["wakeBlocked"].as_str() {
                     text(format!("「{}」は休止中です。送信は預かりました（{n} 件目）。相手が起動したときに、自動で渡します。AI の枠のため、起こしませんでした：{why}", to.name))
                 } else if r["why"] == json!("stopped") {
@@ -196,7 +198,9 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let role = s.role.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| s.name.clone());
             let verified = caller == Some(s.id.as_str());
             let unit = hub.unit_of(&s).map(|u| crate::company::unit_label(&u.name)).unwrap_or_default();
-            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "dept": hub.dept_label(&s), "unit": unit, "business": bname, "businessId": s.business_id }, "verified": verified, "peers": peers }))
+            // V10 の役（Hub が割り出した値。名前・役割の文字ではなく、これで確かめる）
+            let org = hub.org_role(&s);
+            text(json!({ "you": { "id": s.id, "name": s.name, "role": role, "dept": hub.dept_label(&s), "unit": unit, "orgRole": org.key(), "orgRoleLabel": hub.org_role_label(&s), "business": bname, "businessId": s.business_id }, "verified": verified, "peers": peers }))
         }
         "directory" => {
             let me = match sv(a, "me").filter(|m| !m.trim().is_empty()) {
@@ -235,11 +239,18 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             text("送信しました")
         }
         "session_resume" => {
-            let id = hub.resolve_ref(req(a, "id")?, None)?.id;
-            text(hub.start_session(&id, By::Agent)?)
+            let t = hub.resolve_ref(req(a, "id")?, None)?;
+            // V10：役のある相手は、直属の上（Hub が確かめた呼び出し元）だけが起こせる（社長・秘書・前の版の社長は、人だけ）
+            hub.org_assert_agent_may_start(&t, caller, caller.is_some())?;
+            text(hub.start_session(&t.id, By::Agent)?)
         }
         "session_stop" => {
-            hub.stop_session(req(a, "id")?);
+            let id = req(a, "id")?;
+            // V10：役のある相手は、AI からは止めない（課員は、その課長と本人だけ）
+            if let Some(t) = hub.session(id) {
+                hub.org_assert_agent_may_stop(&t, caller, caller.is_some(), "止める")?;
+            }
+            hub.stop_session(id);
             text("停止しました")
         }
         "session_rename" => {
@@ -263,7 +274,12 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             text("保存しました")
         }
         "session_archive" => {
-            hub.archive_session(req(a, "id")?)?;
+            let id = req(a, "id")?;
+            // V10：役のある相手は、AI からは片付けない（課員は、その課長と本人だけ）
+            if let Some(t) = hub.session(id) {
+                hub.org_assert_agent_may_stop(&t, caller, caller.is_some(), "片付ける")?;
+            }
+            hub.archive_session(id)?;
             text("片付けました")
         }
         "session_focus" => {
@@ -845,6 +861,13 @@ mod tests {
             "set_session_unit",
             "agent_limits",
             "company:setLimits",
+            // V10 の全社の組織：役を付ける・外す・初めての起動は、人の画面（IPC の org:*）だけ
+            "org_set_head",
+            "org_set_chief",
+            "org_start_role",
+            "org_clear_old_lead",
+            "start_role_session",
+            "\"org:",
             "stop_sessions_of",
             "set_session_launch",
             "set_dept_launch",

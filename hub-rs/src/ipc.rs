@@ -16,7 +16,7 @@ pub struct UiInfo {
 /// チャンネルの許可リスト（JS 版の preload.js と同じ頭＋V9 の会話の記録）
 pub fn allowed(ch: &str) -> bool {
     let head = ch.split([':', '.']).next().unwrap_or("");
-    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings", "chatlog", "company"].contains(&head)
+    ch.len() > head.len() && ["state", "session", "pty", "browser", "business", "ui", "mcp", "audit", "settings", "chatlog", "company", "org"].contains(&head)
 }
 
 fn s(a: &[Value], i: usize) -> Result<String> {
@@ -355,6 +355,12 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "session:unit" => hub.set_session_unit(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
         // AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）：変えるのは、人（画面）だけ。MCP は読むだけ（不変条件 16）。
         "company:setLimits" => hub.set_agent_limits(&obj(a, 0), By::Human)?,
+        // V10 の全社の組織（人の画面だけ。MCP からは呼ばない：不変条件 16）
+        "org:chart" => hub.org_chart(),
+        "org:setHead" => hub.org_set_head(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
+        "org:setChief" => hub.org_set_chief(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
+        "org:startRole" => hub.org_start_role(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
+        "org:clearOldLead" => hub.org_clear_old_lead(&s(a, 0)?, By::Human)?,
         // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。
         "session:launchGet" => hub.launch_info(&s(a, 0)?)?,
         "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
@@ -385,6 +391,12 @@ mod tests {
         assert!(allowed("company:unitDelete"));
         assert!(allowed("session:unit"));
         assert!(allowed("company:setLimits"));
+        assert!(allowed("org:chart"));
+        assert!(allowed("org:setHead"));
+        assert!(allowed("org:setChief"));
+        assert!(allowed("org:startRole"));
+        assert!(allowed("org:clearOldLead"));
+        assert!(!allowed("org"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
         assert!(!allowed("evil:x"));

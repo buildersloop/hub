@@ -1,7 +1,7 @@
 // Rust 版（Tauri）の画面の入口。JS 版の preload.js と同じ形（window.hub.invoke・window.hub.on）を、Tauri の仕組みで作る。
 // 使えるチャンネルは、JS 版と同じ許可リストだけ。
 (() => {
-  const OK = /^(state|session|pty|browser|business|ui|mcp|audit|settings|chatlog|company)[:.]/;
+  const OK = /^(state|session|pty|browser|business|ui|mcp|audit|settings|chatlog|company|org)[:.]/;
   const T = window.__TAURI__;
   const listeners = new Map();   // ch -> Set(fn)
   T.event.listen('hub', (e) => {

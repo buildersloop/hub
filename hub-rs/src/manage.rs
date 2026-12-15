@@ -551,6 +551,13 @@ impl Hub {
                     res.push(json!({ "name": it_name, "action": "飛ばした（シェル・コマンドのセッションは、人が画面で再開する）", "id": ex.id }));
                     continue;
                 }
+                // V10：役のある相手は、直属の上（確かめた呼び出し元）だけが起こせる（session_resume と同じ決まり）
+                if by == By::Agent {
+                    if let Err(e) = self.org_assert_agent_may_start(&ex, from, from_verified) {
+                        res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id }));
+                        continue;
+                    }
+                }
                 // AI の枠（#62）：枠に達していれば、飛ばす（起動の直前に、start_session でも数え直す）
                 if by == By::Agent {
                     if let Some(why) = self.agent_limit_reason(&ex.id, &ex.business_id) {
