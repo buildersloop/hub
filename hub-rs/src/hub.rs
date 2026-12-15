@@ -63,6 +63,41 @@ pub(crate) fn inbox_text_for_delivery(it: &InboxItem) -> String {
         ANY_DEPT_TAG.replace_all(&t, "").into_owned()
     }
 }
+/// 預かりの項目を見分ける印（受けた時刻・送り主・本文）。渡す直前の見直しで文（見出し）が変わっても、同じ項目と分かるように、文は入れない
+pub(crate) type InboxKey = (i64, Option<String>, Option<String>, Option<String>);
+pub(crate) fn inbox_key(it: &InboxItem) -> InboxKey {
+    (it.at, it.from.clone(), it.from_id.clone(), it.body.clone())
+}
+/// 預かりのうち、印の並び（keys）に当たる項目を、預かりの順に選ぶ（同じ印が 2 つあれば、2 つまで）
+pub(crate) fn inbox_pick(cur: &[InboxItem], keys: &[InboxKey]) -> Vec<InboxItem> {
+    let mut want: Vec<&InboxKey> = keys.iter().collect();
+    let mut out = Vec::new();
+    for it in cur {
+        let k = inbox_key(it);
+        if let Some(i) = want.iter().position(|w| **w == k) {
+            want.remove(i);
+            out.push(it.clone());
+        }
+    }
+    out
+}
+/// 打った項目だけを、預かりから外す（件数で頭から消さない。待つあいだに来た分・見直しで外れた分の数に左右されない）
+pub(crate) fn inbox_remove(ib: &mut Vec<InboxItem>, done: &[InboxKey]) {
+    let mut want: Vec<&InboxKey> = done.iter().collect();
+    ib.retain(|it| {
+        let k = inbox_key(it);
+        match want.iter().position(|w| **w == k) {
+            Some(i) => {
+                want.remove(i);
+                false
+            }
+            None => true,
+        }
+    });
+}
+fn inbox_join(items: &[InboxItem]) -> String {
+    items.iter().map(inbox_text_for_delivery).collect::<Vec<_>>().join("\n\n")
+}
 static MODEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").unwrap());
 
 pub fn clean_launch(x: &LaunchConfig) -> Result<LaunchConfig> {
@@ -183,12 +218,17 @@ pub struct Hub {
     /// AI の枠（#62）：起動の途中の Claude Code（番号・セッション ID・事業 ID）。枠を数えてから、プロセスが動き出すまでのあいだも数える
     pub(crate) launching: Mutex<Vec<(u64, String, String)>>,
     pub(crate) launch_seq: std::sync::atomic::AtomicU64,
+    /// V10：課員を作る（数える・確かめる・作る）を 1 本ずつにする（同時に来た作成で、課員の上限を超えないように）
+    pub(crate) org_create_lock: Mutex<()>,
     #[cfg(test)]
     pub(crate) test_plan_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) test_transcripts: Mutex<HashMap<String, PathBuf>>,
     #[cfg(test)]
     pub(crate) test_sent_ready: Mutex<Option<Vec<(String, String)>>>,
+    /// 試験：send_when_ready に渡した SendOpts も取っておく（test_sent_ready が Some のときだけ。打つ直前の見直し・打ったあとを、試験が手で動かす）
+    #[cfg(test)]
+    pub(crate) test_send_opts: Mutex<Option<Vec<(String, SendOpts)>>>,
 }
 
 pub struct SendOpts {
@@ -197,10 +237,12 @@ pub struct SendOpts {
     pub on_typed: Option<Box<dyn FnOnce() + Send>>,
     pub on_sent: Option<Box<dyn FnOnce(bool) + Send>>,
     pub on_give_up: Option<Box<dyn FnOnce(&'static str) + Send>>,
+    /// 打つ直前に、もう一度確かめる（V10：台帳と関係）。打つ文を返す。None なら打たない（on_give_up("dropped")）
+    pub recheck: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
 }
 impl Default for SendOpts {
     fn default() -> Self {
-        Self { timeout: Duration::from_secs(90), agent_origin: false, on_typed: None, on_sent: None, on_give_up: None }
+        Self { timeout: Duration::from_secs(90), agent_origin: false, on_typed: None, on_sent: None, on_give_up: None, recheck: None }
     }
 }
 
@@ -225,6 +267,14 @@ pub struct CreateArgs {
     pub agent_prompt: bool,
     /// AI が起こした起動（MCP の profile_run・setup_agent_start）。by が Agent でなくても、AI の枠（#62）を確かめる
     pub agent_start: bool,
+    /// V10：課長が作る課員（orders.rs の org_create_member だけが使う）。課・起動の設定・担当などは、Hub が確かめた値
+    pub unit: Option<String>,
+    pub launch: Option<LaunchConfig>,
+    pub extra: Map<String, Value>,
+    /// 先に決めたセッション ID（台帳の指示の宛先を、作る前に記録するため）
+    pub new_id: Option<String>,
+    /// 最初の指示の見出しのうしろに付ける、台帳の見出し（Hub が書いたもの）
+    pub order_tag: String,
 }
 
 impl Hub {
@@ -261,12 +311,15 @@ impl Hub {
             plan_cache: Mutex::new(HashMap::new()),
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
+            org_create_lock: Mutex::new(()),
             #[cfg(test)]
             test_plan_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             test_transcripts: Mutex::new(HashMap::new()),
             #[cfg(test)]
             test_sent_ready: Mutex::new(None),
+            #[cfg(test)]
+            test_send_opts: Mutex::new(None),
         });
         hub.sync_attached();
         (hub, rx)
@@ -782,6 +835,10 @@ impl Hub {
                 Self::assert_no_permission_words(p)?;
                 prompt_body = Some(Self::agent_text(p));
                 prompt_tag = self.sender_tag_v(a.from.as_deref(), a.from_verified);
+                // V10：台帳の見出し（Hub が書いたもの）は、送信元の見出しのうしろ・同じ行に付ける
+                if !a.order_tag.is_empty() {
+                    prompt_tag = format!("{}{}\n", prompt_tag.trim_end_matches('\n'), a.order_tag);
+                }
             }
         }
         if by == By::Human {
@@ -798,7 +855,7 @@ impl Hub {
         if by == By::Profile && !prompt_tag.is_empty() {
             prompt_body = prompt_body.map(|p| Self::agent_text(&p));
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = a.new_id.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // AI の枠（#62）：AI が起こす起動は、作る前に数えて、起動し終わるまで予約しておく（同時に来た起動で、枠を超えないように）
         let will_start = a.start.unwrap_or(true);
         let _slot = if kind == "claude" && will_start {
@@ -832,8 +889,8 @@ impl Hub {
                     ""
                 }
                 .to_string(),
-                unit: String::new(),
-                launch: None,
+                unit: a.unit.clone().unwrap_or_default(),
+                launch: a.launch.clone().filter(|l| !l.is_empty()),
                 note: String::new(),
                 archived: false,
                 adopted: None,
@@ -841,7 +898,7 @@ impl Hub {
                 last_active_at: now_ms(),
                 inbox: None,
                 last_exit: None,
-                extra: Map::new(),
+                extra: a.extra.clone(),
             };
             d.sessions.push(sess.clone());
             push_open(&mut d.ui, &id);
@@ -865,10 +922,17 @@ impl Hub {
                 let text = format!("{}{}{}", prompt_tag, if coord { COORDINATION } else { "" }, p);
                 let hub = self.clone();
                 let name = sess.name.clone();
+                // V10：台帳の【指示】つきの最初の指示（課長が作った課員）は、打つ直前に台帳と関係を見直す（待つあいだに取り消されたら、打たない）
+                let order_n = if a.order_tag.is_empty() { None } else { crate::orders::held_order_id(&text) };
+                let recheck: Option<Box<dyn FnOnce() -> Option<String> + Send>> = order_n.map(|n| {
+                    let (h, sid, t) = (self.clone(), id.clone(), text.clone());
+                    Box::new(move || h.org_first_order_ok(&sid, n).then_some(t)) as Box<dyn FnOnce() -> Option<String> + Send>
+                });
                 self.send_when_ready(
                     &id,
                     text,
                     SendOpts {
+                        recheck,
                         agent_origin: by == By::Agent || a.agent_prompt || (by == By::Profile && !prompt_tag.is_empty()),
                         on_give_up: Some(Box::new(move |why| {
                             if why == "company-stop" {
@@ -1218,19 +1282,37 @@ impl Hub {
 
     // 預かった送信を、入力を受けられるようになったら渡す。確認の画面が出ているあいだは渡さない（承認の代わりにしない）。
     pub(crate) fn deliver_inbox(self: &Arc<Self>, id: &str) {
-        let Some(s) = self.session(id) else { return };
-        let items = s.inbox.clone().unwrap_or_default();
-        if items.is_empty() || self.stopped_for(&s) || !self.delivering.lock().insert(id.to_string()) {
+        {
+            let Some(s) = self.session(id) else { return };
+            if s.inbox.as_ref().map(|x| x.is_empty()).unwrap_or(true) || self.stopped_for(&s) {
+                return;
+            }
+        }
+        // 渡している途中なら、何もしない（見直しもしない。渡している途中の分を、ほかの呼び出しが変えないように。渡し終わったら、残りを続けて渡す）
+        if !self.delivering.lock().insert(id.to_string()) {
             return;
         }
+        // V10：預かった【指示】は、渡す直前に台帳と関係を見直す（取り消された・役や宛先が変わったものは渡さず、台帳に残す。§3.4）。
+        // delivering に入れたあとに 1 回と、打つ直前（recheck）に 1 回
+        self.org_refresh_held(id);
+        let s = match self.session(id) {
+            Some(s) if !self.stopped_for(&s) && s.inbox.as_ref().map(|x| !x.is_empty()).unwrap_or(false) => s,
+            _ => {
+                self.delivering.lock().remove(id);
+                return;
+            }
+        };
+        let items = s.inbox.clone().unwrap_or_default();
         // まとめて 1 回で渡す（続けて送ると、Claude Code が 1 つの入力にまとめてしまうため）
-        let text = items.iter().map(inbox_text_for_delivery).collect::<Vec<_>>().join("\n\n");
-        let n = items.len();
+        let text = inbox_join(&items);
+        // この回に渡す項目（打つ直前の見直しで、減ることがある）。打ったあとは、件数ではなく、この項目を選んで預かりから外す
+        let keys: Vec<InboxKey> = items.iter().map(inbox_key).collect();
+        let picked = Arc::new(Mutex::new(items));
         let name = clean_label(&s.name, 80);
-        let (h1, h2, h3) = (self.clone(), self.clone(), self.clone());
-        let (i1, i2, i3) = (id.to_string(), id.to_string(), id.to_string());
+        let (h0, h1, h2, h3) = (self.clone(), self.clone(), self.clone(), self.clone());
+        let (i0, i1, i2, i3) = (id.to_string(), id.to_string(), id.to_string(), id.to_string());
+        let (p0, p1, p2, p3) = (picked.clone(), picked.clone(), picked.clone(), picked);
         let name2 = name.clone();
-        let items_for_log = items.clone();
         let sess_for_log = s.clone();
         self.send_when_ready(
             id,
@@ -1238,12 +1320,25 @@ impl Hub {
             SendOpts {
                 timeout: Duration::from_secs(120),
                 agent_origin: true,
+                recheck: Some(Box::new(move || {
+                    // 打つ直前：もう一度、台帳と関係を見直し、この回に選んだ分のうち、まだ預かりにあるものだけを打つ（待つあいだに来た分は、次の回）
+                    h0.org_refresh_held(&i0);
+                    let cur = h0.session(&i0).and_then(|s| s.inbox).unwrap_or_default();
+                    let now = inbox_pick(&cur, &keys);
+                    if now.is_empty() {
+                        p0.lock().clear();
+                        return None;
+                    }
+                    let t = inbox_join(&now);
+                    *p0.lock() = now;
+                    Some(t)
+                })),
                 on_typed: Some(Box::new(move || {
-                    // 文字を打った時点で、預かりから外す（同じ文を二度打たない）
+                    // 文字を打った時点で、打った項目を預かりから外す（同じ文を二度打たない。待つあいだに来た分は残す）
+                    let done: Vec<InboxKey> = p1.lock().iter().map(inbox_key).collect();
                     let _ = h1.with_session(&i1, |s| {
                         if let Some(ib) = s.inbox.as_mut() {
-                            let k = n.min(ib.len());
-                            ib.drain(..k);
+                            inbox_remove(ib, &done);
                         }
                     });
                     h1.store.save();
@@ -1253,8 +1348,9 @@ impl Hub {
                     h2.delivering.lock().remove(&i2);
                     h2.inbox_noticed.lock().remove(&i2);
                     if ok {
-                        h2.audit("Hub", "inbox", &format!("「{name}」に、預かっていた {n} 件を渡しました"));
-                        for it in &items_for_log {
+                        let done = p2.lock().clone();
+                        h2.audit("Hub", "inbox", &format!("「{name}」に、預かっていた {} 件を渡しました", done.len()));
+                        for it in &done {
                             let (from_name, from_id, body) = Self::inbox_log_parts(it);
                             h2.record_send_log(&sess_for_log, &from_name, &from_id, "delivered", &body);
                         }
@@ -1266,6 +1362,15 @@ impl Hub {
                 })),
                 on_give_up: Some(Box::new(move |why| {
                     h3.delivering.lock().remove(&i3);
+                    if why == "dropped" {
+                        // 打つ直前の見直しで、この回の分が無くなった（台帳で取り消された など。台帳に残してある）。残りがあれば、続けて渡す
+                        let more = h3.session(&i3).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
+                        if more {
+                            h3.deliver_inbox(&i3);
+                        }
+                        return;
+                    }
+                    let n = h3.session(&i3).and_then(|s| s.inbox).map(|x| x.len()).unwrap_or(0).max(p3.lock().len());
                     if h3.inbox_noticed.lock().insert(i3.clone()) {
                         let (a, b) = if why == "prompt" {
                             ("確認の画面が出ています", "確認に答えると、渡します。")
@@ -1285,6 +1390,7 @@ impl Hub {
                         });
                     }
                 })),
+                ..Default::default()
             },
         );
     }
@@ -1528,13 +1634,16 @@ impl Hub {
             let mut g = self.test_sent_ready.lock();
             if let Some(v) = g.as_mut() {
                 v.push((id.to_string(), text));
+                if let Some(o) = self.test_send_opts.lock().as_mut() {
+                    o.push((id.to_string(), opts));
+                }
                 return;
             }
         }
         let hub = self.clone();
         let id = id.to_string();
         std::thread::spawn(move || {
-            let SendOpts { timeout, agent_origin, on_typed, on_sent, on_give_up } = opts;
+            let SendOpts { timeout, agent_origin, on_typed, on_sent, on_give_up, recheck } = opts;
             let t0 = Instant::now();
             std::thread::sleep(Duration::from_millis(1500));
             loop {
@@ -1594,6 +1703,19 @@ impl Hub {
                             }
                         }
                     }
+                    // 打つ直前に、もう一度確かめる（V10：待っているあいだに台帳で取り消された【指示】などを、打たない）
+                    let text = match recheck {
+                        Some(f) => match f() {
+                            Some(t) => t,
+                            None => {
+                                if let Some(g) = on_give_up {
+                                    g("dropped");
+                                }
+                                return;
+                            }
+                        },
+                        None => text,
+                    };
                     hub.type_and_submit(&id, &text, true, on_sent);
                     if let Some(f) = on_typed {
                         f();
@@ -1727,7 +1849,8 @@ impl Hub {
                 let unit = Self::unit_of_locked(&d, &hq, x).map(|u| unit_label(&u.name)).unwrap_or_default();
                 // V10 の役（Hub が割り出した値。orgRole：president・secretary・head・chief・member・dept・oldLead・空）
                 let r = Self::org_role_locked(&d, &hq, x);
-                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "unit": unit, "orgRole": r.key(), "orgRoleLabel": Self::org_role_label_locked(&d, &r), "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
+                // 担当（duty。課長が付けた、表示用のデータ）
+                json!({ "id": x.id, "name": x.name, "role": Self::role_of(x), "dept": dl, "unit": unit, "orgRole": r.key(), "orgRoleLabel": Self::org_role_label_locked(&d, &r), "duty": crate::orders::duty_of(x), "business": bn, "kind": x.kind, "status": p["status"], "inbox": p["inbox"], "self": me.map(|m| m.id == x.id).unwrap_or(false) })
             })
             .collect()
     }
@@ -1778,7 +1901,7 @@ impl Hub {
         // 前の版の社長（lead）は、どの事業にいても、前の版の社長の文（役なし・新しい仕事を始めない）を渡す
         let dept = if s.dept == "lead" && s.kind == "claude" { "lead" } else { self.dept_of(s) };
         let Some((head, d)) = self.rules_head(dept, &s.business_id) else { return String::new() };
-        format!("{head}{}{}", d.rules, self.org_role_block(s, names))
+        format!("{head}{}{}{}", d.rules, self.org_role_block(s, names), self.org_ledger_block(s))
     }
 
     pub fn identity_text(&self, s: &Session) -> String {
@@ -2261,24 +2384,42 @@ impl Hub {
     // hub.json を手で直しても、検査に通らない値は渡さない（権限の確認を省く mode を、決して渡さない）。
     pub fn launch_of(&self, s: &Session) -> LaunchConfig {
         let d = self.dept_of(s);
-        let mut base = if d.is_empty() {
-            LaunchConfig::default()
-        } else {
-            self.store
-                .data
-                .lock()
-                .businesses
-                .iter()
-                .find(|b| b.id == s.business_id)
-                .and_then(|b| b.dept_launch.get(d))
-                .cloned()
-                .unwrap_or_default()
+        // V10（docs/v10-org.md §4.2）：課員は、事業の部門の既定（人）→ 課の既定（人。モデル・effort だけ）→ 課長が選んだもの（いまの一覧の中だけ）の順に重ねる
+        let (mut base, unit_launch, allowed) = {
+            let data = self.store.data.lock();
+            let base = if d.is_empty() { LaunchConfig::default() } else { data.businesses.iter().find(|b| b.id == s.business_id).and_then(|b| b.dept_launch.get(d)).cloned().unwrap_or_default() };
+            let hq = Self::hq_id_locked(&data);
+            let unit_launch = match Self::org_role_locked(&data, &hq, s) {
+                crate::org::OrgRole::Member { unit, .. } => data.units.iter().find(|u| u.id == unit).and_then(|u| u.launch.clone()),
+                _ => None,
+            };
+            (base, unit_launch, data.settings.agent_launch.clone())
         };
         // AI（MCP）が部門を付けたセッション（人が付けたと分からないもの）には、部門の既定の mode のうち、より慎重な plan だけを効かせる（AI が部門を選んで、確認の少ない mode を引き出せないように）
         if s.dept_by != "human" && base.mode.as_deref().map(|m| !m.is_empty() && m != "plan").unwrap_or(false) {
             base.mode = None;
         }
         let mut merged = base;
+        if let Some(ul) = &unit_launch {
+            if ul.model.as_deref().map(|v| !v.is_empty()).unwrap_or(false) {
+                merged.model = ul.model.clone();
+            }
+            if ul.effort.as_deref().map(|v| !v.is_empty()).unwrap_or(false) {
+                merged.effort = ul.effort.clone();
+            }
+        }
+        // 課長（AI）が選んだ起動の設定：起動のたびに、いまの一覧で確かめ直す（一覧から外れた値・hub.json を手で直した値は渡さない。mode は持たない）
+        if crate::orders::launch_by_agent(s) {
+            if let Some(sl) = &s.launch {
+                if let Some(m) = sl.model.as_deref().filter(|v| allowed.models_eff().iter().any(|x| x == v)) {
+                    merged.model = Some(m.to_string());
+                }
+                if let Some(e) = sl.effort.as_deref().filter(|v| allowed.efforts_eff().iter().any(|x| x == v)) {
+                    merged.effort = Some(e.to_string());
+                }
+            }
+            return clean_launch_lenient(&merged);
+        }
         if let Some(sl) = &s.launch {
             if sl.model.as_deref().map(|v| !v.is_empty()).unwrap_or(false) {
                 merged.model = sl.model.clone();
@@ -2327,6 +2468,8 @@ impl Hub {
         let sname = clean_label(&s.name, 80);
         self.with_session(id, |x| {
             x.launch = if l.is_empty() { None } else { Some(l.clone()) };
+            // 人が画面で決めた設定になる（課長が選んだ印を外す）
+            x.extra.remove("launchBy");
         })?;
         self.store.save();
         self.audit("人", "launch", &format!("「{sname}」の起動の設定：{}（次の起動・再開から）", serde_json::to_string(&l).unwrap_or_default()));
@@ -2571,6 +2714,11 @@ impl Hub {
     }
     /// verified=false（共通の合言葉からの名乗り）：連絡の記録・預かり・オフィスには、送り主の ID を残さず、名前に「（名乗り・未確認）」を付ける
     pub fn send_from_agent_v(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool) -> Result<Value> {
+        self.send_from_agent_o(id, text, enter, raw_text, from, verified, false)
+    }
+    /// org_wake：台帳の関係で、休んでいる部門長・課長を起こしてよい連絡（直属の上の【指示】・直属の部下の【報告】・確かめた引き継ぎ。Hub が確かめたもの）
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_from_agent_o(self: &Arc<Self>, id: &str, text: &str, enter: bool, raw_text: Option<&str>, from: Option<&str>, verified: bool, org_wake: bool) -> Result<Value> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         Self::assert_agent_input_ok(&s)?;
         self.assert_session_not_stopped(&s, "入力・連絡")?;
@@ -2604,13 +2752,15 @@ impl Hub {
             let mut r = self.queue(id, text, if running { "starting" } else { "stopped" }, &from_name, &from_id, raw)?;
             self.record_send_log(&s, &from_name, &from_id, "queued", raw);
             self.emit_office_talk(&from_id, &s.id, raw);
-            // 部門長・課長は、連絡では起こさない（V10。起こすのは直属の上の session_resume か人。直属の上の【指示】・部下の【報告】で起こすのは、台帳が入ってから）
-            let org_hold = matches!(self.org_role(&s), crate::org::OrgRole::Head(_) | crate::org::OrgRole::Chief { .. });
+            // 部門長・課長は、ふつうの連絡では起こさない（預かるだけ）。起こすのは、直属の上の【指示】・直属の部下の【報告】・確かめた引き継ぎ（台帳。§4.4）と、
+            // 直属の上の session_resume・人の画面だけ（どれも AI の枠の中）
+            // 役は「戻したときの役」で見る（人が事業〔全社の事業を含む〕を片付けても、部門長・課長が「部門のみ」に見えて、ふつうの連絡で起きないように）
+            let org_hold = matches!(self.org_role_as_if_live(&s), crate::org::OrgRole::Head(_) | crate::org::OrgRole::Chief { .. }) && !org_wake;
             if running {
                 self.deliver_inbox(id);
             } else if org_hold && self.slept_in_this_run(&s) {
                 r["wakeHeld"] = json!(format!(
-                    "「{}」は{}で、休んでいます。連絡では起こさず、預かりました（起こせるのは、直属の上〔session_resume〕と、人の画面です）",
+                    "「{}」は{}で、休んでいます。この連絡では起こさず、預かりました（起こすのは、直属の上の【指示】・直属の部下の【報告】・確かめた引き継ぎ〔台帳〕と、直属の上の session_resume・人の画面です）",
                     clean_label(&s.name, 80),
                     self.org_role_label(&s)
                 ));
