@@ -340,6 +340,13 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let reports = a.get("reports").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(1);
             text(hub.company_get(req(a, "business")?, reports, false)?)
         }
+        // ---- 日報・数字・経営会議（V10 ③。meetings.rs・metrics.rs）。書けるのは、確かめた呼び出し元の自分の日報と、社長（議題は秘書も）の会議の記録だけ（不変条件 18）。
+        // 「持ち主が決めること」の印と「▶ 経営会議」は、人の画面（IPC）だけ（ここからは呼ばない）
+        "daily_report" => text(hub.daily_report(caller, a)?),
+        "meeting_record" => text(hub.meeting_record(caller, a)?),
+        "org_reports" => text(hub.org_reports(a)?),
+        "org_metrics" => text(hub.org_metrics(a)?),
+        "meeting_list" => text(hub.meeting_list(a)?),
         "ui_layout" => {
             let cols = a.get("cols").and_then(|v| v.as_u64()).filter(|n| (1..=4).contains(n)).ok_or_else(|| anyhow!("cols は 1〜4"))?;
             let mut p = serde_json::Map::new();
@@ -854,7 +861,7 @@ mod tests {
 
     #[test]
     fn tool_definitions_match_v8() {
-        assert_eq!(TOOLS.len(), 58);
+        assert_eq!(TOOLS.len(), 63);
         // MCP に、CLAUDE.md を直接書き換えるツール・安全に関わる設定を変えるツール・接続（秘密の値）を扱うツールを足さない（不変条件 2・3・8）
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
@@ -935,8 +942,27 @@ mod tests {
             "agent_launch",
             "org_stall",
             "org_flow",
+            // V10 ③：「持ち主が決めること」の印・「▶ 経営会議」・画面の IPC は、人の画面だけ
+            "meeting_mark",
+            "meeting_start",
+            "meetings::ipc",
+            "MEETING_START_PROMPT",
+            "org_metrics_tick",
         ] {
             assert!(!code.contains(bad), "mcp.rs に {bad} を呼ばない");
+        }
+        // V10 ③：日報・数字・会議の道具は 5 つで、書き込みは daily_report・meeting_record だけ（ほかは読むだけ）
+        let mut v10m: Vec<&str> = TOOLS.iter().filter_map(|t| t["name"].as_str()).filter(|n| n.starts_with("org_") || n.starts_with("meeting_") || n.starts_with("daily_")).collect();
+        v10m.sort();
+        assert_eq!(v10m, vec!["daily_report", "meeting_list", "meeting_record", "org_metrics", "org_reports"]);
+        for (tool, call) in [("org_reports", "hub.org_reports(a)"), ("org_metrics", "hub.org_metrics(a)"), ("meeting_list", "hub.meeting_list(a)")] {
+            let arm = code.split(&format!("\"{tool}\" => ")).nth(1).and_then(|x| x.lines().next()).unwrap_or("");
+            assert_eq!(arm, format!("text({call}?),"), "{tool} は読むだけ");
+        }
+        for tool in ["daily_report", "meeting_record"] {
+            let arm = code.split(&format!("\"{tool}\" => ")).nth(1).and_then(|x| x.lines().next()).unwrap_or("");
+            assert!(arm.contains("(caller, a)"), "{tool} は、確かめた呼び出し元（caller）で書く：{arm}");
+            assert!(!arm.contains("sv(a"), "{tool} は、名乗り（from）を使わない：{arm}");
         }
         let set = TOOLS.iter().find(|t| t["name"] == json!("settings_set")).unwrap();
         let props: Vec<&String> = set["inputSchema"]["properties"].as_object().unwrap().keys().collect();

@@ -765,6 +765,15 @@ impl PtyManager {
         val
     }
 
+    /// いまの起動の時刻（動いていなければ None。数字の「動いた時間」に使う）
+    pub fn started_at(&self, id: &str) -> Option<i64> {
+        #[cfg(test)]
+        if let Some(m) = self.mock.lock().as_ref() {
+            return m.running.contains(id).then_some(0);
+        }
+        self.get(id).filter(|r| !r.exited.load(Ordering::SeqCst)).map(|r| r.started_at)
+    }
+
     pub fn last_output_at(&self, id: &str) -> i64 {
         #[cfg(test)]
         if let Some(m) = self.mock.lock().as_ref() {

@@ -16,6 +16,8 @@ mod ipc;
 mod limits;
 mod manage;
 mod mcp;
+mod meetings;
+mod metrics;
 mod memory;
 mod orders;
 mod org;
@@ -169,6 +171,8 @@ fn main() {
     }
     hub.audit("Hub", "chatlog", &format!("会話の記録の置き場：{}（{}）", hub.chatlog.dir().display(), hub.chatlog.source().label()));
     hub.run_events(rx);
+    // 数字（使った量・動いた時間など）の見回りと、経営会議の時間切れ（1 分ごと。V10 ③）
+    hub.run_org_metrics();
     hub.run_sleeper();
     hub.run_chatlog();
     hub.run_org_patrol();
