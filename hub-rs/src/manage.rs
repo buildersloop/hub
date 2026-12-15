@@ -223,7 +223,7 @@ impl Hub {
             }
         }
         self.changed();
-        Ok(json!({ "id": id, "file": f.to_string_lossy(), "willCreate": cur.is_empty(), "linesBefore": if cur.is_empty() { 0 } else { cur.split('\n').count() }, "linesAfter": content.split('\n').count(), "note": "変更案を提出しました。反映は、人が画面（事業の管理）で、差分を見て行います" }))
+        Ok(json!({ "id": id, "file": f.to_string_lossy(), "willCreate": cur.is_empty(), "linesBefore": if cur.is_empty() { 0 } else { cur.split('\n').count() }, "linesAfter": content.split('\n').count(), "note": "変更案を提出しました。反映は、人が画面（🏛 経営 の決裁箱）で、差分を見て行います" }))
     }
     pub fn claude_pending_list(&self, business: Option<&str>) -> Value {
         let d = self.store.data.lock();
@@ -238,9 +238,39 @@ impl Hub {
         let p = self.store.data.lock().claude_pending.iter().find(|x| x["id"] == json!(id)).cloned().ok_or_else(|| anyhow!("変更案が見つかりません"))?;
         // UTF-8 でない字があっても、空として扱わない
         let cur = p["file"].as_str().and_then(|f| std::fs::read(f).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let content = p["content"].as_str().unwrap_or("").to_string();
         let mut v = p;
+        // 画面の差分は、見えない文字を見える印（⟦?⟧）にした形で出す（見た目と中身が違う案を、気づかずに反映しないように）。反映するのは、保存した中身そのもの
+        v["invisible"] = json!(crate::guard::has_invisible(&content));
+        v["contentShown"] = json!(crate::guard::mark_invisible(&content));
+        v["currentShown"] = json!(crate::guard::mark_invisible(&cur));
         v["current"] = json!(cur);
         Ok(v)
+    }
+    /// 決裁箱（人の画面だけ）：全事業の CLAUDE.md の変更案の一覧。理由は AI が書いた文なので、見えない文字を印にして渡す
+    pub fn claude_pending_list_ui(&self) -> Value {
+        let d = self.store.data.lock();
+        json!(d
+            .claude_pending
+            .iter()
+            .map(|p| {
+                let biz = p["business"].as_str().unwrap_or("");
+                let b = d.businesses.iter().find(|b| b.id == biz);
+                let content = p["content"].as_str().unwrap_or("");
+                json!({
+                    "id": p["id"],
+                    "business": biz,
+                    "businessName": b.map(|b| clean_label(&b.name, 40)).unwrap_or_else(|| clean_label(biz, 40)),
+                    "archived": b.map(|b| b.archived).unwrap_or(true),
+                    "file": p["file"],
+                    "reason": crate::guard::mark_invisible(p["reason"].as_str().unwrap_or("")),
+                    "by": p["by"],
+                    "at": p["at"],
+                    "lines": content.split('\n').count(),
+                    "invisible": crate::guard::has_invisible(content),
+                })
+            })
+            .collect::<Vec<_>>())
     }
     /// 人（画面）のみ
     pub fn claude_pending_apply(&self, id: &str) -> Result<Value> {
@@ -294,7 +324,7 @@ impl Hub {
                 if Hub::key(c) != Hub::key(&b.cwd) {
                     self.assert_not_stopped(&b.id, "作業フォルダの変更")?;
                     if self.company_installed(b) || b.id == self.company_hq_id() {
-                        bail!("経営の仕組みがある事業（全体・戦略を含む）の作業フォルダは、AI からは変えられません。人が画面（🗂 事業の管理）で変えてください");
+                        bail!("経営の仕組みがある事業（全体・戦略を含む）の作業フォルダは、AI からは変えられません。人が画面（🏛 経営 の「事業」のタブの、事業の設定）で変えてください");
                     }
                 }
             }

@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------- 組織の変更案（V10.1。#77。docs/v10-1-orgprop.md）
-// AI が MCP の org_propose でまとめて出した案を、持ち主が「🏛 経営」→「🏛 全体」で見て、選んだ項目だけを反映する・却下する。
+// AI が MCP の org_propose でまとめて出した案を、持ち主が「🏛 経営」→「🏛 全体」の決裁箱（inbox.js）で見て、選んだ項目だけを反映する・却下する。
 // 反映・却下は、人の画面の IPC（org:proposalApply・org:proposalReject）だけ。AI からはできない（不変条件 16 の例外 ④）。
 // 題・理由・名前・担当範囲・目標は、AI が書いた文：必ず textContent で入れる（innerHTML は使わない）。
 let opOpen = '';     // 開いている案の id（全体の画面を開き直しても、開いたまま）
@@ -14,32 +14,29 @@ const opWho = (p) => `${p.byRole ? p.byRole + '「' : '「'}${p.byName}」（${p
 
 function opRefresh(id) {
   opOpen = id || '';
-  coFocus = 'orgprop';
+  coFocus = 'ib-orgprop';
   refreshCompanyBadge();
   openCompany('all');
 }
 
-// 「🏛 全体」の上のほうに出す箱（案が無ければ、出さない）
-async function orgPropBox() {
+// 決裁箱の「組織の変更案」の中身：{ count（待ちの案の数）, nodes, error }。決まった案は、たたんで下に
+async function orgPropInbox() {
   const r = await window.hub.invoke('org:proposals');
-  if (!r.ok) return el('div', { className: 'cobox warn', textContent: '組織の変更案を読めませんでした：' + r.error });
+  if (!r.ok) return { count: null, nodes: [], error: r.error };
   const list = r.value.items || [];
-  if (!list.length) { opOpen = ''; return null; }
+  if (!list.length) opOpen = '';
   const open = list.filter(opIsOpen);
   const done = list.filter((p) => !opIsOpen(p));
-  const box = el('div', { className: 'cobox opbox' + (open.length ? ' warn' : '') });
-  box.dataset.co = 'orgprop';
-  box.append(el('div', { className: 'corow' },
-    el('b', { textContent: open.length ? `⚠ 組織の変更案 ${open.length}` : '組織の変更案' }),
-    el('span', { className: 'codim', textContent: 'AI がまとめて出した、組織の形の変更です。出しただけでは何も変わりません。中身を見て、選んだ項目だけを反映するか、却下します（AI からは、反映・却下できません）。' })));
-  for (const p of open) box.append(await opRow(p));
+  const nodes = [];
+  for (const p of open) nodes.push(await opRow(p));
   if (done.length) {
+    if (!open.length) nodes.push(el('div', { className: 'codim', textContent: 'いま待っている案は、ありません。' }));
     const sec = el('details', { className: 'opdone' }, el('summary', { textContent: `決まった案（${done.length}）` }));
     for (const p of done) sec.append(await opRow(p));
     if (done.some((p) => p.id === opOpen)) sec.open = true;
-    box.append(sec);
+    nodes.push(sec);
   }
-  return box;
+  return { count: open.length, nodes };
 }
 
 // 一覧の 1 行（押すと、その下に中身を開く）
@@ -75,10 +72,13 @@ async function opDetail(id) {
     const x = opLast.r;
     out.push(el('div', { className: 'cobox ' + (x.failed ? 'warn' : 'opok'), textContent: (x.failed ? '⚠ ' : '✔ ') + x.message }));
   }
+  // 反映できない案（前の版で受けた、上限を超える案・記録が合わない案）：理由を出し、反映のボタンを押せなくする（却下はできる）
+  if (v.blocked) out.push(el('div', { className: 'cobox warn', textContent: '⚠ ' + v.blocked }));
   out.push(el('div', { className: 'opfull' }, el('div', { className: 'codim', textContent: '理由（AI が書いた文）' }), el('div', { className: 'opreasonfull', textContent: p.reason })));
   const boxes = [];
   const pick = opPick[id] || (opPick[id] = new Map());
   const read = opRead[id] || (opRead[id] = new Set());
+  const needWarn = new Map();   // 起動の項目 → 「前の項目を外したので、止まる見込み」の印（選び方で出し入れする。画面だけ。反映のときは、いまどおり失敗にする）
   const items = v.items.map((it) => {
     const live = !it.applied && v.open;
     const isGoals = it.type === 'goals';
@@ -104,6 +104,9 @@ async function opDetail(id) {
         goals.querySelector('summary').textContent = '目標の全文（いま／案）';
       });
     }
+    // 起動の項目が頼る前の項目（needs：組ごとに、どれか 1 つを選ぶ）。外すと、反映のときに、画面で見せた人と違って止まる
+    const nw = el('div', { className: 'costop hidden' });
+    if (live && it.type === 'start' && (it.needs || []).length) needWarn.set(it.idx, { it, nw });
     return el('div', { className: 'opitem' + (it.applied ? ' done' : '') + (it.warn.length ? ' warn' : '') },
       el('label', { className: 'opck' }, cb),
       el('div', { className: 'cotext' },
@@ -112,7 +115,7 @@ async function opDetail(id) {
         it.applied
           ? el('div', { className: 'opchg' }, el('span', { className: 'opnow', textContent: '案：' }), el('span', { className: 'opnext', textContent: it.next }))
           : el('div', { className: 'opchg' }, el('span', { className: 'opnow', textContent: it.now }), el('span', { className: 'oparrow', textContent: '→' }), el('span', { className: 'opnext', textContent: it.next })),
-        ...it.warn.map((w) => el('div', { className: 'costop', textContent: '⚠ ' + w })), goals, res));
+        ...it.warn.map((w) => el('div', { className: 'costop', textContent: '⚠ ' + w })), nw, goals, res));
   });
   out.push(el('div', { className: 'codim', textContent: `反映の順：${v.order.join(' → ')}（同じ種類は、案の順）。途中で失敗したら、そこで止まります（反映した項目は、そのまま。直して、もう一度押せます）。` }), ...items);
   if (!v.open) {
@@ -128,14 +131,20 @@ async function opDetail(id) {
     const sel = boxes.filter((b) => b.checked).map((b) => byIdx.get(Number(b.dataset.idx)));
     return { n: sel.length, starts: sel.filter((it) => it.starts).length, creates: sel.filter((it) => it.creates).length };
   };
+  const checked = (i) => boxes.some((b) => b.checked && Number(b.dataset.idx) === i);
   const sync = () => {
+    for (const [i, { it, nw }] of needWarn) {
+      const miss = checked(i) ? it.needs.find((g) => !g.some(checked)) : null;
+      nw.classList.toggle('hidden', !miss);
+      if (miss) nw.textContent = `⚠ 前の項目を外したので、止まる見込み（項目 ${miss.map((x) => x + 1).join('・')} ${miss.length > 1 ? 'のどれか' : ''}も選んでください）`;
+    }
     const t = tally();
     count.textContent = `選んだ項目：${t.n} / ${boxes.length}・起動 ${t.starts}・新しく作るセッション ${t.creates}・全体の枠の残り ${lim.total > 0 ? Math.max(0, lim.total - lim.running) : '枠なし'}`;
   };
   boxes.forEach((b) => b.addEventListener('change', sync));
   sync();
   const rank = (it) => v.order.indexOf(it.typeLabel);   // 確かめの窓は、反映する順に並べる
-  const applyBtn = el('button', { className: 'on', textContent: '反映する…' });
+  const applyBtn = el('button', { className: 'on', textContent: '反映する…', disabled: !!v.blocked, title: v.blocked ? 'このままでは反映できません（却下して、AI に出し直してもらってください）' : '' });
   applyBtn.onclick = async () => {
     const picks = boxes.filter((b) => b.checked).map((b) => Number(b.dataset.idx));
     if (!picks.length) return toast('反映する項目を選んでください');
@@ -145,7 +154,7 @@ async function opDetail(id) {
     if (!confirm(`起動 ${t.starts} 件・新しく作るセッション ${t.creates} 件・全体の枠の残り：${limText}\n\n組織の変更案 #${p.no}「${opCut(p.title, 40)}」の、次の ${picks.length} 項目を、この順に反映します（${OP_STATE[p.state]}の案）。\n\n${shown.join('\n')}\n\n項目ごとに、いつもの画面の操作と同じ確かめをして行います。途中で失敗したら、そこで止まります。よいですか？`)) return;
     applyBtn.disabled = true;
     const x = await window.hub.invoke('org:proposalApply', id, picks, v.seen);
-    applyBtn.disabled = false;
+    applyBtn.disabled = !!v.blocked;
     if (!x.ok) { toast(x.error); return; }
     opLast = { id, r: x.value };
     toast(x.value.message);

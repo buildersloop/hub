@@ -195,6 +195,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "business:claudeTemplate" => json!(hub.claude_md_template(&s(a, 0)?)?),
         "business:claudeBackups" => hub.claude_md_backups(&s(a, 0)?),
+        // 決裁箱（V10.1・#78）：全事業の CLAUDE.md の変更案の一覧（読むだけ。反映・却下は、いまどおり下の 2 つ）
+        "business:pendingList" => hub.claude_pending_list_ui(),
         "business:pendingGet" => hub.claude_pending_get(&s(a, 0)?)?,
         "business:pendingApply" => hub.claude_pending_apply(&s(a, 0)?)?,
         "business:pendingReject" => hub.claude_pending_reject(&s(a, 0)?),
@@ -437,6 +439,7 @@ mod tests {
         assert!(allowed("org:orders"));
         assert!(allowed("org:orderCancel"));
         assert!(allowed("org:orderMemo"));
+        assert!(allowed("business:pendingList"));
         for ch in crate::meetings::IPC {
             assert!(allowed(ch), "{ch}");
         }

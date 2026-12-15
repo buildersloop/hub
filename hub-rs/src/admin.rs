@@ -120,11 +120,11 @@ impl Hub {
     pub fn business_archive(&self, id: &str, archived: bool, by: By) -> Result<Value> {
         let b = self.business_clone(id)?;
         if by == By::Agent && archived && (self.company_installed(&b) || b.id == self.company_hq_id()) {
-            bail!("経営の仕組みがある事業（全体・戦略を含む）は、AI からは片付けられません。人が画面（🗂 事業の管理）で行ってください");
+            bail!("経営の仕組みがある事業（全体・戦略を含む）は、AI からは片付けられません。人が画面（🏛 経営 の「事業」のタブの、事業の設定）で行ってください");
         }
         // V10：課のある事業・役のある人がいる事業は、AI からは片付けない・戻さない（片付けると役が外れ、止める・片付けるの決まりをすり抜けるため）
         if by == By::Agent && archived != b.archived && self.org_business_has_org(&b.id) {
-            bail!("課・役のある人（部門長・課長・課員など）がいる事業は、AI からは片付けられません・戻せません。人が画面（🗂 事業の管理）で行ってください");
+            bail!("課・役のある人（部門長・課長・課員など）がいる事業は、AI からは片付けられません・戻せません。人が画面（🏛 経営 の「事業」のタブの、事業の設定）で行ってください");
         }
         {
             let mut d = self.store.data.lock();
