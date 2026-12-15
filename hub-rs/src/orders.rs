@@ -8,7 +8,8 @@
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::sync::Arc;
+use regex::Regex;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::company::dept_def;
@@ -234,6 +235,16 @@ fn held_order_id(text: &str) -> Option<u64> {
     let (_, rest) = first.split_once("【指示：台帳 #")?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
+}
+
+/// Hub だけが書く台帳の見出し（AI の本文の【】は［］に置き換えてあるので、1 行目のこれは Hub が書いたもの）
+static LEDGER_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【(指示|報告|連絡)：台帳 #[^】]*】").unwrap());
+/// 部門の見出し（送り主の役。渡すときに、いまの役で付け直す）
+static DEPT_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【送信元の部門：[^】]*】").unwrap());
+/// 1 行目の見出しの番号（頭の語のあとの数字）
+fn ledger_ref(line: &str, head: &str) -> Option<u64> {
+    let (_, rest) = line.split_once(head)?;
+    rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
 }
 
 /// session_send の order・session_create の order の中身
@@ -1292,27 +1303,75 @@ impl Hub {
         })
     }
 
-    // ---- 預かった【指示】を、渡す直前に見直す（§3.4）
+    // ---- 預かった連絡を、渡す直前に見直す（§3.4。V10 で預かった印 tag_v10 の考えに合わせる）
 
-    /// 預かりのうち、台帳と関係が合わなくなった【指示】を外し、台帳に「渡さなかった」と残す。外した数
-    pub(crate) fn order_drop_stale_held(&self, sid: &str) -> usize {
-        let dropped: Vec<(u64, String)> = {
+    /// 預かりを、渡す直前に見直す。外した【指示】の数を返す：
+    ///  - 【指示】：台帳と関係（開いている・宛先・出した人と受ける人の役）が合わなければ渡さず、台帳に「渡さなかった」と残す
+    ///  - 【報告】【連絡】：台帳の関係が合わなくなったら、台帳の見出しを外す（データとして渡す）
+    ///  - 部門の見出し：送り主の、いまの役で付け直す（役が変わった・いなくなったら、いまの形にする・外す。預かったときの役のまま渡さない）
+    ///  - 前の版で預かったもの（印なし）：台帳の見出しは外す（部門の見出しは、渡すときに外れる）
+    pub(crate) fn org_refresh_held(&self, sid: &str) -> usize {
+        let (dropped, stripped) = {
             let mut d = self.store.data.lock();
             let hq = Self::hq_id_locked(&d);
             let Some(s) = d.sessions.iter().find(|x| x.id == sid).cloned() else { return 0 };
             let items = s.inbox.clone().unwrap_or_default();
-            if items.iter().all(|it| held_order_id(&it.text).is_none()) {
+            if items.is_empty() {
                 return 0;
             }
             let mut keep = Vec::new();
-            let mut dropped = Vec::new();
-            for it in items {
-                match held_order_id(&it.text).and_then(|n| Self::held_problem(&d, &hq, n, &s).map(|why| (n, why))) {
-                    Some(x) => dropped.push(x),
-                    None => keep.push(it),
+            let mut dropped: Vec<(u64, String)> = Vec::new();
+            let mut stripped: Vec<(u64, String)> = Vec::new();
+            let mut changed = false;
+            for mut it in items {
+                let (first, rest) = match it.text.split_once('\n') {
+                    Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                    None => (it.text.clone(), None),
+                };
+                let mut line = first.clone();
+                if !it.tag_v10 || !line.starts_with("【送信元：") {
+                    line = LEDGER_TAG.replace_all(&line, "").into_owned();
+                } else {
+                    let sender = it.from_id.as_deref().filter(|x| !x.is_empty()).and_then(|f| d.sessions.iter().find(|x| x.id == f));
+                    // 1. 【指示】
+                    if let Some(n) = held_order_id(&it.text) {
+                        if let Some(why) = Self::held_problem(&d, &hq, n, &s) {
+                            dropped.push((n, why));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    // 2. 【報告】【連絡】
+                    if let Some(n) = ledger_ref(&line, "【報告：台帳 #").or_else(|| ledger_ref(&line, "【連絡：台帳 #")) {
+                        let report = line.contains("【報告：台帳 #");
+                        let ok = match (d.orders.iter().find(|o| o.id == n), sender) {
+                            (Some(o), Some(f)) if report => {
+                                o.to == f.id && o.from == s.id && role_key(&Self::org_role_locked(&d, &hq, f)) == o.to_key && role_key(&Self::org_role_locked(&d, &hq, &s)) == o.from_key
+                            }
+                            (Some(_), Some(_)) => true,
+                            _ => false,
+                        };
+                        if !ok {
+                            line = LEDGER_TAG.replace_all(&line, "").into_owned();
+                            stripped.push((n, if report { "報告の関係（受けた人・出した人の役）が変わった" } else { "台帳に無い・送り主がいない" }.to_string()));
+                        }
+                    }
+                    // 3. 部門の見出し：いまの役で付け直す（確かめた送り主のものだけ。ない見出しは足さない）
+                    if DEPT_TAG.is_match(&line) {
+                        let now_tag = sender.map(|f| Self::org_dept_tag_locked(&d, &hq, f)).unwrap_or_default();
+                        line = DEPT_TAG.replace(&line, regex::NoExpand(&now_tag)).into_owned();
+                    }
                 }
+                if line != first {
+                    it.text = match rest {
+                        Some(r) => format!("{line}\n{r}"),
+                        None => line,
+                    };
+                    changed = true;
+                }
+                keep.push(it);
             }
-            if dropped.is_empty() {
+            if !changed {
                 return 0;
             }
             if let Some(x) = d.sessions.iter_mut().find(|x| x.id == sid) {
@@ -1323,12 +1382,15 @@ impl Hub {
                     push_hist(o, "hub", "notDelivered", &format!("渡さなかった：{why}"));
                 }
             }
-            dropped
+            (dropped, stripped)
         };
         self.store.save();
         let name = self.session(sid).map(|s| clean_label(&s.name, 80)).unwrap_or_default();
         for (n, why) in &dropped {
             self.audit("Hub", "order", &format!("「{name}」宛てに預かっていた【指示】台帳 #{n} は、渡しませんでした（{why}）"));
+        }
+        for (n, why) in &stripped {
+            self.audit("Hub", "order", &format!("「{name}」宛てに預かっていた台帳 #{n} の連絡は、台帳の見出しを外して渡します（{why}）"));
         }
         self.emit_session_pub(sid);
         dropped.len()
@@ -1937,7 +1999,7 @@ mod tests {
         assert_eq!(order(&hub, c).stall, "unreceived");
         assert_eq!(order(&hub, r).stall, "", "着手したばかりの根に印は付かない");
         hub.stop_session(&t.chief);
-        hub.store.data.lock().sessions.iter_mut().find(|x| x.id == t.chief).unwrap().inbox = Some(vec![crate::store::InboxItem { at: now_ms(), text: "【送信元：x】".into(), from: None, from_id: None, body: None }]);
+        hub.store.data.lock().sessions.iter_mut().find(|x| x.id == t.chief).unwrap().inbox = Some(vec![crate::store::InboxItem { at: now_ms(), text: "【送信元：x】".into(), from: None, from_id: None, body: None, tag_v10: true }]);
         hub.org_patrol();
         assert_eq!(order(&hub, c).stall, "stopped");
         hub.store.data.lock().sessions.iter_mut().find(|x| x.id == t.chief).unwrap().inbox = None;
@@ -1962,7 +2024,7 @@ mod tests {
         // 渡す前に、課長を課から外す（役が変わった）→ 渡さない
         hub.stop_session(&t.chief);
         hub.set_session_unit(&t.chief, "", By::Human).unwrap();
-        let n = hub.order_drop_stale_held(&t.chief);
+        let n = hub.org_refresh_held(&t.chief);
         assert_eq!(n, 1);
         let ib = hub.session(&t.chief).unwrap().inbox.unwrap_or_default();
         assert!(ib.iter().all(|it| !it.text.contains(&format!("台帳 #{held}"))), "{ib:?}");
@@ -1974,7 +2036,7 @@ mod tests {
         ok(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "あとで取り消す" })));
         let k = last_order(&hub);
         ok(&upd(&hub, &t.dev_head, k, "cancel"));
-        assert_eq!(hub.order_drop_stale_held(&t.chief), 1);
+        assert_eq!(hub.org_refresh_held(&t.chief), 1);
         // hqTargets は部門長にも効く（送れない事業の課長へは断る）
         hub.set_agent_limits(json!({ "hqAll": false, "hqTargets": ["site"] }).as_object().unwrap(), By::Human).unwrap();
         let e = err(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "外" })));
@@ -2040,6 +2102,86 @@ mod tests {
         // 番号は、残っている最大の番号より先へ進む
         let mut d2 = data.clone();
         assert_eq!(Hub::next_order_id(&mut d2), 4);
+    }
+
+    #[test]
+    fn wake_hold_uses_role_as_if_live_and_held_tags_follow_current_role() {
+        let (hub, d) = mk_hub("hub-ord8-");
+        let t = mk_t(&hub);
+        let slept = |id: &str| {
+            hub.sleep_session(id, "試験");
+            hub.store.data.lock().sessions.iter_mut().find(|x| x.id == id).unwrap().last_exit = Some(json!({ "reason": "slept" }));
+        };
+        // 1. 人が事業を片付けても、休ませた課長・部門長は、ふつうの連絡では起こさない（役は「戻したときの役」で見る）
+        slept(&t.chief);
+        hub.business_archive("office", true, By::Human).unwrap();
+        let r = hub.send_from_agent_v(&t.chief, "【送信元：x】\n雑談", true, Some("雑談"), Some(&t.member), true).unwrap();
+        assert!(r["wakeHeld"].is_string() && r.get("woke").is_none(), "{r}");
+        assert!(!hub.ptys.is_running(&t.chief));
+        hub.business_archive("office", false, By::Human).unwrap();
+        slept(&t.dev_head);
+        hub.business_archive("hq", true, By::Human).unwrap();
+        let r = hub.send_from_agent_v(&t.dev_head, "【送信元：x】\n雑談", true, Some("雑談"), Some(&t.member), true).unwrap();
+        assert!(r["wakeHeld"].is_string() && r.get("woke").is_none(), "全社の事業を片付けても、部門長は起こさない：{r}");
+        assert!(!hub.ptys.is_running(&t.dev_head));
+        hub.business_archive("hq", false, By::Human).unwrap();
+        hub.store.data.lock().sessions.iter_mut().for_each(|x| x.inbox = None);
+
+        // 3. 預かった連絡の部門の見出しは、渡すときに、送り主のいまの役で付け直す（預かったときの役のまま渡さない）
+        hub.stop_session(&t.member);
+        let r = call_tool(&hub, "session_send", &json!({ "id": t.member, "text": "あとで見て" }), Some(&t.chief));
+        assert!(ok(&r).contains("停止中"), "{r}");
+        let first = |id: &str| hub.session(id).unwrap().inbox.unwrap()[0].text.lines().next().unwrap().to_string();
+        assert!(first(&t.member).contains("課長／課 id="), "{}", first(&t.member));
+        ipc(&hub, "org:setChief", &[json!(t.u1), json!("")]).unwrap(); // 課長を外す（課員として課に残る）
+        hub.org_refresh_held(&t.member);
+        let f = first(&t.member);
+        assert!(f.contains("【送信元の部門：開発部（開発一課）課員／課 id=") && !f.contains("【送信元の部門：開発部（開発一課）課長"), "いまの役で付け直す：{f}");
+        hub.set_session_unit(&t.chief, "", By::Human).unwrap(); // 課からも外す（部門のみ）
+        hub.org_refresh_held(&t.member);
+        assert!(first(&t.member).contains("（課なし）"), "{}", first(&t.member));
+        hub.set_dept(&t.chief, "").unwrap(); // 部門も外す（役なし）→ 見出しを外す
+        hub.org_refresh_held(&t.member);
+        let f = first(&t.member);
+        assert!(f.starts_with("【送信元：") && !f.contains("【送信元の部門："), "{f}");
+        // 【報告】：受けた人・出した人の役が変わったら、台帳の見出しを外して、データとして渡す
+        ipc(&hub, "org:setChief", &[json!(t.u1), json!(t.chief)]).unwrap();
+        start(&hub, &t.chief);
+        start(&hub, &t.member);
+        hub.store.data.lock().sessions.iter_mut().for_each(|x| x.inbox = None);
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "根" })));
+        let r = last_order(&hub);
+        ok(&upd(&hub, &t.dev_head, r, "start"));
+        ok(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "子" })));
+        let c = last_order(&hub);
+        ok(&upd(&hub, &t.chief, c, "start"));
+        ok(&send(&hub, &t.chief, &t.member, "", json!({ "act": "instruct", "parent": c, "title": "孫" })));
+        let m = last_order(&hub);
+        ok(&upd(&hub, &t.member, m, "start"));
+        hub.stop_session(&t.chief);
+        ok(&send(&hub, &t.member, &t.chief, "できた", json!({ "act": "report", "ref": m, "result": "done" })));
+        assert!(first(&t.chief).contains(&format!("【報告：台帳 #{m}／完了（Hub が記録）】")), "{}", first(&t.chief));
+        hub.org_refresh_held(&t.chief);
+        assert!(first(&t.chief).contains("【報告：台帳 #"), "関係が変わらなければ、そのまま");
+        hub.set_session_unit(&t.member, "", By::Human).unwrap(); // 課員が課を外れた
+        hub.org_refresh_held(&t.chief);
+        let f = first(&t.chief);
+        assert!(!f.contains("【報告：") && f.starts_with("【送信元："), "{f}");
+        // 前の版で預かったもの（印なし）からは、台帳の見出しを外す
+        hub.store.data.lock().sessions.iter_mut().find(|x| x.id == t.chief).unwrap().inbox =
+            Some(vec![crate::store::InboxItem { at: now_ms(), text: "【送信元：古い】【指示：台帳 #1（直属の上から。Hub が確かめて記録）】\n本文".into(), from: None, from_id: None, body: None, tag_v10: false }]);
+        hub.org_refresh_held(&t.chief);
+        assert_eq!(first(&t.chief), "【送信元：古い】");
+
+        // 2. 全社の事業を移すと、部門長の指定が消える。動いている部門長には、起動し直しを知らせる
+        if !hub.ptys.is_running(&t.dev_head) {
+            start(&hub, &t.dev_head);
+        }
+        let v = hub.company_set_hq("site", None).unwrap();
+        let note = v["notice"].as_str().unwrap_or("");
+        assert!(note.contains("部門長の役が外れた") && note.contains("開発のまとめ役"), "{v}");
+        assert!(hub.store.data.lock().org_heads.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1823,11 +1823,15 @@ impl Hub {
             biz_name = b.name;
         }
         let mut heads_cleared = 0usize;
+        // 外した部門長（id・名前）。動いていれば、自己紹介（役・決まり）が古いままなので、起動し直しを知らせる
+        let mut heads_removed: Vec<(String, String)> = Vec::new();
         let changed_ids: Vec<(String, String)> = {
             let mut d = self.store.data.lock();
             // V10：全社の事業を移す・外すと、部門長の指定は消す（移して戻しても、黙って部門長に戻らない。部門を変えたときと同じ扱い）
             if d.settings.hq_business != id {
                 heads_cleared = d.org_heads.len();
+                let ids: Vec<String> = d.org_heads.values().cloned().collect();
+                heads_removed = d.sessions.iter().filter(|x| ids.contains(&x.id)).map(|x| (x.id.clone(), x.name.clone())).collect();
                 d.org_heads.clear();
             }
             d.settings.hq_business = id.to_string();
@@ -1881,9 +1885,20 @@ impl Hub {
         let mut out = self.company_overview(true);
         // 部門が変わった、動いているセッションは、自己紹介（部門の決まり）が古いまま。人に、止めて起動し直すよう知らせる
         let running: Vec<String> = changed_ids.iter().filter(|(sid, _)| self.ptys.is_running(sid)).map(|(_, n)| crate::util::clean_label(n, 40)).collect();
+        let heads_running: Vec<String> = heads_removed.iter().filter(|(sid, _)| self.ptys.is_running(sid) && !changed_ids.iter().any(|(c, _)| c == sid)).map(|(_, n)| crate::util::clean_label(n, 40)).collect();
+        for (sid, _) in &heads_removed {
+            self.emit_session_pub(sid);
+        }
+        let mut notes: Vec<String> = Vec::new();
         if !running.is_empty() {
+            notes.push(format!("部門が変わった、動いているセッション（{}）は、自己紹介（部門の決まり）が古いままです。止めて、起動し直してください", running.join("、")));
+        }
+        if !heads_running.is_empty() {
+            notes.push(format!("部門長の役が外れた、動いているセッション（{}）は、自己紹介（役・決まり）が古いままです。止めて、起動し直してください", heads_running.join("、")));
+        }
+        if !notes.is_empty() {
             if let Value::Object(ref mut o) = out {
-                o.insert("notice".into(), json!(format!("部門が変わった、動いているセッション（{}）は、自己紹介（部門の決まり）が古いままです。止めて、起動し直してください", running.join("、"))));
+                o.insert("notice".into(), json!(notes.join("。")));
             }
         }
         Ok(out)

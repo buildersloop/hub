@@ -1234,7 +1234,7 @@ impl Hub {
     // 預かった送信を、入力を受けられるようになったら渡す。確認の画面が出ているあいだは渡さない（承認の代わりにしない）。
     pub(crate) fn deliver_inbox(self: &Arc<Self>, id: &str) {
         // V10：預かった【指示】は、渡す直前に台帳と関係を見直す（取り消された・役や宛先が変わったものは渡さず、台帳に残す。§3.4）
-        self.order_drop_stale_held(id);
+        self.org_refresh_held(id);
         let Some(s) = self.session(id) else { return };
         let items = s.inbox.clone().unwrap_or_default();
         if items.is_empty() || self.stopped_for(&s) || !self.delivering.lock().insert(id.to_string()) {
@@ -2648,7 +2648,8 @@ impl Hub {
             self.emit_office_talk(&from_id, &s.id, raw);
             // 部門長・課長は、ふつうの連絡では起こさない（預かるだけ）。起こすのは、直属の上の【指示】・直属の部下の【報告】・確かめた引き継ぎ（台帳。§4.4）と、
             // 直属の上の session_resume・人の画面だけ（どれも AI の枠の中）
-            let org_hold = matches!(self.org_role(&s), crate::org::OrgRole::Head(_) | crate::org::OrgRole::Chief { .. }) && !org_wake;
+            // 役は「戻したときの役」で見る（人が事業〔全社の事業を含む〕を片付けても、部門長・課長が「部門のみ」に見えて、ふつうの連絡で起きないように）
+            let org_hold = matches!(self.org_role_as_if_live(&s), crate::org::OrgRole::Head(_) | crate::org::OrgRole::Chief { .. }) && !org_wake;
             if running {
                 self.deliver_inbox(id);
             } else if org_hold && self.slept_in_this_run(&s) {
