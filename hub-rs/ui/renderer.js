@@ -980,6 +980,7 @@ async function coAll(ov) {
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
   out.push(await coOrg(ov));
+  out.push(await coLedger());
   out.push(el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows));
   out.push(coLimits(ov));
   const pl = await window.hub.invoke('company:plans', null);
@@ -1029,7 +1030,7 @@ async function coOrg(ov) {
   const th = (t) => el('th', { textContent: t });
   const td = (...k) => el('td', {}, ...k);
   const dim = (t) => el('span', { className: 'codim', textContent: t });
-  const kids = [el('p', { textContent: '社長（全社で 1 人）→ 部門長（全社の事業に置く）→ 課長（課ごとに 1 人）→ 課員、の順に頼みます。役を付ける・外す・起動するのは、あなた（人）だけです（AI からは付けられません）。付けた役は、次の起動・再開から、自己紹介に入ります。いまの段階では、AI どうしの文は「仕事」としては受けず、相談・報告として読みます（上の役からの指示の記録〔台帳〕は、次の段階で入ります）。' })];
+  const kids = [el('p', { textContent: '社長（全社で 1 人）→ 部門長（全社の事業に置く）→ 課長（課ごとに 1 人）→ 課員、の順に頼みます。役を付ける・外す・起動するのは、あなた（人）だけです（AI からは付けられません）。付けた役は、次の起動・再開から、自己紹介に入ります。AI どうしの文で「仕事」として受けるのは、直属の上からの【指示】（Hub が関係を確かめて台帳に記録したもの）だけで、ほかは相談・報告として読みます。課員は、課長が作ります（選べるモデル・effort と課員の上限は、下の「台帳」の節で決めます）。' })];
   if (!O.hq) {
     kids.push(el('div', { className: 'cobox warn', textContent: '先に、「全体・戦略」にする事業を決めてください。社長・秘書・部門長は、その事業に置きます。' }));
   } else {
@@ -1108,6 +1109,107 @@ async function coOrg(ov) {
   }
   const sec = coSection(`全社の組織：部門長 ${(O.heads || []).filter((h) => h.head).length}／${(O.heads || []).length}・課 ${units.length}${olds.length ? `・⚠ 前の版の社長 ${olds.length}` : ''}`, true, ...kids);
   sec.dataset.co = 'org';
+  return sec;
+}
+// ---------------------------------------------------------------- 台帳と、AI が選べる起動の設定（V10 の ②）
+// 課長が課員に選べるモデル・effort・課員の上限、止まりの時間・工程の決まりを変えるのは、人の画面だけ（IPC：org:setAgentLaunch・org:setStall）。MCP は読むだけ。
+// 台帳は、取り消す・メモを残すだけ（OK・通過・完了は役の仕事なので、画面からは付けない）。題・メモ・名前は AI が書いたデータ：textContent・value だけで入れる。
+const ORDER_STATE_CLS = { reported: 'coattn', review: 'coattn', returned: 'cowarn', done: 'codim', canceled: 'codim' };
+const gateName = (k) => (k === 'review' ? '社長の確認' : (ORG_DEPT_LABEL[k] || k).replace(/部$/, ''));
+async function coLedger() {
+  const [sr, lr] = await Promise.all([window.hub.invoke('org:settings'), window.hub.invoke('org:orders', { state: 'all', limit: 100 })]);
+  if (!sr.ok) return el('div', { className: 'cobox warn', textContent: sr.error });
+  const S2 = sr.value;
+  const A = S2.agentLaunch || {};
+  const th = (t) => el('th', { textContent: t });
+  const dim = (t) => el('div', { className: 'codim', textContent: t });
+  // 選べるモデル（, で区切る）・effort・課員の上限
+  const modelsIn = el('input', { type: 'text', value: (A.models || []).join(', '), placeholder: '（空＝課長はモデルを選べない）', style: 'width:280px' });
+  const effIn = {};
+  const effBox = el('span', {}, ...(A.effortsAll || []).map((k) => {
+    effIn[k] = el('input', { type: 'checkbox', checked: (A.efforts || []).includes(k) });
+    return el('label', { className: 'cocheck', style: 'margin-right:8px' }, effIn[k], k);
+  }));
+  const memIn = el('input', { type: 'number', min: '1', max: '20', step: '1', value: String(A.membersPerUnit || 4), style: 'width:64px' });
+  const saveLaunch = el('button', { className: 'on', textContent: '起動の設定を保存', onclick: async () => {
+    if (memIn.validity && memIn.validity.badInput) { toast('課員の上限が、数として読めません（1〜20）'); return; }
+    const models = modelsIn.value.split(/[,、\s]+/).map((x) => x.trim()).filter(Boolean);
+    const efforts = Object.entries(effIn).filter(([, c]) => c.checked).map(([k]) => k);
+    coFocus = 'ledger';
+    const v = await coDo('org:setAgentLaunch', [{ models, efforts, membersPerUnit: Number(memIn.value) }], '保存しました（次の課員の作成・起動から効きます）', 'all');
+    if (!v) coFocus = '';
+  } });
+  const resetLaunch = el('button', { textContent: '既定に戻す', title: `モデル：${(A.modelsDefault || []).join('・')}／effort：max を除くすべて／課員の上限 4 人`, onclick: async () => {
+    if (!confirm('選べるモデル・effort・課員の上限を、既定に戻します。よいですか？')) return;
+    coFocus = 'ledger';
+    const v = await coDo('org:setAgentLaunch', [{ reset: true }], '既定に戻しました', 'all');
+    if (!v) coFocus = '';
+  } });
+  // 止まりの時間（分）と、開発の仕事にいつもセキュリティを通すか
+  const stall = S2.stall || {};
+  const stallKeys = [['requested', '受けていない'], ['started', '長い作業'], ['reported', '確認待ち'], ['gate', '工程の待ち']];
+  const stIn = {};
+  for (const [k] of stallKeys) stIn[k] = el('input', { type: 'number', min: '1', max: '10080', step: '1', value: String(stall[k] || ''), style: 'width:72px' });
+  const secIn = el('input', { type: 'checkbox', checked: !!S2.securityAlways });
+  const saveStall = el('button', { className: 'on', textContent: '止まりの時間・工程を保存', onclick: async () => {
+    const o = { securityAlways: secIn.checked };
+    for (const [k, label] of stallKeys) {
+      if (stIn[k].validity && stIn[k].validity.badInput) { toast(`「${label}」の時間が、数として読めません（1〜10080 分）`); return; }
+      if (stIn[k].value.trim()) o[k] = Number(stIn[k].value);
+    }
+    coFocus = 'ledger';
+    const v = await coDo('org:setStall', [o], '保存しました', 'all');
+    if (!v) coFocus = '';
+  } });
+  // 台帳の一覧（止まっているものを先に、新しい順）
+  const L = lr.ok ? lr.value : { orders: [], total: 0 };
+  const orders = L.orders || [];
+  const openN = orders.filter((o) => !['done', 'canceled'].includes(o.state)).length;
+  const stallN = orders.filter((o) => o.stalled).length;
+  const rows = orders.map((o) => {
+    const open = !['done', 'canceled'].includes(o.state);
+    const acts = [];
+    if (open) {
+      acts.push(el('button', { textContent: '取り消す', title: '開いている子の指示も、取り消します', onclick: async () => {
+        const note = prompt(`台帳 #${o.id} を取り消します（開いている子の指示も取り消します）。メモ（任意。200 字まで）：`, '');
+        if (note === null) return;
+        coFocus = 'ledger';
+        if (!(await coDo('org:orderCancel', [o.id, note], `#${o.id} を取り消しました`, 'all'))) coFocus = '';
+      } }));
+    }
+    acts.push(el('button', { textContent: 'メモ', onclick: async () => {
+      const note = prompt(`台帳 #${o.id} に、メモを残します（200 字まで）：`, '');
+      if (!note) return;
+      coFocus = 'ledger';
+      if (!(await coDo('org:orderMemo', [o.id, note], 'メモを残しました', 'all'))) coFocus = '';
+    } }));
+    const last = (o.history || []).slice(-1)[0];
+    return el('tr', {},
+      el('td', { textContent: `#${o.id}` + (o.parent ? `／親 #${o.parent}` : '') }),
+      el('td', {}, el('div', { textContent: o.title }),
+        el('div', { className: 'codim', textContent: [o.kindLabel, o.businessName || o.business, o.unitName].filter(Boolean).join('・') }),
+        ...(last && last.note ? [el('div', { className: 'codim', textContent: `最後：${last.whoName || last.who}「${last.note}」` })] : [])),
+      el('td', {}, el('div', { textContent: `${o.from.name || '—'} → ${o.to.name || '—'}` }), el('div', { className: 'codim', textContent: `${o.from.role || '役なし'} → ${o.to.role || '役なし'}` })),
+      el('td', { className: ORDER_STATE_CLS[o.state] || '', textContent: o.stateLabel + (o.resultLabel ? `（${o.resultLabel}）` : '') + (o.returns ? `・差し戻し ${o.returns} 回` : '') }),
+      el('td', { textContent: o.kind === 'root' ? `${(o.gates || []).map(gateName).join(' → ')} → 社長の確認（いま：${o.gateLabel}）` : '' }),
+      el('td', { className: o.stalled ? 'cowarn' : '', textContent: o.stalled ? `⚠ ${o.stalled.label}` : '' }),
+      el('td', {}, ...acts));
+  });
+  const sec = coSection(`台帳：開いている指示 ${openN}${stallN ? `・⚠ 止まっている ${stallN}` : ''}・課員の上限 ${A.membersPerUnit || 4} 人`, true,
+    dim('台帳は、社長 → 部門長 → 課長 → 課員の指示と報告の記録です。Hub が関係（直属の上から下へ・受けた人から出した人へ・工程の引き継ぎ）を確かめて記録し、【指示】【報告】の見出しを付けます。ここでは、取り消すことと、メモを残すことだけができます（OK・通過・完了は、役の仕事です）。止まっている印は、Hub が 1 分ごとに付けるだけで、自動では何もしません。'),
+    el('div', { className: 'cosub', textContent: '課長が課員を作るときに選べるもの（AI からは変えられません）' }),
+    el('div', { className: 'corow' }, el('b', { textContent: 'モデル' }), modelsIn, el('span', { className: 'codim', textContent: '（, で区切る。英数字・.・-・_）' })),
+    el('div', { className: 'corow' }, el('b', { textContent: 'effort' }), effBox),
+    el('div', { className: 'corow' }, el('b', { textContent: '課員の上限（課ごと・片付けていない課員）' }), memIn, el('span', { className: 'grow' }), resetLaunch, saveLaunch),
+    dim('課長が選んだモデル・effort は、起動・再開のたびに、いまの一覧で確かめ直します（一覧から外したものは渡さず、課の既定になります）。権限のモードは、AI からは選べません。'),
+    el('div', { className: 'cosub', textContent: '止まりの印を付けるまでの時間（分）と、工程の決まり' }),
+    el('div', { className: 'corow' }, ...stallKeys.flatMap(([k, label]) => [el('span', { textContent: label }), stIn[k]])),
+    el('div', { className: 'corow' }, el('label', { className: 'cocheck' }, secIn, '開発の仕事には、いつもセキュリティの工程を通す'), el('span', { className: 'grow' }), saveStall),
+    el('div', { className: 'cosub', textContent: `指示の一覧（${L.total || 0} 件。止まっているものを先に、新しい順。100 件まで）` }),
+    ...(!lr.ok ? [el('div', { className: 'cowarn', textContent: lr.error })] : []),
+    rows.length ? el('table', { className: 'cotable' }, el('tr', {}, th('番号'), th('題'), th('出した人 → 受けた人'), th('段階'), th('工程'), th('止まり'), th('')), ...rows)
+      : dim('まだ、指示はありません。社長が部門長に頼むと、ここに載ります。'));
+  sec.dataset.co = 'ledger';
   return sec;
 }
 // AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。変えるのは、人の画面だけ（IPC：company:setLimits）。MCP は読むだけ。
