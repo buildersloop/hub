@@ -1526,6 +1526,12 @@ impl Hub {
                     p.remove("officePanel");
                 }
             }
+            if let Some(v) = p.get("sideView") {
+                // 左の一覧の並び（V10.1）：org＝組織（部門・課・課員）・biz＝事業ごと
+                if !matches!(v.as_str(), Some("org") | Some("biz")) {
+                    p.remove("sideView");
+                }
+            }
             if let Some(v) = p.get("active") {
                 if !v.is_null() && !v.as_str().map(|x| known.contains(x)).unwrap_or(false) {
                     p.remove("active");
@@ -4044,6 +4050,16 @@ mod tests {
         for bad in [json!("true"), json!(1), json!(0), json!(null)] {
             set_one("officePanel", bad);
             assert_eq!(hub.store.data.lock().ui.get("officePanel"), Some(&json!(false)));
+        }
+
+        // 左の一覧の並び（V10.1）：組織・事業だけ
+        for ok in ["org", "biz"] {
+            set_one("sideView", json!(ok));
+            assert_eq!(hub.store.data.lock().ui.get("sideView"), Some(&json!(ok)));
+        }
+        for bad in [json!("ORG"), json!("dept"), json!(""), json!(true), json!(null), json!(["org"])] {
+            set_one("sideView", bad);
+            assert_eq!(hub.store.data.lock().ui.get("sideView"), Some(&json!("biz")));
         }
         let _ = std::fs::remove_dir_all(&d);
     }
