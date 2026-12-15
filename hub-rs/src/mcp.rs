@@ -214,7 +214,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let key = req(a, "key")?;
             hub.refresh_status(true);
             let times = a.get("times").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 10) as u32;
-            hub.send_key(&id, key, times, By::Agent)?;
+            hub.send_key_as(&id, key, times, By::Agent, caller, caller.is_some())?;
             text(format!("{key} を送りました"))
         }
         "work_board" => text(hub.board()),
@@ -235,14 +235,14 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             if s.kind != "claude" {
                 bail!("シェル・コマンドのセッションです。エージェントからは入力できません");
             }
-            hub.interrupt(&s.id, sv(a, "how").unwrap_or("esc"))?;
+            hub.interrupt(&s.id, sv(a, "how").unwrap_or("esc"), By::Agent, caller, caller.is_some())?;
             text("送信しました")
         }
         "session_resume" => {
             let t = hub.resolve_ref(req(a, "id")?, None)?;
             // V10：役のある相手は、直属の上（Hub が確かめた呼び出し元）だけが起こせる（社長・秘書・前の版の社長は、人だけ）
             hub.org_assert_agent_may_start(&t, caller, caller.is_some())?;
-            text(hub.start_session(&t.id, By::Agent)?)
+            text(hub.start_session_as(&t.id, By::Agent, caller, caller.is_some())?)
         }
         "session_stop" => {
             let id = req(a, "id")?;
@@ -250,7 +250,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             if let Some(t) = hub.session(id) {
                 hub.org_assert_agent_may_stop(&t, caller, caller.is_some(), "止める")?;
             }
-            hub.stop_session(id);
+            hub.stop_session_as_agent(id, caller, caller.is_some())?;
             text("停止しました")
         }
         "session_rename" => {
@@ -279,7 +279,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             if let Some(t) = hub.session(id) {
                 hub.org_assert_agent_may_stop(&t, caller, caller.is_some(), "片付ける")?;
             }
-            hub.archive_session(id)?;
+            hub.archive_session_as_agent(id, caller, caller.is_some())?;
             text("片付けました")
         }
         "session_focus" => {

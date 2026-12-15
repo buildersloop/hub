@@ -661,9 +661,9 @@ pub fn start_prompt(dept: &str, business: &str, date: Option<&str>) -> String {
             "全社の状況を確認してください。buildersloop-hub の company_overview と directory（all=true）で、各事業の目標・バックログ・承認待ち・日報・停止と、組織（部門長・課）を見て、全社の目標（あなたの company/GOALS.md）に照らして、次をまとめてください。① 事業の優先順位 ② 部門長への頼み（頼みの形式で、session_send で送る。部門長がいなければ、オーナーに付けることを頼む）③ 全社の日報（company/reports/{d}.md）。ほかの事業のファイルは書き換えないでください。外部への送信・公開・デプロイは、承認待ちに積むだけにしてください。"
         )
     } else {
-        format!(
-            "今日の営業を開始してください。まず buildersloop-hub の company_get（business={business}）で、目標・バックログ・承認・停止を確かめ、あなたの決まりの「1 サイクルの流れ」に従って、優先度の高いタスクから進めてください。終わったら company/reports/{d}.md に日報を書いてください。外部への送信・公開・デプロイ・git push は、承認待ちに積むだけにしてください。"
-        )
+        // V10：事業ごとの社長（前の版の lead）は起動しない（start_company_role が断る）。万一渡るときも、仕事は始めさせない
+        let _ = (business, d);
+        "V10 では、事業ごとの社長はいません。新しい仕事は始めず、buildersloop-hub の whoami で自分の役を確かめて、オーナー（人）の指示を待ってください。".to_string()
     }
 }
 
@@ -1822,8 +1822,14 @@ impl Hub {
             }
             biz_name = b.name;
         }
+        let mut heads_cleared = 0usize;
         let changed_ids: Vec<(String, String)> = {
             let mut d = self.store.data.lock();
+            // V10：全社の事業を移す・外すと、部門長の指定は消す（移して戻しても、黙って部門長に戻らない。部門を変えたときと同じ扱い）
+            if d.settings.hq_business != id {
+                heads_cleared = d.org_heads.len();
+                d.org_heads.clear();
+            }
             d.settings.hq_business = id.to_string();
             let mut has_hq = !id.is_empty() && d.sessions.iter().any(|x| !x.archived && x.business_id == id && x.dept == "hq");
             let mut changed = Vec::new();
@@ -1869,6 +1875,7 @@ impl Hub {
         } else {
             "全体・戦略の事業の指定を外しました".to_string()
         };
+        let msg = if heads_cleared > 0 { format!("{msg}（部門長の指定 {heads_cleared} 件を外しました）") } else { msg };
         self.audit("人", "company", &msg);
         *self.company_badge_cache.lock() = None;
         let mut out = self.company_overview(true);
@@ -2897,7 +2904,7 @@ mod tests {
         hub.company_set_stop("alpha", true, false).unwrap();
         {
             let mut data = hub.store.data.lock();
-            data.sessions.iter_mut().find(|x| x.id == sid).unwrap().inbox = Some(vec![InboxItem { at: now_ms(), text: "【送信元：x】預かり".into(), from: None, from_id: None, body: None }]);
+            data.sessions.iter_mut().find(|x| x.id == sid).unwrap().inbox = Some(vec![InboxItem { at: now_ms(), text: "【送信元：x】預かり".into(), from: None, from_id: None, body: None, tag_v10: true }]);
         }
         hub.deliver_inbox(&sid);
         assert_eq!(hub.test_sent_ready.lock().as_ref().unwrap().len(), 0, "停止中は渡さない");
@@ -2988,7 +2995,9 @@ mod tests {
         let dev_id = dev["id"].as_str().unwrap().to_string();
         let lead = hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some("社長".into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap();
         let lead_id = lead["id"].as_str().unwrap().to_string();
-        hub.set_dept(&lead_id, "lead").unwrap();
+        // V10：前の版の社長（lead）は、画面からは新しく付けない。前の版のデータとして、直接書く
+        assert!(hub.set_dept(&lead_id, "lead").unwrap_err().to_string().contains("新しく付けません"));
+        hub.store.data.lock().sessions.iter_mut().find(|s| s.id == lead_id).unwrap().dept = "lead".into();
         let lead_s = hub.store.data.lock().sessions.iter().find(|s| s.id == lead_id).unwrap().clone();
         let t = hub.identity_text(&lead_s);
         // V10：前の版の社長（lead）は役なし。決まりは「新しい仕事を始めない」の文だけ
@@ -3002,7 +3011,7 @@ mod tests {
         assert!(!hub.identity_text(&plain_s).contains("部門の決まり"));
         let other = hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some("二人目".into()), start: Some(false), ..Default::default() }, By::Human).unwrap();
         let other_id = other["id"].as_str().unwrap();
-        assert!(hub.set_dept(other_id, "lead").unwrap_err().to_string().contains("もう「前の版の社長」"));
+        assert!(hub.set_dept(other_id, "lead").unwrap_err().to_string().contains("新しく付けません"));
         assert!(hub.set_dept(other_id, "hq").unwrap_err().to_string().contains("全体・戦略に指定した事業"));
         let made = hub.create_depts("alpha", None).unwrap();
         let mut names: Vec<&str> = made["created"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
@@ -4008,7 +4017,7 @@ mod tests {
         let lead = hub.create_session(CreateArgs { business_id: "alpha".into(), name: Some("リーダー".into()), dept: Some("lead".into()), start: Some(false), ..Default::default() }, By::Human).unwrap();
         let lid = lead["id"].as_str().unwrap().to_string();
         let tag = hub.sender_tag(Some(&lid));
-        let it = InboxItem { at: now_ms(), text: format!("{tag}テスト本文"), from: None, from_id: None, body: None };
+        let it = InboxItem { at: now_ms(), text: format!("{tag}テスト本文"), from: None, from_id: None, body: None, tag_v10: true };
         let (fname, fid, body) = Hub::inbox_log_parts(&it);
         assert_eq!(fname, "リーダー");
         assert_eq!(fid, lid);
@@ -4027,7 +4036,7 @@ mod tests {
         hub.company_set_stop("alpha", true, false).unwrap();
         {
             let mut data = hub.store.data.lock();
-            data.sessions.iter_mut().find(|x| x.id == sid).unwrap().inbox = Some(vec![InboxItem { at: now_ms(), text: "【送信元：x】預かり".into(), from: None, from_id: None, body: None }]);
+            data.sessions.iter_mut().find(|x| x.id == sid).unwrap().inbox = Some(vec![InboxItem { at: now_ms(), text: "【送信元：x】預かり".into(), from: None, from_id: None, body: None, tag_v10: true }]);
         }
         hub.deliver_inbox(&sid);
         assert_eq!(hub.test_sent_ready.lock().as_ref().unwrap().len(), 0);
@@ -4044,7 +4053,7 @@ mod tests {
         let lid = lead["id"].as_str().unwrap().to_string();
         {
             let mut data = hub.store.data.lock();
-            data.sessions.iter_mut().find(|x| x.id == lid).unwrap().inbox = Some(vec![InboxItem { at: now_ms(), text: "【送信元：dev】報告です".into(), from: None, from_id: None, body: None }]);
+            data.sessions.iter_mut().find(|x| x.id == lid).unwrap().inbox = Some(vec![InboxItem { at: now_ms(), text: "【送信元：dev】報告です".into(), from: None, from_id: None, body: None, tag_v10: true }]);
         }
         *hub.test_sent_ready.lock() = Some(Vec::new());
         hub.start_lead("alpha").unwrap();
@@ -4456,10 +4465,10 @@ mod tests {
         }
         assert!(hub.unit_of(&sec_of(&hub, &plain)).is_none());
         assert!(hub.unit_of(&sec_of(&hub, &dev)).is_none());
-        // 社長にすると、課から外れる
+        // 部門を外すと、課から外れる（V10 では、lead は新しく付けない）
         let bdev = mk_sess(&hub, "beta", "B の開発", Some("dev"));
         put(&bdev, &ub).unwrap();
-        hub.set_dept(&bdev, "lead").unwrap();
+        hub.set_dept(&bdev, "").unwrap();
         assert_eq!(sec_of(&hub, &bdev).unit, "");
         // 片付けたセッションは、課に入れない（外すのはよい）
         let gone = mk_sess(&hub, "alpha", "片付ける人", Some("qa"));

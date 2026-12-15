@@ -49,6 +49,20 @@ pub const LAUNCH_MODES: &[&str] = &["plan", "manual", "acceptEdits", "auto"];
 pub const LAUNCH_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// 以前の版で預かった連絡の、確かめていない部門の見出し（「（from の名乗りによる…）」）。渡す前に外す（部門は、確かめた見出しだけで依頼を受けるため）
 pub(crate) static OLD_UNVERIFIED_DEPT_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【送信元の部門：[^】]*（from の名乗りによる[^】]*】").unwrap());
+/// 部門の見出しすべて。V10 より前に預かった連絡（印 tag_v10 の無いもの）からは、確かめた見出しも外す
+/// （前の版の【送信元の部門：社長／事業 id=…】が、V10 の全社の社長の見出しに見えないように。docs/v10-org.md §2.7）
+/// V10 で、前の版の「事業の社長」（lead）を新しく付けようとしたときの文
+pub(crate) const LEAD_GONE: &str = "V10 では、「前の版の社長」（事業ごとの社長）は、新しく付けません。社長は全社で 1 人（全体・戦略の事業の「社長」）で、事業の仕事は、課（課長）が受け持ちます";
+static ANY_DEPT_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"【送信元の部門：[^】]*】").unwrap());
+/// 預かった連絡を、渡すときの文にする（古い・確かめていない部門の見出しを外す）
+pub(crate) fn inbox_text_for_delivery(it: &InboxItem) -> String {
+    let t = OLD_UNVERIFIED_DEPT_TAG.replace_all(&it.text, "");
+    if it.tag_v10 {
+        t.into_owned()
+    } else {
+        ANY_DEPT_TAG.replace_all(&t, "").into_owned()
+    }
+}
 static MODEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").unwrap());
 
 pub fn clean_launch(x: &LaunchConfig) -> Result<LaunchConfig> {
@@ -887,6 +901,11 @@ impl Hub {
     }
 
     pub fn start_session(self: &Arc<Self>, id: &str, by: By) -> Result<Value> {
+        self.start_session_as(id, by, None, false)
+    }
+    /// caller・verified：AI（By::Agent）からの起動・再開のとき、V10 の役の決まり（部門長・課長・課員は直属の上だけ）を確かめる呼び出し元。
+    /// MCP の入口でも確かめるが、ここでも確かめる（二重。呼び出し元が分からない AI の起動は、役のある相手を起こさない）
+    pub fn start_session_as(self: &Arc<Self>, id: &str, by: By, caller: Option<&str>, verified: bool) -> Result<Value> {
         let mut s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         if by == By::Agent && s.kind != "claude" {
             bail!("「{}」は、シェル・コマンドのセッションです。エージェントからは起動できません。人が画面で起動してください", clean_label(&s.name, 80));
@@ -902,6 +921,7 @@ impl Hub {
                     dept_def(ed).unwrap().label
                 );
             }
+            self.org_assert_agent_may_start(&s, caller, verified)?;
         }
         if s.cwd.is_empty() || !Path::new(&s.cwd).exists() {
             bail!(
@@ -924,6 +944,7 @@ impl Hub {
             let hub = self.clone();
             let id2 = id.to_string();
             let name2 = clean_label(&s.name, 80);
+            let caller2 = caller.map(String::from);
             std::thread::spawn(move || {
                 let t0 = Instant::now();
                 while hub.ptys.is_running(&id2) {
@@ -935,7 +956,7 @@ impl Hub {
                 }
                 // 止める頼みは果たした（古い起動の終わりの知らせは、起動の番号で捨てられるので、ここで消す）
                 hub.stop_req.lock().remove(&id2);
-                if let Err(e) = hub.start_session(&id2, by) {
+                if let Err(e) = hub.start_session_as(&id2, by, caller2.as_deref(), verified) {
                     hub.audit("Hub", "start", &format!("「{name2}」を、止め終わってから起動できませんでした：{e}"));
                 }
             });
@@ -1203,7 +1224,7 @@ impl Hub {
             return;
         }
         // まとめて 1 回で渡す（続けて送ると、Claude Code が 1 つの入力にまとめてしまうため）
-        let text = items.iter().map(|x| OLD_UNVERIFIED_DEPT_TAG.replace_all(&x.text, "").into_owned()).collect::<Vec<_>>().join("\n\n");
+        let text = items.iter().map(inbox_text_for_delivery).collect::<Vec<_>>().join("\n\n");
         let n = items.len();
         let name = clean_label(&s.name, 80);
         let (h1, h2, h3) = (self.clone(), self.clone(), self.clone());
@@ -1824,6 +1845,10 @@ impl Hub {
     /// 部門を決める（人）。次に起動・再開したときから、自己紹介に部門の決まりが入る。
     pub fn set_dept(&self, id: &str, dept: &str) -> Result<Value> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
+        // V10：前の版の「事業の社長」（lead）は、新しくは付けない（いま lead のものは、そのまま読める）
+        if dept == "lead" && s.dept != "lead" {
+            bail!("{LEAD_GONE}");
+        }
         if !dept.is_empty() {
             if dept_def(dept).is_none() {
                 bail!("部門は {} のどれか", DEPT_KEYS.join("／"));
@@ -2527,6 +2552,7 @@ impl Hub {
                 from: if from_name.is_empty() { None } else { Some(from_name.to_string()) },
                 from_id: if from_id.is_empty() { None } else { Some(from_id.to_string()) },
                 body: Some(slice_utf16(body, INBOX_TEXT_MAX)),
+                tag_v10: true,
             });
             Ok((ib.len(), s.name.clone()))
         })??;
@@ -2621,9 +2647,17 @@ impl Hub {
 
     /// Enter・Esc・矢印などのキー（権限の確認が出ているときは、拒否）。shift-tab（権限モードの切り替え）は、送れない。
     pub fn send_key(&self, id: &str, key: &str, times: u32, by: By) -> Result<bool> {
+        self.send_key_as(id, key, times, by, None, false)
+    }
+    /// caller・verified：AI からの Ctrl+C を、V10 の役の決まり（止めるのと同じ）で確かめる呼び出し元
+    pub fn send_key_as(&self, id: &str, key: &str, times: u32, by: By, caller: Option<&str>, verified: bool) -> Result<bool> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         if by == By::Agent {
             Self::assert_agent_input_ok(&s)?;
+            // V10：Ctrl+C は 2 回で Claude Code が終わる。役のある相手には、AI からは送らない（課員は、その課長と本人だけ。Esc は送れる）
+            if key.to_lowercase() == "ctrl-c" {
+                self.org_assert_agent_may_ctrl_c(id, caller, verified)?;
+            }
         }
         if !self.ptys.is_running(id) {
             bail!("セッションが動いていません");
@@ -2800,7 +2834,11 @@ impl Hub {
             if screen.is_empty() { "(出力なし)".to_string() } else { screen }
         ))
     }
-    pub fn interrupt(&self, id: &str, how: &str) -> Result<bool> {
+    pub fn interrupt(&self, id: &str, how: &str, by: By, caller: Option<&str>, verified: bool) -> Result<bool> {
+        // V10：Ctrl+C は、止めるのと同じ決まり（役のある相手には、AI からは Esc だけ）
+        if by == By::Agent && how == "ctrl-c" {
+            self.org_assert_agent_may_ctrl_c(id, caller, verified)?;
+        }
         if !self.ptys.is_running(id) {
             bail!("セッションが動いていません");
         }

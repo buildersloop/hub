@@ -89,7 +89,14 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
                 args: o.get("args").and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()),
                 no_preamble: o.get("noPreamble").and_then(|v| v.as_bool()).unwrap_or(false),
                 preset: str_field(&o, "preset"),
-                dept: str_field(&o, "dept"),
+                dept: {
+                    let d = str_field(&o, "dept");
+                    // V10：前の版の「事業の社長」（lead）は、新しくは付けない
+                    if d.as_deref() == Some("lead") {
+                        bail!("{}", crate::hub::LEAD_GONE);
+                    }
+                    d
+                },
                 ..Default::default()
             };
             hub.create_session(args, By::Human)?

@@ -323,13 +323,15 @@ fn lenient_gates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>,
     Ok(Some(norm_gates(items.iter().filter_map(|x| x.as_str()))))
 }
 /// 課の既定の起動の設定：モデル・effort だけ（mode は読まない）
+/// 課の既定の起動：モデル・effort だけ。読むときにも、画面で保存するときと同じ確かめ方（clean_launch）で、項目ごとに確かめる（手で直した hub.json の、通らない値は捨てる。② で課員の起動に使うため）
 fn lenient_unit_launch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LaunchConfig>, D::Error> {
     let v = Value::deserialize(d)?;
-    Ok(parse_launch_val(&v).map(|mut c| {
-        c.mode = None;
-        c
-    })
-    .filter(|c| !c.is_empty()))
+    let Some(c) = parse_launch_val(&v) else { return Ok(None) };
+    let ok = |l: LaunchConfig| crate::hub::clean_launch(&l).ok();
+    let model = c.model.and_then(|m| ok(LaunchConfig { model: Some(m), ..Default::default() })).and_then(|l| l.model);
+    let effort = c.effort.and_then(|e| ok(LaunchConfig { effort: Some(e), ..Default::default() })).and_then(|l| l.effort);
+    let out = LaunchConfig { model, effort, mode: None };
+    Ok((!out.is_empty()).then_some(out))
 }
 /// 課：オブジェクトで、id と置く事業が空でないものだけ残す（同じ id は、最初のものだけ）
 fn lenient_units<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Unit>, D::Error> {
@@ -567,6 +569,9 @@ pub struct InboxItem {
     pub from_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// V10 で預かった連絡の印。印の無いもの（前の版で預かったもの）は、部門の見出しを外して渡す（docs/v10-org.md §2.7）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tag_v10: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

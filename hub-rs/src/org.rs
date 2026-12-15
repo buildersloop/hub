@@ -489,6 +489,13 @@ impl Hub {
                 let before_label = Self::org_role_label_locked(&d, &r);
                 let before_dept = dept_def(cur).map(|x| x.label).unwrap_or("").to_string();
                 let old = d.org_heads.insert(k.to_string(), sid.to_string());
+                // 1 つのセッションは 1 つの役だけ：効いていない課長の印・ほかの部門長の印も消す（org_set_chief が部門長の印を消すのと同じ）
+                d.org_heads.retain(|kk, v| kk.as_str() == k || v.as_str() != sid);
+                for u in d.units.iter_mut() {
+                    if u.chief == sid {
+                        u.chief.clear();
+                    }
+                }
                 let mut left_unit = false;
                 if let Some(x) = d.sessions.iter_mut().find(|x| x.id == sid) {
                     x.dept = k.to_string();
@@ -743,11 +750,75 @@ impl Hub {
 
     // ---- AI（MCP）から、役のある相手を起こす・止める・片付けるときの決まり（§4.3・§4.4）
 
-    /// 相手の役（片付けたものは、戻したときの役で見る）
-    fn org_role_as_if_live(&self, target: &Session) -> OrgRole {
+    /// 相手の役（片付けたもの・片付けた事業のものは、戻したときの役で見る。AI が「片付けて役を外し、戻す」で役を動かせないように）
+    pub(crate) fn org_role_as_if_live(&self, target: &Session) -> OrgRole {
         let mut t = target.clone();
         t.archived = false;
-        self.org_role(&t)
+        let d = self.store.data.lock();
+        let biz_archived = d.businesses.iter().any(|b| b.id == t.business_id && b.archived);
+        if !biz_archived {
+            let hq = Self::hq_id_locked(&d);
+            return Self::org_role_locked(&d, &hq, &t);
+        }
+        let mut dd = d.clone();
+        drop(d);
+        for b in dd.businesses.iter_mut().filter(|b| b.id == t.business_id) {
+            b.archived = false;
+        }
+        let hq = Self::hq_id_locked(&dd);
+        Self::org_role_locked(&dd, &hq, &t)
+    }
+    /// 役のある相手か（社長・秘書・部門長・課長・課員・前の版の社長。片付けた・片付けた事業のものは、戻したときの役で見る）
+    pub(crate) fn org_has_role_as_if_live(&self, target: &Session) -> bool {
+        !matches!(self.org_role_as_if_live(target), OrgRole::None | OrgRole::DeptOnly(_))
+    }
+    /// 組織（課・役のある人）がある事業か。AI からは、この事業を片付けない・戻さない（片付けると役が外れ、止める・片付けるの決まりをすり抜けるため）
+    pub(crate) fn org_business_has_org(&self, biz: &str) -> bool {
+        let ss: Vec<Session> = {
+            let d = self.store.data.lock();
+            if d.units.iter().any(|u| u.business_id == biz) {
+                return true;
+            }
+            if d.org_heads.values().any(|sid| d.sessions.iter().any(|x| x.id == *sid && x.business_id == biz)) {
+                return true;
+            }
+            d.sessions.iter().filter(|x| x.business_id == biz && !x.archived && x.kind == "claude").cloned().collect()
+        };
+        ss.iter().any(|x| self.org_has_role_as_if_live(x))
+    }
+    /// AI（MCP の session_adopt）が、片付けたセッションを戻してよいか：役のある人（課員を含む）は、AI からは戻さない
+    pub(crate) fn org_assert_agent_may_unarchive(&self, target: &Session) -> Result<()> {
+        if !target.archived {
+            return Ok(());
+        }
+        let r = self.org_role_as_if_live(target);
+        if matches!(r, OrgRole::None | OrgRole::DeptOnly(_)) {
+            return Ok(());
+        }
+        let label = {
+            let d = self.store.data.lock();
+            Self::org_role_label_locked(&d, &r)
+        };
+        bail!("「{}」は、片付けた{label}です。役のある人は、AI からは戻せません（戻すのは、人が画面で行います）", clean_label(&target.name, 80));
+    }
+    /// AI からの Ctrl+C（session_key・session_interrupt）：2 回で Claude Code が終わるので、止めるのと同じ決まり（課員は、その課長と本人だけ。ほかの役は Esc だけ）
+    pub(crate) fn org_assert_agent_may_ctrl_c(&self, id: &str, caller: Option<&str>, verified: bool) -> Result<()> {
+        let Some(t) = self.session(id) else { return Ok(()) };
+        self.org_assert_agent_may_stop(&t, caller, verified, "Ctrl+C で止める").map_err(|e| anyhow!("{e}（中断は Esc で送れます）"))
+    }
+    /// AI からの「止める」（MCP の session_stop）。中でも役の決まりを確かめる（入口の確かめと二重）
+    pub(crate) fn stop_session_as_agent(&self, id: &str, caller: Option<&str>, verified: bool) -> Result<()> {
+        if let Some(t) = self.session(id) {
+            self.org_assert_agent_may_stop(&t, caller, verified, "止める")?;
+        }
+        self.stop_session(id);
+        Ok(())
+    }
+    /// AI からの「片付ける」（MCP の session_archive）。中でも役の決まりを確かめる（入口の確かめと二重）
+    pub(crate) fn archive_session_as_agent(&self, id: &str, caller: Option<&str>, verified: bool) -> Result<()> {
+        let t = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
+        self.org_assert_agent_may_stop(&t, caller, verified, "片付ける")?;
+        self.archive_session(id)
     }
     /// 呼び出し元の役（確かめた呼び出し元だけ。名乗り・未確認なら None）
     fn org_caller_role(&self, caller: Option<&str>, verified: bool) -> Option<(String, OrgRole)> {
@@ -802,7 +873,8 @@ impl Hub {
     /// AI（MCP の session_stop・session_archive）が、役のあるセッションを止める・片付けてよいか：
     /// 社長・秘書・部門長・課長・前の版の社長は、人の画面だけ。課員は、その課の課長と本人だけ（Hub が確かめた呼び出し元）
     pub(crate) fn org_assert_agent_may_stop(&self, target: &Session, caller: Option<&str>, verified: bool, what: &str) -> Result<()> {
-        let r = self.org_role(target);
+        // 片付けた事業の人も、戻したときの役で見る（事業を片付けて役を外し、止める・片付けるをすり抜けないように）
+        let r = self.org_role_as_if_live(target);
         if matches!(r, OrgRole::None | OrgRole::DeptOnly(_)) {
             return Ok(());
         }
@@ -1338,5 +1410,198 @@ mod tests {
         assert!(hub.org_chart()["units"].as_array().unwrap().iter().find(|u| u["id"] == "u1").unwrap()["warn"].to_string().contains("課の部門と違う人"));
         assert_eq!(hub.store.data.lock().units.iter().find(|u| u.id == "u1").unwrap().checks, vec!["u1".to_string(), "s1".to_string()], "前の版の通す先は、消さない");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_cannot_unarchive_role_sessions_or_archive_business_with_org() {
+        let (hub, d) = mk_org_hub("hub-org8-");
+        let o = mk_org(&hub);
+        // 課のある事業・役のある人がいる事業は、AI からは片付けない（company/ が無くても）。ない事業は、いまどおり
+        let e = hub.business_archive("office", true, By::Agent).unwrap_err().to_string();
+        assert!(e.contains("課・役のある人"), "{e}");
+        hub.business_archive("site", true, By::Agent).unwrap();
+        hub.business_archive("site", false, By::Agent).unwrap();
+        // 人が片付けた事業も、AI からは戻さない。片付けた事業の人も、戻したときの役で見る（止める・片付けるを、すり抜けない）
+        hub.business_archive("office", true, By::Human).unwrap();
+        assert_eq!(role(&hub, &o.chief), OrgRole::DeptOnly("dev"), "いまは役が外れて見える（課が効かない）");
+        assert!(hub.org_assert_agent_may_stop(&sess(&hub, &o.chief), Some(&o.head), true, "止める").is_err());
+        assert!(hub.archive_session_as_agent(&o.chief, Some(&o.head), true).is_err());
+        assert!(hub.business_archive("office", false, By::Agent).unwrap_err().to_string().contains("戻せません"));
+        hub.business_archive("office", false, By::Human).unwrap();
+        // 人が片付けた部門長・課長・課員は、AI からは session_adopt で戻せない（部門長の指定・課長の印が残っていて、戻すと役が効くため）
+        for id in [&o.member, &o.chief, &o.head, &o.lone] {
+            hub.archive_session(id).unwrap();
+        }
+        for (biz, id) in [("office", &o.member), ("office", &o.chief), ("hq", &o.head)] {
+            let e = hub.adopt_session(biz, id, None, None, None, By::Agent).unwrap_err().to_string();
+            assert!(e.contains("役のある人は、AI からは戻せません"), "{e}");
+            assert!(sess(&hub, id).archived);
+        }
+        let r = crate::mcp::call_tool(&hub, "session_adopt", &json!({ "business": "office", "claude_session_id": o.member }), Some(&o.chief));
+        assert_eq!(r["isError"], json!(true), "課長からも、片付けた課員は戻さない：{r}");
+        // 役なし（部門のみ）は、いまどおり戻せる。人は、役のある人も戻せる
+        hub.adopt_session("office", &o.lone, None, None, None, By::Agent).unwrap();
+        assert!(!sess(&hub, &o.lone).archived);
+        hub.adopt_session("office", &o.chief, None, None, None, By::Human).unwrap();
+        assert_eq!(role(&hub, &o.chief), OrgRole::Chief { unit: o.u1.clone(), dept: "dev" });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn agent_ctrl_c_follows_stop_rules_and_esc_is_allowed() {
+        let (hub, d) = mk_org_hub("hub-org9-");
+        let o = mk_org(&hub);
+        for id in [&o.pres, &o.sec, &o.head, &o.chief, &o.member, &o.lone, &o.lead] {
+            hub.start_session(id, By::Human).unwrap();
+        }
+        let key = |t: &str, k: &str, c: Option<&str>, v: bool| hub.send_key_as(t, k, 2, By::Agent, c, v);
+        // 社長・秘書・部門長・課長・前の版の社長：AI からの Ctrl+C は断る（Esc は送れる）
+        for t in [&o.pres, &o.sec, &o.head, &o.chief, &o.lead] {
+            let e = key(t, "ctrl-c", Some(&o.pres), true).unwrap_err().to_string();
+            assert!(e.contains("Ctrl+C") && e.contains("Esc"), "{e}");
+            assert!(key(t, "ctrl-c", Some(t), true).is_err(), "本人も Ctrl+C は送れない");
+            assert!(key(t, "escape", Some(&o.pres), true).unwrap());
+            assert!(hub.interrupt(t, "ctrl-c", By::Agent, Some(&o.pres), true).is_err());
+            assert!(hub.interrupt(t, "esc", By::Agent, Some(&o.pres), true).unwrap());
+        }
+        // 課員：その課長と本人だけ（確かめた呼び出し元）
+        assert!(key(&o.member, "ctrl-c", Some(&o.chief), true).unwrap());
+        assert!(key(&o.member, "ctrl-c", Some(&o.member), true).unwrap());
+        assert!(key(&o.member, "ctrl-c", Some(&o.head), true).is_err());
+        assert!(key(&o.member, "ctrl-c", Some(&o.chief), false).is_err(), "名乗り・未確認は断る");
+        assert!(hub.interrupt(&o.member, "ctrl-c", By::Agent, Some(&o.chief), true).unwrap());
+        // 役の無い相手は、いまどおり。人の画面は、いつでも送れる
+        assert!(key(&o.lone, "ctrl-c", None, false).unwrap());
+        assert!(hub.send_key(&o.head, "ctrl-c", 1, By::Human).unwrap());
+        // 止まっている相手でも、先に役で断る（「動いていません」より前）
+        hub.ptys.stop(&o.sec);
+        assert!(key(&o.sec, "ctrl-c", Some(&o.pres), true).unwrap_err().to_string().contains("Ctrl+C"));
+        // MCP の入口でも（共通の合言葉＝名乗り・未確認）
+        let r = crate::mcp::call_tool(&hub, "session_key", &json!({ "id": o.head, "key": "ctrl-c", "times": 2 }), None);
+        assert_eq!(r["isError"], json!(true), "{r}");
+        let r = crate::mcp::call_tool(&hub, "session_interrupt", &json!({ "id": o.chief, "how": "ctrl-c" }), Some(&o.head));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        let r = crate::mcp::call_tool(&hub, "session_interrupt", &json!({ "id": o.chief, "how": "esc" }), Some(&o.head));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inbox_from_before_v10_loses_dept_tags_but_v10_items_keep_them() {
+        use crate::hub::inbox_text_for_delivery;
+        use crate::store::InboxItem;
+        // V9 で預かった、確かめた部門の見出し（前の版の「事業の社長」の形）：V10 の全社の社長の見出しに見えないよう、外して渡す
+        let v9 = json!({ "at": 1, "text": "【送信元：A の社長（役割：社長／事業A／ID=x）】【送信元の部門：社長／事業 id=alpha（Hub が確かめた送信元）】\n今日の方針です" });
+        let it: InboxItem = serde_json::from_value(v9).unwrap();
+        assert!(!it.tag_v10, "前の版の hub.json には、印が無い");
+        let out = inbox_text_for_delivery(&it);
+        assert_eq!(out, "【送信元：A の社長（役割：社長／事業A／ID=x）】\n今日の方針です");
+        // 前の版の、確かめていない見出しも外す（いまどおり）
+        let old = InboxItem { text: "【送信元：x】【送信元の部門：社長／事業 id=a（from の名乗りによる。未確認）】\n本文".into(), ..it.clone() };
+        assert_eq!(inbox_text_for_delivery(&old), "【送信元：x】\n本文");
+        // V10 で預かったもの（印あり）は、確かめた見出しを残す
+        let v10 = InboxItem { tag_v10: true, text: "【送信元：社長さん（役割：社長／本社／ID=y）】【送信元の部門：社長／全社（Hub が確かめた送信元）】\n頼み".into(), ..it.clone() };
+        assert!(inbox_text_for_delivery(&v10).contains("【送信元の部門：社長／全社（Hub が確かめた送信元）】"));
+        // 預かると、印が付く（保存にも残る）
+        let (hub, d) = mk_org_hub("hub-org10-");
+        let o = mk_org(&hub);
+        let r = hub.send_from_agent(&o.lone, "報告です", true, None, Some(&o.member)).unwrap();
+        assert_eq!(r["queued"], json!(true), "{r}");
+        let ib = sess(&hub, &o.lone).inbox.unwrap();
+        assert!(ib[0].tag_v10);
+        assert_eq!(serde_json::to_value(&ib[0]).unwrap()["tagV10"], json!(true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn profile_run_and_agent_start_skip_role_sessions_unless_direct_superior() {
+        let (hub, d) = mk_org_hub("hub-org11-");
+        let o = mk_org(&hub);
+        let items = [("hq", "開発のまとめ役"), ("office", "一課の A"), ("office", "課なしの開発"), ("hq", "社長さん"), ("office", "前の社長")]
+            .iter()
+            .map(|(b, n)| json!({ "business": b, "name": n, "kind": "claude" }))
+            .collect::<Vec<_>>();
+        hub.profile_upsert("組織", None, &items, By::Human).unwrap();
+        let act = |r: &Value, n: &str| r["sessions"].as_array().unwrap().iter().find(|x| x["name"] == json!(n)).unwrap()["action"].as_str().unwrap().to_string();
+        // 名乗り・未確認：役のある人は、すべて飛ばす（役なし・部門のみは、いまどおり）
+        let r = hub.profile_run_v("組織", By::Agent, Some(&o.chief), false).unwrap();
+        for n in ["開発のまとめ役", "一課の A", "社長さん", "前の社長"] {
+            assert!(act(&r, n).contains("飛ばした"), "{n}：{r}");
+        }
+        assert_eq!(act(&r, "課なしの開発"), "続きから再開");
+        // 確かめた課長：自分の課の課員だけ起こす（部門長・社長は飛ばす）
+        let r = hub.profile_run_v("組織", By::Agent, Some(&o.chief), true).unwrap();
+        assert_eq!(act(&r, "一課の A"), "続きから再開", "{r}");
+        assert!(act(&r, "開発のまとめ役").contains("飛ばした") && act(&r, "社長さん").contains("飛ばした"));
+        assert!(hub.ptys.is_running(&o.member) && !hub.ptys.is_running(&o.head) && !hub.ptys.is_running(&o.pres));
+        // 確かめた社長：部門長は起こせる
+        let r = hub.profile_run_v("組織", By::Agent, Some(&o.pres), true).unwrap();
+        assert_eq!(act(&r, "開発のまとめ役"), "続きから再開", "{r}");
+        // 人のプロファイルの起動（人の画面）は、止めない
+        hub.ptys.stop(&o.pres);
+        hub.profile_run("組織", By::Human).unwrap();
+        assert!(hub.ptys.is_running(&o.pres));
+        // 中でも確かめる：呼び出し元の分からない AI の起動は、役のある相手を起こさない
+        let c2 = mk(&hub, "office", "二人目の課員", "dev");
+        hub.set_session_unit(&c2, &o.u1, By::Human).unwrap();
+        assert!(hub.start_session(&c2, By::Agent).unwrap_err().to_string().contains("直属の上"));
+        hub.start_session_as(&c2, By::Agent, Some(&o.chief), true).unwrap();
+        assert!(hub.ptys.is_running(&c2));
+        assert!(hub.stop_session_as_agent(&o.head, Some(&o.pres), true).is_err());
+        assert!(hub.ptys.is_running(&o.head));
+        hub.stop_session_as_agent(&c2, Some(&o.chief), true).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hq_change_clears_heads_set_head_clears_stale_marks_and_lead_is_not_assignable() {
+        let (hub, d) = mk_org_hub("hub-org12-");
+        let o = mk_org(&hub);
+        // 全社の事業を移して戻しても、部門長は黙って戻らない
+        hub.company_set_hq("site", None).unwrap();
+        hub.company_set_hq("hq", None).unwrap();
+        assert_eq!(role(&hub, &o.head), OrgRole::DeptOnly("dev"));
+        assert!(hub.store.data.lock().org_heads.is_empty());
+        // 同じ事業を指定し直すだけなら、消さない
+        ipc(&hub, "org:setHead", &[json!("dev"), json!(o.head)]).unwrap();
+        hub.company_set_hq("hq", None).unwrap();
+        assert_eq!(role(&hub, &o.head), OrgRole::Head("dev"));
+        // 部門長を付けると、効いていない課長の印・ほかの部門長の印も消す（1 つのセッションは 1 つの役）
+        let x = mk(&hub, "hq", "品質のまとめ役", "");
+        {
+            let mut dd = hub.store.data.lock();
+            dd.units.iter_mut().find(|u| u.id == o.u1).unwrap().chief = x.clone();
+            dd.org_heads.insert("security".into(), x.clone());
+        }
+        hub.org_set_head("qa", &x, By::Human).unwrap();
+        {
+            let dd = hub.store.data.lock();
+            assert!(dd.units.iter().all(|u| u.chief != x));
+            assert_eq!(dd.org_heads.get("qa"), Some(&x));
+            assert!(dd.org_heads.get("security").is_none());
+        }
+        // 前の版の社長（lead）は、人の画面からも新しく付けない（いまの lead は読める）
+        let y = mk(&hub, "office", "新しい人", "");
+        assert!(hub.set_dept(&y, "lead").unwrap_err().to_string().contains("新しく付けません"));
+        let e = ipc(&hub, "session:create", &[json!({ "businessId": "office", "name": "z", "kind": "claude", "dept": "lead" })]).unwrap_err().to_string();
+        assert!(e.contains("新しく付けません"), "{e}");
+        hub.set_dept(&o.lead, "lead").unwrap();
+        assert_eq!(role(&hub, &o.lead), OrgRole::OldLead);
+        // 前の版の社長向けの最初の指示は、仕事を始めさせない
+        let sp = crate::company::start_prompt("lead", "office", None);
+        assert!(sp.contains("whoami") && !sp.contains("営業を開始") && !sp.contains("1 サイクル"), "{sp}");
+        assert!(permission_words_in(&sp).is_empty());
+        // 課の既定の起動：読むときにも確かめる（通らない値は、項目ごとに捨てる）
+        let raw = json!({ "units": [
+            { "id": "a", "businessId": "office", "name": "a", "launch": { "model": "opus sonnet", "effort": "high" } },
+            { "id": "b", "businessId": "office", "name": "b", "launch": { "model": "sonnet", "effort": "huge" } },
+            { "id": "c", "businessId": "office", "name": "c", "launch": { "model": "bad model!", "effort": "" } }
+        ] }).to_string();
+        let (data, _) = parse_data(&raw).unwrap();
+        let l = |id: &str| data.units.iter().find(|u| u.id == id).unwrap().launch.clone();
+        assert_eq!(l("a").map(|x| (x.model, x.effort)), Some((None, Some("high".to_string()))));
+        assert_eq!(l("b").map(|x| (x.model, x.effort)), Some((Some("sonnet".to_string()), None)));
+        assert!(l("c").is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
