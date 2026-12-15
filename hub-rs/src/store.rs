@@ -367,8 +367,64 @@ pub struct Settings {
     /// 経営：全体・戦略の事業の id。人が画面で決める
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub hq_business: String,
+    /// 経営：AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。人が画面で決める（MCP は読むだけ）
+    #[serde(default, skip_serializing_if = "AgentLimits::is_empty", deserialize_with = "lenient")]
+    pub agent_limits: AgentLimits,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// AI が動かせる数の枠（#62）。0・無し＝枠なし。古い hub.json（この項目が無いもの）は、枠なしとして読む。
+/// 読めない値は、その値だけ捨てる（数：枠なし。事業ごとの値：既定の値に戻る）。知らない項目は extra に残す。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentLimits {
+    /// 事業ごとの枠の既定（その事業で動いている Claude Code が、この数に達していたら、AI からの起動・再開を断る）
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
+    pub per_business: u32,
+    /// 事業ごとの値（事業の id → 枠。0 は、その事業だけ枠なし）。無い事業は per_business
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_limit_map")]
+    pub by_business: BTreeMap<String, u32>,
+    /// 全事業で動いている Claude Code の枠
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
+    pub total: u32,
+    /// 全体・戦略部門と秘書が、依頼（session_send など）を送れる事業の id（空なら全事業）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_strings")]
+    pub hq_targets: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+impl AgentLimits {
+    pub fn is_empty(&self) -> bool {
+        self.per_business == 0 && self.by_business.is_empty() && self.total == 0 && self.hq_targets.is_empty() && self.extra.is_empty()
+    }
+    /// その事業の枠（0＝枠なし）
+    pub fn limit_for(&self, business_id: &str) -> u32 {
+        self.by_business.get(business_id).copied().unwrap_or(self.per_business)
+    }
+}
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+/// 枠の数：0 以上の整数（小数は切り捨て・数字だけの文字も読む）。それ以外（負の数・文字・真偽など）は None
+pub fn limit_value(v: &Value) -> Option<u32> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.floor() as u64))
+            .map(|x| x.min(u32::MAX as u64) as u32),
+        Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+fn lenient_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(limit_value(&v).unwrap_or(0))
+}
+fn lenient_limit_map<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, u32>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Object(map) = v else { return Ok(BTreeMap::new()) };
+    Ok(map.into_iter().filter(|(k, _)| !k.trim().is_empty()).filter_map(|(k, x)| limit_value(&x).map(|n| (k, n))).collect())
 }
 fn lenient_port<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     let v = Value::deserialize(d)?;
