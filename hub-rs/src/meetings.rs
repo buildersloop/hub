@@ -877,32 +877,41 @@ impl Hub {
             d.sessions.iter().find(|s| Self::org_role_locked(&d, &hqid, s) == OrgRole::President).cloned()
         };
         let Some(p) = pres else { bail!("社長がいません。先に「🏛 経営」で社長を起動してください") };
-        if !self.ptys.is_running(&p.id) {
-            let mut r = self.start_role_session(&p, MEETING_START_PROMPT.to_string(), "経営会議の開会の指示")?;
-            r["message"] = json!(format!("社長「{}」を再開して、経営会議の開会の指示を渡します", clean_label(&p.name, 40)));
-            return Ok(r);
-        }
-        // 動いている：入力を受けられるようになったら渡す（確認の画面のあいだは渡さない）。ほかの受け渡しと重ねない
+        // ほかの受け渡し（預かりの配達・前に押した起動）と重ねない。動いていなければ、起動・再開してから渡す
+        let pname = clean_label(&p.name, 40);
         if !self.delivering.lock().insert(p.id.clone()) {
-            bail!("社長「{}」への受け渡しの途中です。少し待ってから、もう一度押してください", clean_label(&p.name, 40));
+            bail!("社長「{pname}」への受け渡しの途中です。少し待ってから、もう一度押してください");
         }
+        let running = self.ptys.is_running(&p.id);
+        let mut text = MEETING_START_PROMPT.to_string();
+        if !running {
+            if let Err(e) = self.start_session(&p.id, By::Human) {
+                self.delivering.lock().remove(&p.id);
+                return Err(e);
+            }
+            // 起動したときの最初の指示と同じく、共同作業のルールを頭に付ける（start_role_session と同じ）
+            if self.store.data.lock().settings.coordination != Some(false) {
+                text = format!("{}{text}", crate::hub::COORDINATION);
+            }
+        }
+        // 入力を受けられるようになったら渡す（確認の画面のあいだは渡さない）。起動したときも、動いていたときも、
+        // 待っているあいだに停止になったら打たない（打つ直前にも確かめる。agent_origin は、停止の確かめだけに使う印）
         let (h1, h2) = (self.clone(), self.clone());
         let (id1, id2) = (p.id.clone(), p.id.clone());
-        let pname = clean_label(&p.name, 40);
+        let pname2 = pname.clone();
         self.send_when_ready(
             &p.id,
-            MEETING_START_PROMPT.to_string(),
+            text,
             SendOpts {
-                // 待っているあいだに停止になったら、打たない（打つ直前にも確かめる。agent_origin は、停止の確かめだけに使う印）
                 agent_origin: true,
                 on_sent: Some(Box::new(move |_| {
                     h1.after_start_prompt(&id1);
                 })),
                 on_give_up: Some(Box::new(move |why| {
                     if why == "prompt" {
-                        h2.notice(&format!("社長「{pname}」に、経営会議の開会の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
+                        h2.notice(&format!("社長「{pname2}」に、経営会議の開会の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
                     } else if why == "company-stop" {
-                        h2.notice(&format!("社長「{pname}」に、経営会議の開会の指示を渡しませんでした（渡す前に、停止になりました）。"));
+                        h2.notice(&format!("社長「{pname2}」に、経営会議の開会の指示を渡しませんでした（渡す前に、停止になりました）。"));
                     }
                     h2.after_start_prompt(&id2);
                 })),
@@ -910,12 +919,17 @@ impl Hub {
             },
         );
         #[cfg(test)]
-        if self.test_sent_ready.lock().is_some() {
-            // 試験：渡したもの（on_sent）とみなす
+        if self.test_sent_ready.lock().is_some() && self.test_send_opts.lock().is_none() {
+            // 試験：渡したもの（on_sent）とみなす（SendOpts を取っておく試験は、自分で on_sent・on_give_up を呼ぶ）
             self.after_start_prompt(&p.id);
         }
         self.open_pane(&p.id);
-        Ok(json!({ "action": "sent", "id": p.id, "name": p.name, "message": format!("社長「{}」に、経営会議の開会の指示を渡します", clean_label(&p.name, 40)) }))
+        let (action, message) = if running {
+            ("sent", format!("社長「{pname}」に、経営会議の開会の指示を渡します"))
+        } else {
+            ("resumed", format!("社長「{pname}」を再開して、経営会議の開会の指示を渡します"))
+        };
+        Ok(json!({ "action": action, "id": p.id, "name": p.name, "message": message }))
     }
 }
 
@@ -1504,6 +1518,47 @@ mod tests {
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(sent[0].1.contains(MEETING_START_PROMPT));
         assert!(sent[1].1.contains("預かった所見"), "{sent:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 取っておいた SendOpts の、最後のもの（send_when_ready の待つところを飛ばして、手で on_sent・on_give_up を呼ぶ）
+    fn take_opts(hub: &Hub, id: &str) -> SendOpts {
+        let mut g = hub.test_send_opts.lock();
+        let v = g.as_mut().unwrap();
+        let i = v.iter().rposition(|(sid, _)| sid == id).expect("送った SendOpts");
+        v.remove(i).1
+    }
+
+    #[test]
+    fn start_button_checks_stop_right_before_typing_on_both_paths() {
+        let (hub, d, [pres, _sec, _head, _chief, _member, _none]) = org_hub("startopts");
+        *hub.test_sent_ready.lock() = Some(vec![]);
+        *hub.test_send_opts.lock() = Some(vec![]);
+        // 動いていない社長：起動して渡す。打つ直前にも停止を確かめる（agent_origin）
+        let r = hub.meeting_start(By::Human).unwrap();
+        assert_eq!(r["action"], json!("resumed"));
+        assert!(hub.ptys.is_running(&pres));
+        let o = take_opts(&hub, &pres);
+        assert!(o.agent_origin, "起動したときも、打つ直前に停止を確かめる");
+        assert!(hub.test_sent_ready.lock().as_ref().unwrap().last().unwrap().1.ends_with(MEETING_START_PROMPT));
+        // 渡し終えるまでは、ほかの受け渡しと重ねない
+        assert!(hub.delivering.lock().contains(&pres));
+        assert!(hub.meeting_start(By::Human).unwrap_err().to_string().contains("受け渡しの途中"));
+        // 待っているあいだに停止になった（send_when_ready が打たずに諦めた）：受け渡しの印を外す
+        (o.on_give_up.unwrap())("company-stop");
+        assert!(!hub.delivering.lock().contains(&pres));
+        // 動いている社長：同じく agent_origin。渡したあと、預かっている連絡も渡す
+        hub.store.data.lock().sessions.iter_mut().find(|s| s.id == pres).unwrap().inbox =
+            Some(vec![crate::store::InboxItem { at: now_ms(), text: "【送信元：開発部長】預かった所見".into(), from: None, from_id: None, body: None, tag_v10: true }]);
+        let r = hub.meeting_start(By::Human).unwrap();
+        assert_eq!(r["action"], json!("sent"));
+        let o = take_opts(&hub, &pres);
+        assert!(o.agent_origin, "動いている社長にも、打つ直前に停止を確かめる");
+        let n = hub.test_sent_ready.lock().as_ref().unwrap().len();
+        (o.on_sent.unwrap())(true);
+        let sent = hub.test_sent_ready.lock().clone().unwrap();
+        assert_eq!(sent.len(), n + 1, "{sent:?}");
+        assert!(sent[n].1.contains("預かった所見"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

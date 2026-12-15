@@ -469,6 +469,12 @@ pub(crate) fn write_json_atomic(path: &Path, v: &impl Serialize) -> Result<()> {
 
 /// 見回りを 1 本ずつにする（同じデータを 2 つの見回りが書かないように）
 static TICK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// このプロセスで、前に見回った時刻（データのフォルダごと）。止まりの時間に、Hub が閉じていた・眠っていたあいだを入れないため
+static PREV_TICK: parking_lot::Mutex<BTreeMap<PathBuf, i64>> = parking_lot::Mutex::new(BTreeMap::new());
+/// 前の見回りから、これより空いたら「Hub が動いていなかった」とみなす
+const TICK_GAP_MS: i64 = 3 * 60_000;
+/// 空いたあと（と、起動して初めての見回り）は、この長さだけさかのぼって数える（見回りは 1 分ごと）
+const TICK_EVERY_MS: i64 = 60_000;
 
 /// 役の写し（付け先）
 fn attr_of(r: &OrgRole, s: &Session) -> Attr {
@@ -703,6 +709,12 @@ impl Hub {
         }
         // 台帳：前の見回りのあとに起きた差し戻し・終えた仕事と、止まりの印が付いていた時間（初めては、いまから）
         let ledger_from = if st.ledger_at > 0 { st.ledger_at.max(since) } else { now };
+        // 止まりの時間は、Hub が動いていたあいだだけ：起動して初めての見回りと、前の見回りから大きく空いたとき（眠っていた）は、1 分前から
+        let prev_tick = PREV_TICK.lock().insert(self.store.dir(), now);
+        let awake_from = match prev_tick {
+            Some(p) if now - p <= TICK_GAP_MS => i64::MIN,
+            _ => now - TICK_EVERY_MS,
+        };
         let mut ledger_any = false;
         {
             let d = self.store.data.lock();
@@ -725,7 +737,7 @@ impl Hub {
                     }
                 }
                 if !o.stall.is_empty() && o.stall_since > 0 && crate::orders::is_open(o) {
-                    for (day, ms) in split_days(o.stall_since.max(ledger_from), now) {
+                    for (day, ms) in split_days(o.stall_since.max(ledger_from).max(awake_from), now) {
                         delta.entry(day).or_default().row(&who).stalled_ms += ms;
                         ledger_any = true;
                     }
@@ -1258,6 +1270,27 @@ pub(crate) mod tests {
         std::fs::write(&sp, serde_json::to_string(&v).unwrap()).unwrap();
         hub.org_metrics_tick(t0 + 310_000).unwrap();
         assert!(std::fs::read_to_string(&sp).unwrap().contains("書いていない"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stalled_time_counts_only_while_the_hub_was_running() {
+        use crate::store::Order;
+        let (hub, d) = mk_hub("awake");
+        let t0 = now_ms();
+        hub.org_metrics_tick(t0).unwrap();
+        hub.store.data.lock().orders.push(Order { id: 1, kind: "child".into(), to: "gone-session".into(), unit: "u1".into(), business: "alpha".into(), state: "started".into(), stall: "long".into(), stall_since: t0 + 10_000, ..Default::default() });
+        let stalled = |hub: &Arc<Hub>| hub.org_metrics(&json!({ "period": "7d" })).unwrap()["all"]["stalledMinutes"].as_i64().unwrap();
+        // 前の見回りから 10 分空いた（眠っていた）：1 分前から
+        hub.org_metrics_tick(t0 + 600_000).unwrap();
+        assert_eq!(stalled(&hub), 1);
+        // ふつうの間（1 分）：前の見回りから
+        hub.org_metrics_tick(t0 + 660_000).unwrap();
+        assert_eq!(stalled(&hub), 2);
+        // Hub を閉じて、あとで起動した（このプロセスで初めての見回り）：1 分前から（閉じていたあいだは入れない）
+        PREV_TICK.lock().remove(&hub.store.dir());
+        hub.org_metrics_tick(t0 + 900_000).unwrap();
+        assert_eq!(stalled(&hub), 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 

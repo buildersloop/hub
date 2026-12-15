@@ -29,7 +29,7 @@ const INBOX_TEXT_MAX: usize = 8000;
 const ORG_RULES_MAX: usize = 2000;
 
 /// 共同作業の約束（Hub が起動する Claude Code の最初の指示の前に、付ける）
-const COORDINATION: &str = "【共同作業のルール】他のセッションと同じ場所を触らないために：作業を始める前に buildersloop-hub の work_board を見て、同じファイル・同じ領域を他のセッションが触っていないか確認する。編集する場所は work_claim で宣言し（owner には、環境変数 BL_HUB_SESSION の値）、終わったら work_release する。競合があれば、手を止めて、人に知らせる。\n\n";
+pub(crate) const COORDINATION: &str = "【共同作業のルール】他のセッションと同じ場所を触らないために：作業を始める前に buildersloop-hub の work_board を見て、同じファイル・同じ領域を他のセッションが触っていないか確認する。編集する場所は work_claim で宣言し（owner には、環境変数 BL_HUB_SESSION の値）、終わったら work_release する。競合があれば、手を止めて、人に知らせる。\n\n";
 
 /// 引数として、引用符なしで渡してよいパス（安全な文字だけ）
 pub fn safe_arg_path(p: &str) -> bool {
