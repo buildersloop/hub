@@ -8,7 +8,7 @@
 1. **範囲を決める**：マイルストーン（例：V9）に入れる Issue を選ぶ。持ち主が決める。
 2. **作る**：Issue ごとにブランチ → PR。AI のレビューと安全の検査が通れば `main` へ（外の人の PR は、持ち主が見てから）。
 3. **版の準備**（PR 1 つ）：
-   - `package.json` の `hubVersion` と `version` を上げる。
+   - V8（Electron）：`package.json` の `hubVersion` と `version` を上げる。Rust 版（V9 以降）：`hub-rs/src/main.rs` の `HUB_VERSION`・`VER_N` と、`hub-rs/Cargo.toml`・`hub-rs/tauri.conf.json` の `version` を上げる（`package.json` は V8 のまま変えない）。
    - `CHANGELOG.md` に、`## V9（9.0.0）— …` の節を作り、変更点と「入れ替えるとき」の注意を書く。節の中の `- **太字**` の項目（上から 3 つ）が、前の版から入れ替えた初回の、起動時のお知らせになる。節や太字の項目が無いと、単体試験が落ちる。
    - Rust 版（V9 以降）：作っているあいだは「## 次の版（まだ出していない）」に書き、`hub-rs/src/changelog.rs` の `UNRELEASED_BUILDS` に版の名前を入れる。出すときに、その節を「## V<n>（<n>.0.0）— …」に直し（頭に「大きな変更」の太字 3 つと「入れ替えるとき」）、`UNRELEASED_BUILDS` から外す。
    - `npm test` と `npm run e2e` が通ること。
