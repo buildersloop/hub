@@ -983,6 +983,7 @@ async function coAll(ov) {
   out.push(await coLedger());
   out.push(el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows));
   out.push(coLimits(ov));
+  out.push(await coMeetings(ov));   // 日報・数字・経営会議（V10 ③。meetings.js）
   const pl = await window.hub.invoke('company:plans', null);
   if (pl.ok && pl.value.length) out.push(coH(`📝 計画の承認待ち（全事業：${pl.value.length} 件）`), ...pl.value.map((p) => planBox(p, true)));
   const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => approvalRow(b.id, b.name, x, true)));

@@ -310,6 +310,7 @@ impl Hub {
             }
             _ => {}
         }
+        lines.extend(crate::meetings::role_rule_lines(&r)); // 日報・経営会議の決まり（V10 ③）
         format!("\n\n{}", lines.join("\n"))
     }
 

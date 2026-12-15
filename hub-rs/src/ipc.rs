@@ -392,6 +392,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
         "company:setDeptLaunch" => hub.set_dept_launch(&s(a, 0)?, &opt_s(a, 1), &obj(a, 2))?,
         "company:plans" => hub.plans_for_ui(a.first().and_then(|v| v.as_str()).filter(|x| !x.is_empty())),
+        // 日報・数字・経営会議（V10 ③。meetings.rs）：読む（org:metrics・org:reports・org:meetings）と、人だけの操作（「持ち主が決めること」の印 org:meetingMark・「▶ 経営会議」org:meetingStart）。MCP からは呼ばない（不変条件 16・18）
+        ch if crate::meetings::IPC.contains(&ch) => crate::meetings::ipc(hub, ch, a)?,
         _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
     })
 }
@@ -428,6 +430,9 @@ mod tests {
         assert!(allowed("org:orders"));
         assert!(allowed("org:orderCancel"));
         assert!(allowed("org:orderMemo"));
+        for ch in crate::meetings::IPC {
+            assert!(allowed(ch), "{ch}");
+        }
         assert!(!allowed("org"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
