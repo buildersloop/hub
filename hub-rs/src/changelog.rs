@@ -64,7 +64,7 @@ pub fn version_notice(md: &str, ver: &str, max: usize) -> String {
     }
     let more = if items.len() > max { format!("（ほか {} 件）", items.len() - max) } else { String::new() };
     let caution = if version_section(md, ver).contains("**入れ替えるとき") { "「入れ替えるとき」の注意もあります。" } else { "" };
-    format!("{ver} の主な変更：{}{more}。くわしくは CHANGELOG.md を見てください。{caution}", items.iter().take(max).cloned().collect::<Vec<_>>().join("／"))
+    format!("{ver} の主な変更：{}{more}。くわしくは、左上の版の名前を押すと見られます。{caution}", items.iter().take(max).cloned().collect::<Vec<_>>().join("／"))
 }
 
 #[cfg(test)]
@@ -86,8 +86,8 @@ mod tests {
         let h = version_highlights(&md, "V1", 40);
         assert_eq!(h[..3], ["一つ目を足した", "二つ目", "入れ子も拾う"]);
         assert_eq!(h[3], format!("{}…", "あ".repeat(40)));
-        assert_eq!(version_notice(&md, "V1", 3), "V1 の主な変更：一つ目を足した／二つ目／入れ子も拾う（ほか 1 件）。くわしくは CHANGELOG.md を見てください。「入れ替えるとき」の注意もあります。");
-        assert_eq!(version_notice(&md, "V0", 3), "V0 の主な変更：古い。くわしくは CHANGELOG.md を見てください。");
+        assert_eq!(version_notice(&md, "V1", 3), "V1 の主な変更：一つ目を足した／二つ目／入れ子も拾う（ほか 1 件）。くわしくは、左上の版の名前を押すと見られます。「入れ替えるとき」の注意もあります。");
+        assert_eq!(version_notice(&md, "V0", 3), "V0 の主な変更：古い。くわしくは、左上の版の名前を押すと見られます。");
         assert_eq!(version_notice(&md, "V9", 3), "");
         assert_eq!(release_name("9.1.0"), "V9.1");
         assert_eq!(release_name("9.0.0"), "V9");

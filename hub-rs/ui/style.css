@@ -101,6 +101,7 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .corow { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:4px 0; } .corow .grow { flex:1; }
 .codim { color:var(--dim); font-size:12px; }
 .costop { color:#f0a0a0; font-size:12px; margin:4px 0; }
+.card code.inl { display:inline; margin:0; padding:1px 4px; font-size:12px; border-color:#3a3a3a; user-select:text; }
 .card code.copath { display:inline-block; margin:0; padding:2px 6px; font-size:11px; max-width:380px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; user-select:text; }
 .copre { white-space:pre-wrap; word-break:break-word; background:#141414; border:1px solid #333; border-radius:4px; padding:8px; max-height:320px; overflow:auto; font:12px Consolas,"Yu Gothic UI",monospace; margin:6px 0; }
 .cotable { width:100%; border-collapse:collapse; margin:8px 0; font-size:12px; }

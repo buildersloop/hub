@@ -340,6 +340,38 @@ function sendBounds() {
   window.hub.invoke('browser:bounds', { x: r.left, y: r.top, width: r.width, height: r.height });
 }
 
+// ---------------------------------------------------------------- この版の変更点（#2）
+// 同梱の CHANGELOG.md を、見出し・箇条書き・太字・コードだけの簡単な形で描く（HTML としては読まない）
+function mdLite(text) {
+  const inline = (s) => {
+    const out = []; const re = /\*\*(.+?)\*\*|`([^`]+)`/g; let i = 0, m;
+    while ((m = re.exec(s))) {
+      if (m.index > i) out.push(s.slice(i, m.index));
+      out.push(m[1] !== undefined ? el('strong', { textContent: m[1].replace(/`/g, '') }) : el('code', { className: 'inl', textContent: m[2] }));
+      i = re.lastIndex;
+    }
+    if (i < s.length) out.push(s.slice(i));
+    return out;
+  };
+  return String(text || '').split(/\r?\n/).map((l) => {
+    const h = /^(#{1,4})\s+(.*)$/.exec(l);
+    if (h) return el(h[1].length <= 2 ? 'h3' : 'h4', { style: 'margin:12px 0 4px' }, ...inline(h[2]));
+    const b = /^(\s*)[-*]\s+(.*)$/.exec(l);
+    if (b) return el('div', { style: `padding-left:${Math.min(b[1].length, 8) * 8 + 14}px;text-indent:-12px;margin:2px 0` }, '・', ...inline(b[2]));
+    if (!l.trim()) return el('div', { style: 'height:6px' });
+    return el('div', { style: 'margin:2px 0' }, ...inline(l));
+  });
+}
+async function openChangelog(all = false) {
+  const r = await api('ui:changelog');
+  const whole = all || !r.section;
+  modal([el('h3', { textContent: whole ? '📄 変更の記録（すべての版）' : `📄 ${r.name} の変更点` }),
+    el('div', { style: 'font-size:13px;line-height:1.6' }, ...mdLite(whole ? r.full : r.section)),
+    el('div', { className: 'btns' },
+      r.section ? el('button', { textContent: whole ? `${r.name} だけ` : 'すべての版', onclick: () => openChangelog(!whole) }) : '',
+      el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))], true);
+}
+
 // ---------------------------------------------------------------- モーダル
 function modal(content, wide = false) {
   const m = $('#modal');
@@ -1114,7 +1146,9 @@ async function init() {
   apply(await api('state:get'));
   (await api('state:get')).audit.forEach(addLog);
   S.tabs = await api('browser:tabs');
-  if (S.settings.version) { $('.brand').textContent = `◆ BuildersLoop Hub ${S.settings.version}`; $('.brand').title = S.settings.inheritedFrom ? `${S.settings.inheritedFrom} の設定を引き継いで始めた版` : ''; }
+  if (S.settings.version) { $('.brand').textContent = `◆ BuildersLoop Hub ${S.settings.version}`; $('.brand').title = (S.settings.inheritedFrom ? `${S.settings.inheritedFrom} の設定を引き継いで始めた版\n` : '') + '押すと、この版の変更点を見られます'; }
+  $('.brand').style.cursor = 'pointer';
+  $('.brand').onclick = () => openChangelog().catch(() => {});
   renderSide(); renderPanes(); renderDock();
   // お知らせ（版の引き継ぎ・自己紹介や MCP を渡せなかったこと）：長めに出す
   const notice = (m) => { toast(m); clearTimeout(toast._t); toast._t = setTimeout(() => $('#toast').classList.add('hidden'), 12000); };
