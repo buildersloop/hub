@@ -2733,7 +2733,7 @@ impl Hub {
                 .iter()
                 .filter_map(|s| {
                     // 全社で共有として効くのは、全体・戦略の事業に置いた課だけ（指定が移ったら、ふつうの課）
-                    Self::unit_of_locked(&d, &hq, s).map(|u| (s.id.clone(), json!({ "id": u.id, "name": unit_label(&u.name), "shared": u.shared && !hq.is_empty() && u.business_id == hq })))
+                    Self::unit_of_locked(&d, &hq, s).map(|u| (s.id.clone(), json!({ "id": u.id, "name": unit_label(&u.name), "shared": Self::unit_shared_eff(u, &hq) })))
                 })
                 .collect();
             (ss, us)

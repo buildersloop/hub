@@ -2172,7 +2172,7 @@ impl Hub {
 // 読むときは、いま効いているものだけを使う（全体・戦略の指定が移った・部門が変わった・事業を片付けた、などで合わなくなった値は、無いものとみなす）。
 impl Hub {
     /// 全社で共有の課として効いているか：全体・戦略の事業に置いた課だけ（指定が移ったら、効かない）
-    fn unit_shared_eff(u: &Unit, hq: &str) -> bool {
+    pub(crate) fn unit_shared_eff(u: &Unit, hq: &str) -> bool {
         u.shared && !hq.is_empty() && u.business_id == hq
     }
 

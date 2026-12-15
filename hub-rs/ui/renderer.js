@@ -1095,11 +1095,14 @@ function unitCard(c, u, editable) {
   const checks = (u.checks || []).map((x) => (x.inside ? '課の中' : x.name + ((vis.find((v) => v.id === x.id) || {}).shared ? '（全社）' : '')));
   const members = u.members || [];
   const line = (k, ...v) => el('div', { className: 'counitline' }, el('span', { className: 'codim', textContent: k + '：' }), ...v);
-  const del = () => {
+  const del = async () => {
     const n = members.length;
     if (!confirm(`課「${u.name}」を消します。\n\n${n ? `メンバー ${n} 人は、課なし（部門だけ）に戻ります。` : 'メンバーは、いません。'}ほかの課の「通す先」からも、この課を外します。動いているセッションには、次の起動・再開から効きます。\n\nよいですか？`)) return;
     coFocus = 'units';
-    coDo('company:unitDelete', [u.id], `課「${u.name}」を消しました${n ? `（${n} 人は、課なしに戻りました）` : ''}`, c.id);
+    const v = await coDo('company:unitDelete', [u.id], '', c.id);
+    if (!v) { coFocus = ''; return; }   // 断られた：次に開く画面を、組織の節に飛ばさない
+    const m = v.members || 0;   // 実際に課なしに戻った人数（Hub が返す）
+    toast(`課「${u.name}」を消しました${m ? `（${m} 人は、課なしに戻りました）` : ''}`);
   };
   return el('div', { className: 'cobox counit' + (u.shared ? ' shared' : '') },
     el('div', { className: 'corow' }, el('b', { textContent: u.name }),
@@ -1129,7 +1132,10 @@ function coUnits(c) {
     else if (!own.length) pick = el('span', { className: 'codim', textContent: '（課がまだありません）' });
     else {
       pick = el('select', { style: 'width:auto' }, el('option', { value: '', textContent: '（課なし）' }), ...own.map((u) => el('option', { value: u.id, textContent: u.name, selected: u.id === x.unit })));
-      pick.onchange = () => coDo('session:unit', [x.id, pick.value], pick.value ? `「${x.name}」を課「${unitName(pick.value)}」に入れました（${UNIT_LATER}）` : `「${x.name}」を課から外しました（${UNIT_LATER}）`);
+      pick.onchange = async () => {
+        const r = await coDo('session:unit', [x.id, pick.value], pick.value ? `「${x.name}」を課「${unitName(pick.value)}」に入れました（${UNIT_LATER}）` : `「${x.name}」を課から外しました（${UNIT_LATER}）`);
+        if (r === null) pick.value = x.unit || '';   // 断られた：選択を元に戻す
+      };
     }
     return el('div', { className: 'corow' }, el('span', { className: 'dot ' + (x.status === 'running' ? 'st-running' : 'st-stopped') }),
       el('span', { style: 'flex:1', textContent: (DEPT_ICON[x.dept] || '') + x.name }), el('span', { className: 'codim', textContent: x.deptLabel || '部門なし' }), pick);
@@ -1174,23 +1180,33 @@ function openUnitEditor(c, u) {
   }
   renderChecks();
   // 全社で共有（全体・戦略の事業だけ）と、受け持つ事業（選ばなければ、全事業）
-  let shared = null, serves = [];
+  let shared = null, serves = [], goneNote = '';
   if (c.hq) {
     shared = el('input', { type: 'checkbox', checked: !!(u && u.shared) });
     serves = S.businesses.filter((b) => !b.archived && b.id !== c.id).map((b) => ({ id: b.id, name: b.name, cb: el('input', { type: 'checkbox', checked: !!(u && (u.serves || []).includes(b.id)) }) }));
+    // 受け持つ事業のうち、片付けた事業は選べない（出さない）。どれも選ばずに保存すると「全事業」に広がるので、知らせる
+    const gone = u ? (u.serves || []).filter((id) => !serves.some((x) => x.id === id)) : [];
+    if (gone.length) goneNote = el('p', { className: 'codim', textContent: `受け持つ事業のうち、片付けた事業（${gone.map((id) => bizOf(id).name || id).join('・')}）は、ここに出ません。ほかを選ばずに保存すると、「全事業」を受け持つ課になります。` });
     const syncServes = () => serves.forEach((x) => { x.cb.disabled = !shared.checked; });
     shared.onchange = syncServes;
     syncServes();
   }
   const save = async () => {
     if (!name.value.trim()) return toast('課の名前を書いてください');
-    const on = !!(shared && shared.checked);
-    const o = { name: name.value, scope: scope.value, checks: checks.slice(), shared: on, serves: on ? serves.filter((x) => x.cb.checked).map((x) => x.id) : [] };
+    const o = { name: name.value, scope: scope.value, checks: checks.slice() };
+    // 全社で共有・受け持つ事業は、全体・戦略の事業のときだけ送る（ほかでは省いて、今の値を残す。全体・戦略の指定を移したあとに、名前を変えただけで共有の印を消さない）
+    if (c.hq) {
+      const on = !!(shared && shared.checked);
+      o.shared = on;
+      o.serves = on ? serves.filter((x) => x.cb.checked).map((x) => x.id) : [];
+    }
     if (u) o.id = u.id;
     coFocus = 'units';
+    saveBtn.disabled = true;   // 二重に押させない（返事が来るまで）
     const v = await coDo('company:unitUpsert', [c.id, o], `課を${u ? '変えました' : '作りました'}（動いているセッションには、${UNIT_LATER}）`, c.id);
-    if (!v) coFocus = '';   // 断られた：入力を残して、この画面のまま
+    if (!v) { coFocus = ''; saveBtn.disabled = false; }   // 断られた：入力を残して、この画面のまま
   };
+  const saveBtn = el('button', { className: 'on', textContent: u ? '保存' : '作る', onclick: save });
   modal([el('h3', { textContent: `${u ? '課を変える' : '課を作る'}：${c.name}` }),
     el('label', { textContent: '名前（1 行・40 文字まで）' }), name,
     el('label', { textContent: '担当範囲（1 行・200 文字まで）：この課に振る仕事' }), scope,
@@ -1199,9 +1215,10 @@ function openUnitEditor(c, u) {
     ...(c.hq ? [el('label', { className: 'cocheck' }, shared, '全社で共有の課にする（ほかの事業の社長からも、仕事を受ける）'),
       el('div', { className: 'cosub', textContent: '受け持つ事業（選ばなければ、全事業）' }),
       el('div', { className: 'counitserves' }, ...(serves.length ? serves.map((x) => el('label', { className: 'cocheck' }, x.cb, x.name)) : [el('span', { className: 'codim', textContent: '（ほかの事業がありません）' })])),
+      goneNote,
       el('p', { textContent: '共有をやめる・受け持つ事業を減らすと、見えなくなった事業の課の「通す先」から、この課を外します。' })] : []),
     el('p', { textContent: UNIT_NOTE + 'メンバーの出し入れは、経営の画面の「組織（課）」で行います。' }),
-    el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: () => { coFocus = 'units'; openCompany(c.id); } }), el('button', { className: 'on', textContent: u ? '保存' : '作る', onclick: save }))]);
+    el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: () => { coFocus = 'units'; openCompany(c.id); } }), saveBtn)]);
   name.focus();
 }
 
