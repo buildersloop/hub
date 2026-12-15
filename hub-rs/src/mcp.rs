@@ -128,7 +128,24 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
     Ok(match name {
         "hub_overview" => text(hub.overview(false)),
         "session_create" => {
+            let given = |k: &str| a.get(k).map(|v| !v.is_null()).unwrap_or(false);
+            // 起動の方式（権限のモード）は、AI からは決めない（オーナーの Claude Code の設定のまま。不変条件 7）
+            if given("mode") {
+                bail!("session_create では mode（権限のモード）を指定できません。起動の方式は、オーナーの Claude Code の設定のままです");
+            }
+            // V10：部門だけのセッションは、AI からは作らない。部門のセッション（課員）は、課長が unit（自分の課）を付けて作る（不変条件 16）
+            if given("dept") {
+                bail!("dept（部門だけ）は指定できません。部門のセッション（課員）は、その課の課長が unit（自分の課の id）を付けて作ります（部門は、課から決まります）");
+            }
             let (from, from_verified) = sender_of(hub, caller, sv(a, "from"), "from")?;
+            if sv(a, "unit").map(|u| !u.trim().is_empty()).unwrap_or(false) {
+                return Ok(text(hub.org_create_member(a, from.as_deref(), from_verified)?));
+            }
+            for k in ["model", "effort", "duty", "order"] {
+                if given(k) {
+                    bail!("{k} は、課員を作るとき（その課の課長が unit を付けて作る）だけ指定できます");
+                }
+            }
             text(hub.create_session(
             CreateArgs {
                 business_id: req(a, "business")?.to_string(),
@@ -139,7 +156,6 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 prompt: sv(a, "prompt").map(String::from),
                 from,
                 from_verified,
-                dept: sv(a, "dept").map(String::from),
                 ..Default::default()
             },
             By::Agent,
@@ -164,9 +180,21 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let to = hub.resolve_ref(req(a, "id")?, from)?;
             let body = sv(a, "text").unwrap_or("");
             hub.refresh_status(true); // Claude Code 自身の「答えを待っている」を、新しくしてから判断する
-            let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag_v(from, verified), Hub::agent_text(body)) };
-            let r = hub.send_from_agent_v(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body), from, verified)?;
-            if r.get("queued") == Some(&json!(true)) {
+            // V10：台帳（order）付きの送信。関係を Hub が確かめ、【指示】【報告】【連絡】の見出しを付けて、台帳に記録する（不変条件 17・18）
+            let (r, rec) = match a.get("order").filter(|v| !v.is_null()) {
+                Some(o) => {
+                    if a.get("enter").and_then(|v| v.as_bool()) == Some(false) {
+                        bail!("台帳（order）付きの送信は、enter:false（打つだけ）にできません");
+                    }
+                    let (r, n) = hub.order_send(&to.id, body, from, verified, o)?;
+                    (r, format!("{n}。"))
+                }
+                None => {
+                    let full = if body.trim().is_empty() { body.to_string() } else { format!("{}{}", hub.sender_tag_v(from, verified), Hub::agent_text(body)) };
+                    (hub.send_from_agent_v(&to.id, &full, a.get("enter").and_then(|v| v.as_bool()) != Some(false), Some(body), from, verified)?, String::new())
+                }
+            };
+            let out = if r.get("queued") == Some(&json!(true)) {
                 let n = r["count"].as_u64().unwrap_or(0);
                 if r["woke"] == json!(true) {
                     text(format!("「{}」は休止中でした。起こしています。送信を預かりました（{n} 件目）。起きて、入力を受けられるようになったら、自動で渡します。", to.name))
@@ -181,8 +209,20 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 }
             } else {
                 text(format!("送信しました（宛先：{}／ID={}）", to.name, to.id))
+            };
+            if rec.is_empty() {
+                out
+            } else {
+                text(format!("{rec}{}", out["content"][0]["text"].as_str().unwrap_or("")))
             }
         }
+        // ---- V10 の台帳：段階の変更（文は送らない）と、読むこと。書けるのは、Hub が確かめた呼び出し元だけ（不変条件 17・18）
+        "order_update" => {
+            let (me, verified) = sender_of(hub, caller, sv(a, "from"), "from")?;
+            let v = hub.order_update(me.as_deref(), verified, a.get("ref").unwrap_or(&Value::Null), sv(a, "act").unwrap_or(""), sv(a, "note").unwrap_or(""))?;
+            text(v)
+        }
+        "order_list" => text(hub.order_list(caller, a)),
         "whoami" => {
             // id を省くと、呼び出し元のセッション（Hub が確かめたもの）
             let id = match sv(a, "id").map(str::trim).filter(|x| !x.is_empty()) {
@@ -814,7 +854,7 @@ mod tests {
 
     #[test]
     fn tool_definitions_match_v8() {
-        assert_eq!(TOOLS.len(), 56);
+        assert_eq!(TOOLS.len(), 58);
         // MCP に、CLAUDE.md を直接書き換えるツール・安全に関わる設定を変えるツール・接続（秘密の値）を扱うツールを足さない（不変条件 2・3・8）
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
@@ -828,14 +868,23 @@ mod tests {
             .collect();
         co_tools.sort();
         assert_eq!(co_tools, vec!["company_get", "company_overview"]);
-        // session_create は、AI が付けられる部門（AGENT_DEPTS）だけを受け、モデル・effort・mode は受け取らない（不変条件 3・16）
+        // session_create（V10）：部門だけ（dept）・権限のモード（mode）は受け取らない。モデル・effort は、課長が課員を作るとき（unit）だけ（一覧は人が画面で決める。不変条件 3・7・16）
         let cs = TOOLS.iter().find(|t| t["name"] == json!("session_create")).unwrap();
         let cs_props = cs["inputSchema"]["properties"].as_object().unwrap();
-        let dept_enum: Vec<&str> = cs_props["dept"]["enum"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
-        assert_eq!(dept_enum, crate::company::AGENT_DEPTS);
-        for forbidden in ["model", "mode", "effort"] {
+        for forbidden in ["dept", "mode", "kind", "command", "args", "permission_mode"] {
             assert!(!cs_props.contains_key(forbidden), "session_create に {forbidden} を足さない");
         }
+        for k in ["unit", "model", "effort", "duty", "order"] {
+            assert!(cs_props.contains_key(k), "session_create に {k} が要る");
+        }
+        // 台帳の道具（V10）：段階の変更と読むことだけ。台帳の道具に、承認・停止・枠・役の変更は無い（不変条件 18）
+        let ou = TOOLS.iter().find(|t| t["name"] == json!("order_update")).unwrap();
+        let acts: Vec<&str> = ou["inputSchema"]["properties"]["act"]["enum"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect();
+        assert_eq!(acts, vec!["start", "ok", "return", "pass", "done", "cancel"]);
+        assert!(TOOLS.iter().any(|t| t["name"] == json!("order_list")));
+        let mut order_tools: Vec<&str> = TOOLS.iter().filter_map(|t| t["name"].as_str()).filter(|n| n.starts_with("order_")).collect();
+        order_tools.sort();
+        assert_eq!(order_tools, vec!["order_list", "order_update"]);
         // mcp.rs 自体に、経営の書き込み・起動設定の変更・計画の代理承認の呼び出しが無い（不変条件 1・3・16）
         let mcp_src = include_str!("mcp.rs");
         let code = mcp_src.split("#[cfg(test)]").next().unwrap();
@@ -877,6 +926,15 @@ mod tests {
             "answer_plan",
             "company_overview(true)",
             "reports, true)",
+            // V10 の台帳・課員：AI が選べる起動の設定・止まりの時間・持ち主の取り消しとメモは、人の画面（IPC）だけ
+            "org_set_agent_launch",
+            "org_set_stall",
+            "order_cancel_human",
+            "order_memo_human",
+            "set_agent_launch",
+            "agent_launch",
+            "org_stall",
+            "org_flow",
         ] {
             assert!(!code.contains(bad), "mcp.rs に {bad} を呼ばない");
         }

@@ -17,6 +17,7 @@ mod limits;
 mod manage;
 mod mcp;
 mod memory;
+mod orders;
 mod org;
 mod platform;
 mod pty;
@@ -170,6 +171,7 @@ fn main() {
     hub.run_events(rx);
     hub.run_sleeper();
     hub.run_chatlog();
+    hub.run_org_patrol();
     // 最後に操作した時刻を、まとめて保存する（打鍵のたびに保存しない）
     {
         let h = hub.clone();

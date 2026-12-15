@@ -180,7 +180,8 @@ impl Hub {
             let d = self.store.data.lock();
             let hq = Self::hq_id_locked(&d);
             let Some(me) = d.sessions.iter().find(|s| s.id == f) else { return Ok(()) };
-            let dept = Self::dept_of_with_hq(me, &hq);
+            // V10：部門長（全社の事業にいる）にも、送れる事業の決まりを効かせる（docs/v10-org.md §2.1・§5.4）
+            let dept = if matches!(Self::org_role_locked(&d, &hq, me), crate::org::OrgRole::Head(_)) { "hq" } else { Self::dept_of_with_hq(me, &hq) };
             let scope = d.settings.agent_limits.hq_scope();
             // 文に出すのは、片付けていない事業だけ（片付けた事業の id は、画面で保存しても残る）
             let names: Vec<String> = match &scope {
@@ -199,7 +200,7 @@ impl Hub {
         let bname = self.store.data.lock().businesses.iter().find(|b| b.id == target_business).map(|b| clean_label(&b.name, 40)).unwrap_or_default();
         let allowed = if names.is_empty() { "全体・戦略の事業だけです（ほかの事業には送れません）".to_string() } else { format!("「{}」と全体・戦略の事業だけです", names.join("」「")) };
         bail!(
-            "全体・戦略部門・秘書が依頼を送れる事業は、オーナーが「🏛 経営」の「AI の枠」で決めた{allowed}。事業「{}」（id={target_business}）への{what}は、Hub が断ります。くり返さず、必要ならオーナーに頼んでください",
+            "社長・秘書・部門長が依頼を送れる事業は、オーナーが「🏛 経営」の「AI の枠」で決めた{allowed}。事業「{}」（id={target_business}）への{what}は、Hub が断ります。くり返さず、必要ならオーナーに頼んでください",
             if bname.is_empty() { target_business.to_string() } else { bname }
         )
     }

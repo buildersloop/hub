@@ -28,6 +28,18 @@ fn opt_s(a: &[Value], i: usize) -> String {
 fn obj(a: &[Value], i: usize) -> Map<String, Value> {
     a.get(i).and_then(|v| v.as_object()).cloned().unwrap_or_default()
 }
+/// 台帳の番号（数・"12"・"#12"）
+fn order_no(a: &[Value], i: usize) -> Result<u64> {
+    let n = match a.get(i) {
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(Value::String(t)) => t.trim().trim_start_matches('#').parse().unwrap_or(0),
+        _ => 0,
+    };
+    if n == 0 {
+        bail!("台帳の番号がありません");
+    }
+    Ok(n)
+}
 fn u16_of(a: &[Value], i: usize) -> u16 {
     a.get(i).and_then(|v| v.as_f64()).map(|f| f.clamp(0.0, 1000.0) as u16).unwrap_or(0)
 }
@@ -368,6 +380,13 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "org:setChief" => hub.org_set_chief(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
         "org:startRole" => hub.org_start_role(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
         "org:clearOldLead" => hub.org_clear_old_lead(&s(a, 0)?, By::Human)?,
+        // V10 の ②：AI が選べるモデル・effort・課員の上限、止まりの時間・工程の決まり、台帳（読む・取り消す・メモ）。どれも人の画面だけ
+        "org:settings" => hub.org_settings_info(),
+        "org:setAgentLaunch" => hub.org_set_agent_launch(&obj(a, 0), By::Human)?,
+        "org:setStall" => hub.org_set_stall(&obj(a, 0), By::Human)?,
+        "org:orders" => hub.order_list(None, a.first().filter(|v| v.is_object()).unwrap_or(&json!({ "state": "all", "limit": 300 }))),
+        "org:orderCancel" => hub.order_cancel_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
+        "org:orderMemo" => hub.order_memo_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
         // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。
         "session:launchGet" => hub.launch_info(&s(a, 0)?)?,
         "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
@@ -403,6 +422,12 @@ mod tests {
         assert!(allowed("org:setChief"));
         assert!(allowed("org:startRole"));
         assert!(allowed("org:clearOldLead"));
+        assert!(allowed("org:settings"));
+        assert!(allowed("org:setAgentLaunch"));
+        assert!(allowed("org:setStall"));
+        assert!(allowed("org:orders"));
+        assert!(allowed("org:orderCancel"));
+        assert!(allowed("org:orderMemo"));
         assert!(!allowed("org"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
