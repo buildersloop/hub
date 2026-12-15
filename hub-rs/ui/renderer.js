@@ -979,6 +979,7 @@ async function coAll(ov) {
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}` : '—' })));
   out.push(el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows));
+  out.push(coLimits(ov));
   const pl = await window.hub.invoke('company:plans', null);
   if (pl.ok && pl.value.length) out.push(coH(`📝 計画の承認待ち（全事業：${pl.value.length} 件）`), ...pl.value.map((p) => planBox(p, true)));
   const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => approvalRow(b.id, b.name, x, true)));
@@ -988,6 +989,91 @@ async function coAll(ov) {
   const gch = live.filter((b) => b.goalsVerified === false);
   if (gch.length) out.push(coH('⚠ 目標が、画面の外で変わった事業'), ...gch.map((b) => el('div', { className: 'coitem warn' }, el('div', { className: 'cotext', textContent: `${b.name}：GOALS.md が、最後に画面で保存した内容と違います。` }), el('div', { className: 'coacts' }, el('button', { textContent: '見る', onclick: () => openCompany(b.id) })))));
   return out;
+}
+// AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。変えるのは、人の画面だけ（IPC：company:setLimits）。MCP は読むだけ。
+// 枠に達した事業では、AI からの起動・再開を Hub が断る（人の「▶」は止めない。超えて動いている事業には ⚠ を出す）。値は textContent・value だけで入れる。
+function coLimits(ov) {
+  const L = ov.agentLimits || { businesses: [], byBusiness: {}, hqTargets: [], hqAll: true };
+  const numIn = (v, ph) => el('input', { type: 'number', min: '0', max: '200', step: '1', value: v ? String(v) : '', placeholder: ph, style: 'width:72px' });
+  const perIn = numIn(L.perBusiness, 'なし');
+  const totIn = numIn(L.total, 'なし');
+  const byIn = {};
+  const tgtIn = {};
+  const by = L.byBusiness || {};
+  const targets = L.hqTargets || [];
+  const stOf = (id) => (L.businesses || []).find((x) => x.id === id) || { running: 0, limit: 0 };
+  const stateText = (st) => st.unset
+    ? `● 枠が未定（AI は起動できない）　動いている AI ${st.running}`
+    : `${st.over ? '⚠ 超えています　' : st.full ? '● 枠いっぱい　' : ''}動いている AI ${st.running}／枠 ${st.limit ? st.limit : 'なし'}`;
+  const anyOver = (L.businesses || []).some((x) => x.over) || L.overTotal;
+  const th = (t) => el('th', { textContent: t });
+  // 全体・戦略部門・秘書の送り先：「全事業に送れる」は、はっきりしたスイッチにする（チェックを全部外しても、全事業には広がらない）
+  const allIn = el('input', { type: 'checkbox', checked: !!L.hqAll });
+  const scopeNote = el('div', { className: 'codim' });
+  const syncScope = () => {
+    Object.values(tgtIn).forEach((c) => { c.disabled = allIn.checked; });
+    const n = Object.values(tgtIn).filter((c) => c.checked).length;
+    scopeNote.className = allIn.checked || n ? 'codim' : 'coattn';
+    scopeNote.textContent = allIn.checked
+      ? '全体・戦略部門と秘書は、全事業に依頼を送れます（下のチェックは、スイッチを切ったときに使います）。'
+      : n ? 'チェックした事業と、全体・戦略の事業だけに送れます。'
+        : 'どこにも送れません（全体・戦略の事業だけ）。送りたい事業にチェックを付けるか、「全事業に送れる」を入れてください。';
+  };
+  allIn.onchange = syncScope;
+  const rows = ov.businesses.map((b) => {
+    const st = stOf(b.id);
+    // 0（この事業だけ枠なし）も "0" として出す。AI が作った事業は、数を書くまで「未定」（AI からは起動できない）
+    byIn[b.id] = numIn(Object.prototype.hasOwnProperty.call(by, b.id) ? String(by[b.id]) : '', st.agentMade ? '未定' : '既定');
+    let tgt;
+    if (b.hq) tgt = el('span', { className: 'codim', textContent: '（全体・戦略の事業。いつでも送れる）' });
+    else {
+      tgtIn[b.id] = el('input', { type: 'checkbox', checked: targets.includes(b.id) });
+      tgtIn[b.id].onchange = syncScope;
+      tgt = el('label', { className: 'cocheck' }, tgtIn[b.id], '送れる');
+    }
+    return el('tr', {},
+      el('td', {}, el('span', { className: 'dot', style: `background:${b.color};display:inline-block;margin-right:6px` }), (b.hq ? '★ ' : '') + b.name,
+        ...(st.agentMade ? [el('span', { className: 'cotag', style: 'margin-left:6px', textContent: 'AI が作った事業', title: '枠を使っているあいだは、この事業の枠に数を書いて保存するまで、AI からは起動できません（既定の枠を引き継ぎません）' })] : [])),
+      el('td', { className: st.over ? 'cowarn' : st.full ? 'coattn' : '', textContent: stateText(st) }),
+      el('td', {}, byIn[b.id]),
+      el('td', {}, tgt));
+  });
+  syncScope();
+  const saveBtn = el('button', { className: 'on', textContent: '枠を保存',
+    onclick: async () => {
+      // 数として読めない入力（type=number の欄は、value が空になる）を、黙って「枠なし」にしない
+      const named = [['全体の枠', totIn], ['事業ごとの枠（既定）', perIn], ...ov.businesses.map((b) => [`「${b.name}」の枠`, byIn[b.id]])];
+      const bad = named.find(([, inp]) => inp && inp.validity && inp.validity.badInput);
+      if (bad) { toast(`${bad[0]}が、数として読めません。0〜200 の整数で書いてください（空欄・0 は枠なし）`); bad[1].focus(); return; }
+      const o = {
+        perBusiness: perIn.value.trim(),
+        total: totIn.value.trim(),
+        byBusiness: Object.fromEntries(Object.entries(byIn).map(([id, inp]) => [id, inp.value.trim()])),
+        hqAll: allIn.checked,
+        hqTargets: Object.entries(tgtIn).filter(([, c]) => c.checked).map(([id]) => id),
+      };
+      saveBtn.disabled = true;
+      coFocus = 'limits';
+      const v = await coDo('company:setLimits', [o], 'AI の枠を保存しました（AI からの、次の起動・再開・依頼から効きます）', 'all');
+      if (!v) { coFocus = ''; saveBtn.disabled = false; }
+    } });
+  const sec = coSection(`AI の枠：動いている AI ${L.running || 0}／全体の枠 ${L.total ? L.total : 'なし'}${anyOver ? '　⚠ 超えています' : ''}`, true,
+    el('div', { className: 'codim', textContent: '枠に達した事業では、AI からのセッションの起動・再開（作る・続きから再開・プロファイル・セットアップ担当・連絡で起こす）を、Hub が理由をつけて断ります。人の「▶」は止めません（超えて動いている事業には ⚠ を出します）。空欄・0 は枠なし。数は「動いている Claude Code」（起動の途中を含む）で数えます。' }),
+    el('div', { className: 'codim', textContent: '全体の枠も決めるのがおすすめです（事業ごとの枠だけでは、事業の数だけ AI が増えられます）。AI が作った事業は、枠を使っているあいだ、その事業の枠に数を書いて保存するまで、AI からは起動できません。' }),
+    el('div', { className: 'cobox' + (L.overTotal ? ' warn' : '') },
+      el('div', { className: 'corow' },
+        el('b', { textContent: '全体の枠' }), totIn,
+        el('span', { className: L.overTotal ? 'cowarn' : L.fullTotal ? 'coattn' : 'codim', textContent: stateText({ running: L.running || 0, limit: L.total, over: L.overTotal, full: L.fullTotal }) }),
+        el('span', { className: 'grow' }),
+        el('b', { textContent: '事業ごとの枠（既定）' }), perIn)),
+    el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('いま'), th('この事業の枠（空欄＝既定・0＝枠なし）'), th('全体・戦略部門・秘書が依頼を送れる')), ...rows),
+    el('div', { className: 'corow' }, el('label', { className: 'cocheck' }, allIn, '全体・戦略部門と秘書は、全事業に依頼を送れる（制限しない）')),
+    ...(L.hqTargetsBroken ? [el('div', { className: 'cowarn', textContent: 'hub.json の送り先（hqTargets）が読めません。いまは、どこにも送れません（保存すると、画面の選び方で直ります）。' })] : []),
+    scopeNote,
+    el('div', { className: 'codim', textContent: '送り先の制限は、Hub が確かめた送り主（全体・戦略部門と秘書）からの依頼・連絡・セッションの作成に効きます。片付けた事業の選び方は、保存しても残ります。枠と送り先は、AI からは変えられません（MCP は読むだけ）。' }),
+    el('div', { className: 'btns' }, saveBtn));
+  sec.dataset.co = 'limits';
+  return sec;
 }
 async function coBiz(id) {
   const r = await window.hub.invoke('company:get', id);

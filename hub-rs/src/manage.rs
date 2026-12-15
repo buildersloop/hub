@@ -500,6 +500,10 @@ impl Hub {
     /// 実行：動いている同名は、そのまま。停止中の同名は、続きから再開。なければ、新しく作る。
     /// by=Agent（MCP の profile_run）のときは、シェルを開かない・シェルやコマンドのセッションを再開しない（人が画面で行う）
     pub fn profile_run(self: &Arc<Self>, name: &str, by: By) -> Result<Value> {
+        self.profile_run_v(name, by, None, false)
+    }
+    /// from・from_verified：MCP の呼び出し元（Hub が確かめた送り主）。全体・戦略部門・秘書なら、依頼を送れる事業（hqTargets）の外の分は飛ばす（#62）
+    pub fn profile_run_v(self: &Arc<Self>, name: &str, by: By, from: Option<&str>, from_verified: bool) -> Result<Value> {
         let key = slice_utf16(name, 60);
         let p = self.store.data.lock().profiles.iter().find(|x| x["name"] == json!(key)).cloned().ok_or_else(|| anyhow!("プロファイル {name} がありません"))?;
         let human_made = p["by"] == json!("human");
@@ -523,6 +527,10 @@ impl Hub {
                         continue;
                     }
                 }
+                if let Err(e) = self.assert_hq_target(from, from_verified, &it_biz, "プロファイルの起動") {
+                    res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") }));
+                    continue;
+                }
             }
             // 名前は、掃除したもの同士で比べる
             let ex: Option<Session> = self.store.data.lock().sessions.iter().find(|s| !s.archived && s.business_id == it_biz && clean_label(&s.name, 80) == clean_label(&it_name, 80)).cloned();
@@ -543,8 +551,19 @@ impl Hub {
                     res.push(json!({ "name": it_name, "action": "飛ばした（シェル・コマンドのセッションは、人が画面で再開する）", "id": ex.id }));
                     continue;
                 }
-                self.start_session(&ex.id, if by == By::Agent { By::Agent } else { By::Human })?;
-                res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id }));
+                // AI の枠（#62）：枠に達していれば、飛ばす（起動の直前に、start_session でも数え直す）
+                if by == By::Agent {
+                    if let Some(why) = self.agent_limit_reason(&ex.id, &ex.business_id) {
+                        res.push(json!({ "name": it_name, "action": format!("飛ばした（{why}）"), "id": ex.id }));
+                        continue;
+                    }
+                }
+                // 上で確かめたあとに、別の起動が入って枠に達したときは、その項目だけ飛ばす（プロファイル全体をエラーにしない）
+                match self.start_session(&ex.id, if by == By::Agent { By::Agent } else { By::Human }) {
+                    Ok(_) => res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id })),
+                    Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id })),
+                    Err(e) => return Err(e),
+                }
                 continue;
             }
             // AI が作ったプロファイル（人が作ったものは、人が付けた名前なので確かめない）では、名前を、ほかのセッション（すべての事業・片付けたもの）の名前・役割と重ねない（名前で宛てた連絡を横取りさせない）。
@@ -555,8 +574,15 @@ impl Hub {
                     continue;
                 }
             }
+            // AI の枠（#62）：枠に達していれば、作らずに飛ばす（作るときに、create_session でも数え直す）
+            if by == By::Agent && it_kind == "claude" {
+                if let Some(why) = self.agent_limit_reason("", &it_biz) {
+                    res.push(json!({ "name": it_name, "action": format!("飛ばした（{why}）") }));
+                    continue;
+                }
+            }
             // エージェントが作った（変えた）プロファイルの指示は、人の発言に見えないように、見出しを付ける
-            let s = self.create_session(
+            let made = self.create_session(
                 CreateArgs {
                     business_id: it_biz,
                     name: Some(it_name.clone()),
@@ -564,11 +590,17 @@ impl Hub {
                     prompt: it["prompt"].as_str().map(String::from),
                     prompt_tag: if human_made { String::new() } else { agent_profile_tag(p["name"].as_str().unwrap_or(&key)) },
                     agent_prompt: by == By::Agent,
+                    agent_start: by == By::Agent,
                     ..Default::default()
                 },
                 By::Profile,
-            )?;
-            res.push(json!({ "name": it_name, "action": "新規に起動", "id": s["id"] }));
+            );
+            match made {
+                Ok(s) => res.push(json!({ "name": it_name, "action": "新規に起動", "id": s["id"] })),
+                // 上で確かめたあとに、別の起動が入って枠に達した：その項目だけ飛ばす（セッションは作られていない）
+                Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") })),
+                Err(e) => return Err(e),
+            }
         }
         Ok(json!({ "profile": name, "sessions": res }))
     }
@@ -632,6 +664,8 @@ impl Hub {
             if let Ok(b) = self.biz(&biz) {
                 self.assert_folder_not_stopped(&b.cwd, "セットアップ担当の起動", false)?;
             }
+            // 全体・戦略部門・秘書（確かめた送り主）が、依頼を送れない事業に、指示つきのセットアップ担当を起こすこと（#62）
+            self.assert_hq_target(from, from_verified, &biz, "セットアップ担当の起動")?;
         }
         let mut args: Vec<String> = Vec::new();
         if safe {
@@ -647,6 +681,7 @@ impl Hub {
                 prompt: Some(first),
                 no_preamble: true,
                 agent_prompt: by == By::Agent,
+                agent_start: by == By::Agent, // AI の枠（#62）を、作る前に確かめる
                 args: Some(args),
                 ..Default::default()
             },

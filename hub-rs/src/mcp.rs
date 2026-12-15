@@ -170,6 +170,8 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 let n = r["count"].as_u64().unwrap_or(0);
                 if r["woke"] == json!(true) {
                     text(format!("「{}」は休止中でした。起こしています。送信を預かりました（{n} 件目）。起きて、入力を受けられるようになったら、自動で渡します。", to.name))
+                } else if let Some(why) = r["wakeBlocked"].as_str() {
+                    text(format!("「{}」は休止中です。送信は預かりました（{n} 件目）。相手が起動したときに、自動で渡します。AI の枠のため、起こしませんでした：{why}", to.name))
                 } else if r["why"] == json!("stopped") {
                     text(format!("「{}」は停止中です。送信を預かりました（{n} 件目）。相手が起動したときに、自動で渡します。急ぐときは、人に「{}」の再開を頼んでください。", to.name, to.name))
                 } else {
@@ -302,7 +304,11 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             text(hub.profile_upsert(req(a, "name")?, sv(a, "description"), &sessions, By::Agent)?)
         }
         "profile_delete" => text(hub.profile_delete(req(a, "name")?, By::Agent)?),
-        "profile_run" => text(hub.profile_run(req(a, "name")?, By::Agent)?),
+        "profile_run" => {
+            // 呼び出し元（確かめた送り主）を渡す：全体・戦略部門・秘書なら、依頼を送れる事業の外の分を飛ばす（#62）
+            let (from, verified) = sender_of(hub, caller, None, "from")?;
+            text(hub.profile_run_v(req(a, "name")?, By::Agent, from.as_deref(), verified)?)
+        }
         "settings_get" => text(hub.settings_get()),
         "settings_set" => text(hub.settings_set(&a.as_object().cloned().unwrap_or_default())?),
         "business_archive" => text(hub.business_archive(req(a, "id")?, a.get("archived").and_then(|v| v.as_bool()).unwrap_or(true), By::Agent)?),
@@ -837,6 +843,8 @@ mod tests {
             "company_unit_upsert",
             "company_unit_delete",
             "set_session_unit",
+            "agent_limits",
+            "company:setLimits",
             "stop_sessions_of",
             "set_session_launch",
             "set_dept_launch",

@@ -522,8 +522,9 @@
   // 経営の承認待ち（画面で人が決めるもの）。決裁箱と社長室の札に出す
   function companyDecisions() {
     const c = (typeof S !== 'undefined' && S.company) || null;
-    if (!c) return { pending: 0, plans: 0, unverified: 0, globalStop: false };
-    return { pending: Number(c.pending) || 0, plans: Number(c.plans) || 0, unverified: Number(c.unverified) || 0, globalStop: !!c.globalStop };
+    if (!c) return { pending: 0, plans: 0, unverified: 0, globalStop: false, limitTotal: 0 };
+    // limitTotal：人が「🏛 経営」で決めた、AI の全体の枠（0 は枠なし。#62）
+    return { pending: Number(c.pending) || 0, plans: Number(c.plans) || 0, unverified: Number(c.unverified) || 0, globalStop: !!c.globalStop, limitTotal: Number(c.limitTotal) || 0 };
   }
   function officeFlags(s) {
     const m = officeMap.get(s.id);
@@ -1654,16 +1655,18 @@
       [...byBiz.values(), otherBiz].map((x) => `${x.b.id}:${x.b.name}:${x.total}:${x.working}:${x.idle}:${x.asking}:${x.slept}:${x.stopped}:${x.crashed}`).join('|'),
     ].join('#');
     const cd = companyDecisions();
-    const fullKey = panelKey + `#co:${cd.pending}:${cd.plans}:${cd.unverified}:${cd.globalStop ? 1 : 0}`;
+    const fullKey = panelKey + `#co:${cd.pending}:${cd.plans}:${cd.unverified}:${cd.globalStop ? 1 : 0}:${cd.limitTotal}`;
     if (!force && fullKey === lastPanelKey) return;
     lastPanelKey = fullKey;
 
-    const statBox = (label, num, color) => el('div', { className: 'off-stat' },
-      el('div', { className: 'n', style: `color:${color}`, textContent: String(num) }),
+    // sub：数のあとに小さく添える文（例：AI の全体の枠「/枠 6」）
+    const statBox = (label, num, color, sub) => el('div', { className: 'off-stat' },
+      el('div', { className: 'n', style: `color:${color}` }, String(num), ...(sub ? [el('span', { className: 'sub', textContent: sub })] : [])),
       el('div', { className: 'k', textContent: label }));
 
     const statCards = [
-      statBox('動いている', counts.running, '#dce2ec'),
+      // 全体の枠があるときだけ、小さく添える（超えていれば赤。#62）
+      statBox('動いている', counts.running, cd.limitTotal && counts.running > cd.limitTotal ? '#e0674d' : '#dce2ec', cd.limitTotal ? ` /枠 ${cd.limitTotal}` : ''),
       statBox('作業中', counts.working, '#4ec9b0'),
       statBox('指示待ち', counts.idle, '#569cd6'),
       statBox('確認待ち', counts.asking, counts.asking ? '#e05344' : '#8d96a8'),

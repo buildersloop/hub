@@ -166,6 +166,9 @@ pub struct Hub {
     pub(crate) company_badge_cache: Mutex<Option<(i64, Value)>>,
     /// 計画（plan mode）の承認待ちのキャッシュ（ファイルの時刻と大きさで覚えておく）
     plan_cache: Mutex<HashMap<String, PlanCacheEntry>>,
+    /// AI の枠（#62）：起動の途中の Claude Code（番号・セッション ID・事業 ID）。枠を数えてから、プロセスが動き出すまでのあいだも数える
+    pub(crate) launching: Mutex<Vec<(u64, String, String)>>,
+    pub(crate) launch_seq: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pub(crate) test_plan_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -206,6 +209,8 @@ pub struct CreateArgs {
     pub preset: Option<String>,
     pub dept: Option<String>,
     pub agent_prompt: bool,
+    /// AI が起こした起動（MCP の profile_run・setup_agent_start）。by が Agent でなくても、AI の枠（#62）を確かめる
+    pub agent_start: bool,
 }
 
 impl Hub {
@@ -240,6 +245,8 @@ impl Hub {
             touched: Mutex::new(HashSet::new()),
             company_badge_cache: Mutex::new(None),
             plan_cache: Mutex::new(HashMap::new()),
+            launching: Mutex::new(Vec::new()),
+            launch_seq: std::sync::atomic::AtomicU64::new(1),
             #[cfg(test)]
             test_plan_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -320,6 +327,11 @@ impl Hub {
     pub fn notice(&self, m: &str) {
         self.audit("Hub", "notice", m);
         (self.emit)("ui:notice", json!([m]));
+    }
+    /// 試験用：止める要求が出ていて、まだ終わっていない状態を作る（模型の端末は、止めるとすぐ終わるため）
+    #[cfg(test)]
+    pub(crate) fn test_mark_stop_requested(&self, id: &str) {
+        self.stop_req.lock().insert(id.to_string());
     }
     pub(crate) fn emit_session_pub(&self, id: &str) {
         self.emit_session(id);
@@ -731,6 +743,8 @@ impl Hub {
             // 名前・役割を、ほかのセッションと重ねない（名前を省いたときの自動の名前は、Hub が付ける）
             let req_role = a.role.as_deref().map(|r| clean_label(r, 40));
             Self::assert_agent_label_free(&self.store.data.lock(), Some(&req_name), req_role.as_deref(), None)?;
+            // 全体・戦略部門・秘書（確かめた送り主）が、依頼を送れない事業に、セッションを作って指示を渡すこと（#62）
+            self.assert_hq_target(a.from.as_deref(), a.from_verified, &a.business_id, "セッションの作成")?;
         }
         if let Some(cwd) = a.cwd.as_deref().filter(|c| !c.is_empty()) {
             let p = Path::new(cwd);
@@ -771,6 +785,13 @@ impl Hub {
             prompt_body = prompt_body.map(|p| Self::agent_text(&p));
         }
         let id = uuid::Uuid::new_v4().to_string();
+        // AI の枠（#62）：AI が起こす起動は、作る前に数えて、起動し終わるまで予約しておく（同時に来た起動で、枠を超えないように）
+        let will_start = a.start.unwrap_or(true);
+        let _slot = if kind == "claude" && will_start {
+            Some(self.reserve_launch(&id, &a.business_id, by == By::Agent || a.agent_start)?)
+        } else {
+            None
+        };
         let sess = {
             let mut d = self.store.data.lock();
             let n = d.sessions.iter().filter(|s| s.business_id == a.business_id).count() + 1;
@@ -814,8 +835,12 @@ impl Hub {
         };
         self.store.save();
         self.sync_attached();
-        if a.start.unwrap_or(true) {
-            self.start_session(&id, By::System)?; // 種類の検査は、上で済んでいる
+        if will_start {
+            self.start_session(&id, By::System)?; // 種類の検査・枠の検査は、上で済んでいる
+            // 人の操作（画面・人のプロファイル・人が起こしたセットアップ担当）なら、枠を超えたときに知らせる
+            if by != By::Agent && !a.agent_start && kind == "claude" {
+                self.note_human_over_limit(&id, &a.business_id, &sess.name);
+            }
         }
         if let Some(p) = prompt_body.as_deref() {
             if kind == "claude" {
@@ -889,8 +914,16 @@ impl Hub {
         }
         // 停止の要求が出ていて、まだ終了していない：終わるのを待ってから、起動する
         if self.stop_req.lock().contains(id) && self.ptys.is_running(id) {
+            // AI の枠（#62）：あとで起動するときに断られると、AI には成功に見えてしまう。先に確かめて、断るならいま返す
+            // （止める途中のこのセッションは、数に入れない。起動のときにも、もう一度数える）
+            if by == By::Agent && s.kind == "claude" {
+                if let Some(why) = self.agent_limit_reason(id, &s.business_id) {
+                    return Err(anyhow::Error::new(crate::limits::LimitRefused(why)));
+                }
+            }
             let hub = self.clone();
             let id2 = id.to_string();
+            let name2 = clean_label(&s.name, 80);
             std::thread::spawn(move || {
                 let t0 = Instant::now();
                 while hub.ptys.is_running(&id2) {
@@ -902,13 +935,18 @@ impl Hub {
                 }
                 // 止める頼みは果たした（古い起動の終わりの知らせは、起動の番号で捨てられるので、ここで消す）
                 hub.stop_req.lock().remove(&id2);
-                let _ = hub.start_session(&id2, by);
+                if let Err(e) = hub.start_session(&id2, by) {
+                    hub.audit("Hub", "start", &format!("「{name2}」を、止め終わってから起動できませんでした：{e}"));
+                }
             });
             return Ok(self.session_public(id).unwrap_or(Value::Null));
         }
         if self.ptys.is_running(id) {
             return Ok(self.session_public(id).unwrap_or(Value::Null));
         }
+        // AI の枠（#62）：AI からの起動・再開は、その事業と全体の「動いている Claude Code の数」が枠に達していれば断る。
+        // 人の起動は断らないが、起動の途中として数える（同時に来た AI の起動が、それを見落とさないように）
+        let _slot = if s.kind == "claude" { Some(self.reserve_launch(id, &s.business_id, by == By::Agent)?) } else { None };
         // 休ませた・止めた直後に人が ▶ で再開すると、古い起動の終わりの知らせは捨てられるため、印が残り、次の終わりを「休止」「停止」と記録してしまう
         self.stop_req.lock().remove(id);
         self.sleep_req.lock().remove(id);
@@ -1068,6 +1106,10 @@ impl Hub {
             self.watch_ready(id);
             if s.inbox.as_ref().map(|x| !x.is_empty()).unwrap_or(false) {
                 self.deliver_inbox(id);
+            }
+            // 人の起動は止めないが、AI の枠を超えて動いていれば、画面に知らせる（#62）
+            if by == By::Human {
+                self.note_human_over_limit(id, &s.business_id, &s.name);
             }
         }
         Ok(self.session_public(id).unwrap_or(Value::Null))
@@ -2470,6 +2512,8 @@ impl Hub {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         Self::assert_agent_input_ok(&s)?;
         self.assert_session_not_stopped(&s, "入力・連絡")?;
+        // 全体・戦略部門・秘書（確かめた送り主）からは、人が決めた事業（hqTargets）にだけ送れる（#62）
+        self.assert_hq_target(from, verified, &s.business_id, "依頼・連絡")?;
         let raw = raw_text.unwrap_or(text);
         let running = self.ptys.is_running(id);
         if raw.trim().is_empty() {
@@ -2503,10 +2547,19 @@ impl Hub {
             } else if self.slept_in_this_run(&s) && !self.stopped_for(&s) && !is_human_dept(self.dept_of(&s)) && !is_human_dept(&s.dept) {
                 // いまの Hub の起動の中で休ませた会話：連絡が来たので起こす（起きて、入力を受けられるようになったら、預かった分を渡す）。
                 // Hub を開き直す前に休ませた会話は、起こさない（起動時に前回のセッションを自動で動かさない：不変条件 4）
-                self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
-                match self.start_session(id, By::System) {
-                    Ok(_) => r["woke"] = json!(true),
-                    Err(e) => self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80))),
+                // AI の連絡で起こすのも、AI からの起動として、枠を確かめる（#62）。枠に達していれば、起こさずに預かるだけ
+                match self.reserve_launch(id, &s.business_id, true) {
+                    Ok(_slot) => {
+                        self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
+                        match self.start_session(id, By::System) {
+                            Ok(_) => r["woke"] = json!(true),
+                            Err(e) => self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80))),
+                        }
+                    }
+                    Err(e) => {
+                        self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来ましたが、起こしませんでした：{e}", clean_label(&s.name, 80)));
+                        r["wakeBlocked"] = json!(e.to_string());
+                    }
                 }
             }
             return Ok(r);

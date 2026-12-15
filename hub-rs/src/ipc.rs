@@ -353,6 +353,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "company:unitUpsert" => hub.company_unit_upsert(&s(a, 0)?, &obj(a, 1), By::Human)?,
         "company:unitDelete" => hub.company_unit_delete(&s(a, 0)?, By::Human)?,
         "session:unit" => hub.set_session_unit(&s(a, 0)?, &opt_s(a, 1), By::Human)?,
+        // AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）：変えるのは、人（画面）だけ。MCP は読むだけ（不変条件 16）。
+        "company:setLimits" => hub.set_agent_limits(&obj(a, 0), By::Human)?,
         // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。
         "session:launchGet" => hub.launch_info(&s(a, 0)?)?,
         "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
@@ -382,6 +384,7 @@ mod tests {
         assert!(allowed("company:unitUpsert"));
         assert!(allowed("company:unitDelete"));
         assert!(allowed("session:unit"));
+        assert!(allowed("company:setLimits"));
         assert!(!allowed("shell:exec"));
         assert!(!allowed("state"));
         assert!(!allowed("evil:x"));
