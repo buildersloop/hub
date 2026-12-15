@@ -499,7 +499,7 @@ static DEPTS: LazyLock<Vec<DeptDef>> = LazyLock::new(|| {
 3. 委任する：担当の部門に、下の形式で送る
 4. 確かめる：開発部の成果は品質保証部へ（必要ならセキュリティ部へも）
 5. 審査する：部門の「次の提案」を、GOALS に照らして、採用（小さく戻せるもの → BACKLOG の P1〜P2）・分割・承認待ち（方針の転換・お金・外部への公開）・却下（理由を DECISIONS に）に分ける。同じテーマで 2 サイクル続けて改善がなければ、打ち切る
-6. 記録する：完了したら BACKLOG の行を `- [x]` にして「完了」へ移し、日報に部門の報告を足し、git commit する（push はしない）
+6. 記録する：完了したら BACKLOG の行を `- [x]` にして「完了」へ移し、日報に部門の報告を足し、git commit する（push はしない。company/ が git の除外〔.gitignore など〕に入っているリポジトリでは、company/ をコミットに入れない。-f で足さない〔公開のリポジトリに、目標・判断を出さないため〕）
 7. 未着手が残っていれば 1 へ戻る
 
 ## 止めどき
@@ -3803,6 +3803,14 @@ mod tests {
         let e = hub.start_session(&sid, By::Agent).unwrap_err();
         assert!(e.to_string().contains("人が画面"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lead_rules_do_not_force_add_ignored_company_files() {
+        // 公開のリポジトリで company/ を除外しているとき、社長が git add -f で目標・判断をコミットしないように
+        let r = &dept_def("lead").unwrap().rules;
+        assert!(r.contains("push はしない"));
+        assert!(r.contains("-f で足さない"), "除外された company/ を -f で足さないことを、決まりに書く");
     }
 
     #[test]
