@@ -129,6 +129,61 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .card label.cocheck { display:inline-flex; align-items:center; gap:5px; margin:4px 14px 2px 0; color:var(--fg); font-size:12px; }
 .card label.cocheck input { width:auto; margin:0; }
 .counitserves { margin:2px 0 4px; }
+/* 経営の全体の画面（V10 ④）：組織図とタブ。狭い幅（900px 前後）・長い名前で崩れないように、表は横に送り、名前は切るか折り返す */
+.card.cowide { max-width:94vw; }
+.coscroll { overflow-x:auto; max-width:100%; }
+.cobreak { word-break:break-word; overflow-wrap:anywhere; }
+.cobadge.warn { color:#f0a0a0; }
+.cotabs { display:flex; flex-wrap:wrap; gap:2px; margin:12px 0 0; border-bottom:1px solid #444; }
+.cotab { border:1px solid #444; border-bottom:none; border-radius:6px 6px 0 0; background:#1c1c1c; color:var(--dim); padding:5px 14px; margin-bottom:-1px; }
+.cotab.on { background:var(--panel); color:var(--acc); font-weight:700; border-color:#555; border-bottom:1px solid var(--panel); }
+.cotabbody { padding-top:4px; }
+.cotabbody > .cosec:first-child { border-top:none; }
+.cotable tr.cosel { background:#26343a; }
+.orgchart { border:1px solid #3c4a48; border-radius:6px; padding:8px; margin:8px 0; background:#1b2120; }
+.orgtop { display:flex; align-items:flex-start; gap:8px; flex-wrap:wrap; }
+.orgtop .grow { flex:1; }
+.orgowner { border:1px dashed #6a6a6a; border-radius:5px; padding:4px 8px; font-size:12px; white-space:nowrap; }
+.orgline { color:#666; padding-top:4px; }
+.orgtop > .orgpw { flex:0 1 230px; min-width:150px; }
+.orgmeet { color:#dcdcaa; font-size:12px; font-weight:700; padding-top:4px; white-space:nowrap; }
+.orgask { font-size:12px; padding:2px 8px; color:var(--dim); }
+.orgask.on { color:#10231f; background:#dcdcaa; border-color:#dcdcaa; font-weight:700; }
+.orgdepts { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:8px; margin-top:8px; }
+.orgdept { border:1px solid #333; border-radius:5px; padding:6px; background:#1e1e1e; min-width:0; }
+.orgdepthd { color:var(--acc); font-weight:700; font-size:12px; margin-bottom:4px; }
+.orgnone { margin:4px 2px; }
+.orgunit { border:1px solid #333; border-left:4px solid #888; border-radius:4px; padding:4px 5px; margin-top:6px; background:#222; min-width:0; }
+.orgunithd { display:flex; gap:6px; align-items:baseline; font-size:12px; margin-bottom:2px; min-width:0; }
+.orguname { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:700; }
+.orgucount { color:var(--dim); white-space:nowrap; flex:none; } .orgucount.full { color:#dcdcaa; }
+.orgwarn { font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.orgpw { min-width:0; margin:2px 0; }
+.orgp { display:flex; align-items:center; gap:5px; font-size:12px; padding:2px 4px; border-radius:4px; cursor:pointer; min-width:0; }
+.orgp:hover { background:#2c2c2c; }
+.orgp.empty { color:var(--dim); cursor:default; } .orgp.empty:hover { background:none; }
+.orgp .dot { flex:none; }
+.orgrole { flex:none; color:var(--dim); font-size:11px; }
+.orgname { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.orgmodel { flex:none; font-size:10px; padding:0 4px; border-radius:6px; background:#2d3544; color:#9cdcfe; }
+.orgduty { flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); font-size:11px; text-align:right; }
+.orgorder { display:flex; gap:4px; align-items:baseline; font-size:11px; margin:0 0 0 14px; padding:1px 5px; border-left:2px solid #2f4f45; min-width:0; }
+.orgorder.stall { border-left-color:var(--warn); background:#2b1f1e; }
+.orgono { flex:none; color:var(--acc); }
+.orgotitle { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.orgorder > span:not(.orgotitle) { flex:none; }
+.orgacts { display:flex; flex-wrap:wrap; gap:4px; margin:2px 0 4px 14px; }
+.orgacts button { font-size:11px; padding:1px 7px; }
+.orgacts[hidden] { display:none; }
+.orgp .dot.st-asking { background:#e0674d; } .orgp .dot.st-slept { background:#8a7a3a; } .orgp .dot.st-crashed { background:#c0392b; box-shadow:0 0 0 1px #f0a397; }
+.ldtree { border-color:#3c4a48; }
+.ldgates { margin:4px 0 6px; }
+.ldgate { font-size:11px; padding:1px 7px; border-radius:8px; background:#2e2e2e; color:var(--dim); }
+.ldgate.done { background:#243a35; color:#8fe3b0; } .ldgate.cur { background:#4a3f1e; color:#f0d58a; font-weight:700; }
+.ldnode { border-left:2px solid #333; padding:2px 0 2px 8px; margin:3px 0; }
+.ldnode.stall { border-left-color:var(--warn); } .ldnode.sel > summary { background:#26343a; }
+.ldnode > summary { cursor:pointer; font-size:12px; line-height:1.6; word-break:break-word; }
+.ldhist { margin:4px 0; font-size:12px; }
 
 /* オフィス表示（上から見たドット絵の事務所） */
 #office { flex:1; min-height:0; min-width:0; position:relative; overflow:hidden; background:#181a20; display:flex; flex-direction:column; }

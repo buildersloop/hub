@@ -214,6 +214,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             json!({ "name": name, "section": section, "full": crate::changelog::CHANGELOG })
         }
         "ui:office" => hub.office_state(),
+        // オフィスの組織（V10 ④）：部門ごとの課・開いている指示と止まっている指示の数・持ち主が決めることの数・開いている経営会議（読むだけ。MCP には足さない）
+        "ui:officeOrg" => hub.office_org(),
         "ui:copy" => {
             let t = crate::util::slice_utf16(&opt_s(a, 0), 1_000_000);
             platform::set_clipboard(&t)?;
@@ -407,6 +409,7 @@ mod tests {
         assert!(allowed("state:get"));
         assert!(allowed("pty:write"));
         assert!(allowed("ui:office"));
+        assert!(allowed("ui:officeOrg"));
         assert!(allowed("ui:changelog"));
         assert!(allowed("chatlog:info"));
         assert!(allowed("chatlog:read"));

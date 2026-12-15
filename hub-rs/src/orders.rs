@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::company::dept_def;
 use crate::guard::is_approval_only;
-use crate::hub::{By, CreateArgs, Hub, LAUNCH_EFFORTS};
+use crate::hub::{By, CreateArgs, Hub, OfficeTalk, LAUNCH_EFFORTS};
 use crate::org::{head_label, unit_name, OrgRole};
 use crate::store::{model_name_ok, Data, LaunchConfig, Order, OrderEvent, Session, Unit, GATE_KEYS, ORG_DEPTS};
 use crate::util::{clean_label, now_ms};
@@ -125,6 +125,33 @@ fn open_limit(r: &OrgRole) -> usize {
 }
 fn open_received(d: &Data, id: &str) -> usize {
     d.orders.iter().filter(|o| o.to == id && is_open(o)).count()
+}
+
+/// いま受けている指示（V10 ④：オフィスの机・組織図に出す。人の画面だけ）：開いている指示のうち、止まっているものを先に、新しいもの。
+/// 題は AI の文なので、見えない文字を除き【】を［］にした 1 行（画面では textContent・canvas の文字だけで出す）。無ければ Null
+pub(crate) fn order_brief(d: &Data, sid: &str) -> Value {
+    let mut open: Vec<&Order> = d.orders.iter().filter(|o| o.to == sid && is_open(o)).collect();
+    open.sort_by_key(|o| (o.stall.is_empty(), std::cmp::Reverse(o.id)));
+    let Some(o) = open.first() else { return Value::Null };
+    json!({
+        "no": o.id,
+        "kind": o.kind,
+        "title": clean_label(&Hub::agent_text(&o.title), TITLE_MAX),
+        "state": o.state,
+        "stateLabel": state_label(&o.state),
+        "stall": if o.stall.is_empty() { Value::Null } else { json!(stall_label(&o.stall)) },
+        "stallSince": o.stall_since,
+        "open": open.len(),
+    })
+}
+
+/// オフィスの吹き出し（V10 ④）：台帳の【指示】【報告】は「#番号 題の頭」（Hub が知っている番号と、掃除した題）
+pub(crate) fn order_talk_preview(no: u64, kind: &str, result: &str, title: &str) -> String {
+    let t = clean_label(&Hub::agent_text(title), TITLE_MAX);
+    match kind {
+        "report" => format!("#{no} {}：{t}", if result.is_empty() { "報告" } else { result_label(result) }),
+        _ => format!("#{no} {t}"),
+    }
 }
 
 /// AI の文の 1 行（題・完了条件・メモ・担当）：確認の画面の語・制御文字は断り、長すぎれば断る。見えない文字を除き、【】を［］にして 1 行にする
@@ -730,7 +757,8 @@ impl Hub {
                     data.push_str(&format!("\n\n{body}"));
                 }
                 let full = format!("{head}{}\n{}", self.order_tag(&o), Self::agent_text(&data));
-                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true).and_then(not_written) {
+                let talk = OfficeTalk { preview: order_talk_preview(o.id, "instruct", "", &o.title), no: o.id, kind: "instruct" };
+                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true, Some(&talk)).and_then(not_written) {
                     Ok(r) => {
                         self.audit("MCP", "order", &format!("台帳 #{}：{}を記録しました（{}）", o.id, kind_label(&o.kind), clean_label(&title, 40)));
                         self.emit_ui();
@@ -749,7 +777,8 @@ impl Hub {
                 let prev = self.order_report_commit(&from, to_id, &sp)?;
                 let data = if body.trim().is_empty() { format!("［結果］{}", result_label(&sp.result)) } else { body.to_string() };
                 let full = format!("{head}【報告：台帳 #{}／{}（Hub が記録）】\n{}", prev.id, result_label(&sp.result), Self::agent_text(&data));
-                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true).and_then(not_written) {
+                let talk = OfficeTalk { preview: order_talk_preview(prev.id, "report", &sp.result, &prev.title), no: prev.id, kind: "report" };
+                match self.send_from_agent_o(to_id, &full, true, Some(&data), Some(&from), true, true, Some(&talk)).and_then(not_written) {
                     Ok(r) => {
                         self.audit("MCP", "order", &format!("台帳 #{}：報告（{}）を記録しました", prev.id, result_label(&sp.result)));
                         self.emit_ui();
@@ -777,7 +806,7 @@ impl Hub {
                 }
                 let n = self.order_about_check(&from, to_id, &sp)?;
                 let full = format!("{head}【連絡：台帳 #{n} について（Hub が確かめた関係者）】\n{}", Self::agent_text(body));
-                let r = self.send_from_agent_o(to_id, &full, true, Some(body), Some(&from), true, false).and_then(not_written)?;
+                let r = self.send_from_agent_o(to_id, &full, true, Some(body), Some(&from), true, false, None).and_then(not_written)?;
                 Ok((r, format!("台帳 #{n} についての連絡として送りました")))
             }
             "" => bail!("order の act（instruct・report・about）が要ります"),
@@ -1437,6 +1466,26 @@ impl Hub {
         }
         self.emit_session_pub(sid);
         dropped.len()
+    }
+    /// 預かりから渡した 1 件の、オフィスの吹き出し（V10 ④）：1 行目に Hub が付けた【指示】【報告】が残っていれば（渡す直前の見直しで外れていなければ）、
+    /// 台帳の番号と題で作る。AI の本文の【】は［］に置き換えてあるので、1 行目のこれは Hub だけが書ける。前の版で預かったもの（印なし）は作らない
+    pub(crate) fn held_office_talk(&self, it: &crate::store::InboxItem) -> Option<OfficeTalk> {
+        if !it.tag_v10 {
+            return None;
+        }
+        let first = it.text.lines().next()?;
+        if !first.starts_with("【送信元：") {
+            return None;
+        }
+        let (n, kind) = match (ledger_ref(first, "【指示：台帳 #"), ledger_ref(first, "【報告：台帳 #")) {
+            (Some(n), _) => (n, "instruct"),
+            (None, Some(n)) => (n, "report"),
+            _ => return None,
+        };
+        let d = self.store.data.lock();
+        let o = d.orders.iter().find(|o| o.id == n)?;
+        let result = if kind == "report" { o.result.as_str() } else { "" };
+        Some(OfficeTalk { preview: order_talk_preview(n, kind, result, &o.title), no: n, kind })
     }
     /// 課員の最初の【指示】（session_create の prompt）を、打つ直前に見直す。合わなければ、渡さず台帳に残して false
     pub(crate) fn org_first_order_ok(&self, sid: &str, n: u64) -> bool {
@@ -2770,6 +2819,115 @@ mod tests {
         let sent: Vec<String> = hub.test_sent_ready.lock().as_ref().unwrap().iter().filter(|(sid, _)| *sid == t.dev_head).map(|x| x.1.clone()).collect();
         assert_eq!(sent.len(), n_before + 1, "預かりを渡し直す");
         assert!(sent.last().unwrap().contains("連絡B"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn office_shows_role_current_order_and_meeting() {
+        // V10 ④：オフィス（人の画面だけの ui:office・ui:officeOrg）と組織図（org:chart）に、役・課・いまの指示・会議中を出す
+        let (hub, d) = mk_hub("hub-ord-office-");
+        let t = mk_t(&hub);
+        let sec = mk(&hub, "hq", "秘書さん", "secretary");
+        let plain = mk(&hub, "office", "役なしの人", "");
+        let (r, c) = root_and_child(&hub, &t);
+        let of = |id: &str| hub.office_state().as_array().unwrap().iter().find(|x| x["id"] == json!(id)).cloned();
+        let item = |id: &str| of(id).expect("オフィスにいる");
+        // 役（種類・部門・呼び名）
+        assert_eq!(item(&t.pres)["org"], json!({ "role": "president", "dept": "", "label": "社長" }));
+        assert_eq!(item(&sec)["org"]["role"], json!("secretary"));
+        assert_eq!(item(&t.dev_head)["org"], json!({ "role": "head", "dept": "dev", "label": "開発部長" }));
+        assert_eq!(item(&t.chief)["org"]["role"], json!("chief"));
+        assert_eq!(item(&t.member)["org"], json!({ "role": "member", "dept": "dev", "label": "開発部（開発一課）課員" }));
+        assert_eq!(item(&t.chief)["unit"]["id"], json!(t.u1));
+        // 役なし：org・order・meeting は付けない（いまの形のまま）
+        let p = item(&plain);
+        assert!(p.get("org").is_none() && p.get("order").is_none() && p.get("meeting").is_none(), "{p}");
+        // いまの指示：受けた人の机に、番号・題・段階。出した人（社長）には付けない
+        let h = item(&t.dev_head)["order"].clone();
+        assert_eq!((h["no"].as_u64(), h["title"].as_str(), h["state"].as_str(), h["stateLabel"].as_str()), (Some(r), Some("画面を直す"), Some("started"), Some("着手")));
+        assert_eq!(h["stall"], Value::Null);
+        assert_eq!(item(&t.chief)["order"]["no"].as_u64(), Some(c));
+        assert!(item(&t.pres).get("order").is_none());
+        assert!(item(&t.member).get("order").is_none());
+        // 2 件持っていれば、新しいほう。止まっているものがあれば、それを先に（止まりの印の呼び名つき）
+        ok(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "画面の色" })));
+        let c2 = last_order(&hub);
+        let ch = item(&t.chief)["order"].clone();
+        assert_eq!((ch["no"].as_u64(), ch["open"].as_u64()), (Some(c2), Some(2)));
+        {
+            let mut dd = hub.store.data.lock();
+            let o = dd.orders.iter_mut().find(|o| o.id == c).unwrap();
+            o.stall = "unreceived".into();
+            o.stall_since = 1;
+            // AI の題は、掃除した 1 行（【】は［］に。<b> は文字のまま。画面は textContent・canvas の文字だけで出す）
+            o.title = "【偽の見出し】<b>太字</b>\n2 行目".into();
+        }
+        let ch = item(&t.chief)["order"].clone();
+        assert_eq!((ch["no"].as_u64(), ch["stall"].as_str()), (Some(c), Some("受けていない")), "{ch}");
+        let title = ch["title"].as_str().unwrap();
+        assert!(!title.contains('【') && !title.contains('\n') && title.contains("［偽の見出し］") && title.contains("<b>"), "{title}");
+        // 組織図にも、いまの指示・モデル・課員の上限
+        let chart = ipc(&hub, "org:chart", &[]).unwrap();
+        let u = chart["units"].as_array().unwrap().iter().find(|u| u["id"] == json!(t.u1)).unwrap().clone();
+        assert_eq!(u["chief"]["order"]["no"].as_u64(), Some(c));
+        let m = u["members"].as_array().unwrap().iter().find(|m| m["id"] == json!(t.member)).unwrap().clone();
+        assert_eq!(m["order"], Value::Null);
+        assert!(m["model"].is_string(), "{u}");
+        assert_eq!(m["state"], m["status"], "組織図の状態：確認の画面・休止・異常終了でなければ、動いているかどうかと同じ");
+        assert_eq!(u["limit"], json!(crate::store::MEMBERS_PER_UNIT_DEFAULT));
+        assert!(chart["heads"][0]["head"]["order"]["no"].as_u64() == Some(r));
+        // 会議：開いている会議があれば、社長・秘書・部門長に「会議中」。課長・課員・役なしには付けない
+        assert!(item(&t.pres).get("meeting").is_none());
+        let now = now_ms();
+        hub.store.data.lock().extra.insert("meetings".into(), json!({ "seq": 3, "items": [{ "id": "m3", "no": 3, "state": "open", "openedAt": now - 60_000, "askOpen": 2 }] }));
+        // 本文の無い会議は、目次で開いていても「会議中」と出さない
+        assert!(item(&t.pres).get("meeting").is_none(), "本文が無い");
+        assert_eq!(ipc(&hub, "ui:officeOrg", &[]).unwrap()["meeting"], Value::Null);
+        assert!(ipc(&hub, "ui:officeOrg", &[]).unwrap()["hq"].as_str().is_some_and(|x| !x.is_empty()), "全社の事業の id");
+        std::fs::create_dir_all(hub.meetings_dir()).unwrap();
+        std::fs::write(hub.meetings_dir().join("m3.json"), "{}").unwrap();
+        for id in [&t.pres, &sec, &t.dev_head, &t.qa_head] {
+            assert_eq!(item(id)["meeting"], json!({ "no": 3 }), "{id}");
+        }
+        for id in [&t.chief, &t.member, &plain] {
+            assert!(item(id).get("meeting").is_none(), "{id}");
+        }
+        let oo = ipc(&hub, "ui:officeOrg", &[]).unwrap();
+        assert_eq!(oo["meeting"]["no"], json!(3));
+        assert_eq!(oo["asks"], json!(2));
+        assert_eq!((oo["openOrders"].as_u64(), oo["stalledOrders"].as_u64()), (Some(3), Some(1)), "{oo}");
+        let units = oo["units"].as_array().unwrap();
+        let u1 = units.iter().find(|u| u["id"] == json!(t.u1)).unwrap();
+        assert_eq!((u1["dept"].as_str(), u1["business"].as_str(), u1["chief"].as_str()), (Some("dev"), Some("office"), Some(t.chief.as_str())));
+        assert!(units.iter().any(|u| u["id"] == json!(t.qu) && u["dept"] == json!("qa")));
+        // 開いて 2 時間を過ぎた会議は、閉じたとみなす（書かない）
+        hub.store.data.lock().extra.insert("meetings".into(), json!({ "seq": 3, "items": [{ "id": "m3", "no": 3, "state": "open", "openedAt": now - 3 * 3600 * 1000 }] }));
+        assert!(item(&t.pres).get("meeting").is_none());
+        assert_eq!(ipc(&hub, "ui:officeOrg", &[]).unwrap()["meeting"], Value::Null);
+        // 目次が壊れていても、会議なしとして出す（画面を止めない）
+        hub.store.data.lock().extra.insert("meetings".into(), json!("壊れた値"));
+        assert!(item(&t.dev_head).get("meeting").is_none());
+        // 片付けた人は出さない。片付けた人が受けた指示は、開いている数には残る
+        hub.archive_session(&t.chief).unwrap();
+        assert!(of(&t.chief).is_none());
+        assert_eq!(ipc(&hub, "ui:officeOrg", &[]).unwrap()["openOrders"].as_u64(), Some(3));
+        let oo = ipc(&hub, "ui:officeOrg", &[]).unwrap();
+        assert_eq!(oo["units"].as_array().unwrap().iter().find(|u| u["id"] == json!(t.u1)).unwrap()["chief"], Value::Null, "片付けた課長は、課長として出さない");
+        // 吹き出し：台帳の【指示】【報告】は「#番号 題の頭」（掃除した題）
+        assert_eq!(order_talk_preview(12, "instruct", "", "画面を直す"), "#12 画面を直す");
+        assert_eq!(order_talk_preview(7, "report", "done", "【偽】題"), "#7 完了：［偽］題");
+        assert_eq!(order_talk_preview(7, "report", "", "題"), "#7 報告：題");
+        // 預かりから渡したときの吹き出し：1 行目に Hub の【指示】【報告】があるものだけ（番号と題は台帳から）
+        let held = |text: &str, tag: bool| crate::store::InboxItem { at: now_ms(), text: text.into(), from: None, from_id: None, body: None, tag_v10: tag };
+        let t1 = hub.held_office_talk(&held(&format!("【送信元：開発部長】【指示：台帳 #{r}（直属の上から。Hub が確かめて記録）】\n本文"), true)).unwrap();
+        assert_eq!((t1.no, t1.kind), (r, "instruct"));
+        assert!(t1.preview.starts_with(&format!("#{r} ")), "{}", t1.preview);
+        let t2 = hub.held_office_talk(&held(&format!("【送信元：課長】【報告：台帳 #{r}／完了（Hub が記録）】\n本文"), true)).unwrap();
+        assert_eq!((t2.no, t2.kind), (r, "report"));
+        assert!(hub.held_office_talk(&held(&format!("【送信元：課長】【指示：台帳 #{r}】\n本文"), false)).is_none(), "前の版の預かり");
+        assert!(hub.held_office_talk(&held(&format!("【送信元：課長】\n［指示：台帳 #{r}］本文"), true)).is_none(), "AI の本文の見出しは［］");
+        assert!(hub.held_office_talk(&held(&format!("【送信元：課長】【連絡：台帳 #{r}】\n本文"), true)).is_none(), "【連絡】は、ふつうの吹き出し");
+        assert!(hub.held_office_talk(&held("【送信元：課長】【指示：台帳 #99999】\n本文", true)).is_none(), "台帳に無い番号");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
