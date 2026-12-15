@@ -277,15 +277,75 @@ pub struct Unit {
     /// 共有の課が受け持つ事業の id（空なら全事業）
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_strings")]
     pub serves: Vec<String>,
+    /// V10：課の部門（dev・qa・security・marketing のどれか）。空なら決めていない（課長を付けられない。docs/v10-org.md §2.3）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient_unit_dept")]
+    pub dept: String,
+    /// V10：課長のセッション id（人が画面で決める）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub chief: String,
+    /// V10：この課の仕事が、完了の前に通す工程（qa・security）。無い（None）なら既定（開発の課は qa、ほかは なし）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_gates")]
+    pub gates: Option<Vec<String>>,
+    /// V10：課員の既定のモデル・effort（mode は持たない。使うのは課員を作るとき〔のちの版〕）
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_unit_launch")]
+    pub launch: Option<LaunchConfig>,
     /// まだ扱っていない項目も残す
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+/// V10 の組織の部門（部門長・課を置ける部門）。company::AGENT_DEPTS と同じ
+pub const ORG_DEPTS: &[&str] = &["dev", "qa", "security", "marketing"];
+/// V10：課の仕事が通す工程（この順に通す）
+pub const GATE_KEYS: &[&str] = &["qa", "security"];
+impl Unit {
+    /// いま効いている工程：人が決めたもの。決めていなければ、開発の課は品質保証、ほかは なし
+    pub fn gates_eff(&self) -> Vec<String> {
+        match &self.gates {
+            Some(g) => g.clone(),
+            None if self.dept == "dev" => vec!["qa".into()],
+            None => Vec::new(),
+        }
+    }
+}
+/// 工程の並びを整える：知らない値・重なりを除き、決まった順（品質保証 → セキュリティ）にする
+pub fn norm_gates<'a>(it: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let given: Vec<&str> = it.into_iter().map(str::trim).collect();
+    GATE_KEYS.iter().filter(|k| given.contains(k)).map(|k| k.to_string()).collect()
+}
+fn lenient_unit_dept<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_str().map(str::trim).filter(|s| ORG_DEPTS.contains(s)).unwrap_or("").to_string())
+}
+/// 工程：並びでなければ None（既定＝開発の課は品質保証を通す。少ない側に倒さない）。読めない要素だけ捨てる
+fn lenient_gates<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Array(items) = v else { return Ok(None) };
+    Ok(Some(norm_gates(items.iter().filter_map(|x| x.as_str()))))
+}
+/// 課の既定の起動の設定：モデル・effort だけ（mode は読まない）
+fn lenient_unit_launch<'de, D: Deserializer<'de>>(d: D) -> Result<Option<LaunchConfig>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(parse_launch_val(&v).map(|mut c| {
+        c.mode = None;
+        c
+    })
+    .filter(|c| !c.is_empty()))
 }
 /// 課：オブジェクトで、id と置く事業が空でないものだけ残す（同じ id は、最初のものだけ）
 fn lenient_units<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Unit>, D::Error> {
     let list: Vec<Unit> = lenient_vec(d)?;
     let mut seen = std::collections::HashSet::new();
     Ok(list.into_iter().filter(|u| !u.id.is_empty() && !u.business_id.is_empty() && seen.insert(u.id.clone())).collect())
+}
+/// V10：部門 → 部門長のセッション id。知らない部門・文字でない値・空は捨てる
+fn lenient_org_heads<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let Value::Object(map) = v else { return Ok(BTreeMap::new()) };
+    Ok(map
+        .into_iter()
+        .filter(|(k, _)| ORG_DEPTS.contains(&k.as_str()))
+        .filter_map(|(k, x)| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (k, s.to_string())))
+        .collect())
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -320,6 +380,9 @@ pub struct Data {
     /// 経営：課（部門の下の組織。#61）。人が画面で決める
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_units")]
     pub units: Vec<Unit>,
+    /// 全社の組織（V10）：部門 → 部門長のセッション id。人が画面で決める（IPC の org:setHead。MCP は読むだけ）
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_org_heads")]
+    pub org_heads: BTreeMap<String, String>,
     /// まだ Rust 版で扱っていない項目（mcpConnections・mcpSecrets など）も、消さずに残す
     #[serde(flatten)]
     pub extra: Map<String, Value>,
