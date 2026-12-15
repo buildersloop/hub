@@ -2858,7 +2858,12 @@
       // ui:officeOrg は読むだけ（失敗しても、オフィスは止めない。前の値のまま）
       const [list, orgR] = await Promise.all([api('ui:office'), window.hub.invoke('ui:officeOrg').catch(() => null)]);
       if (!isActive() || mySeq !== officeSeq || !Array.isArray(list)) return;
-      if (orgR && orgR.ok && orgR.value && typeof orgR.value === 'object') orgSum = orgR.value;
+      if (orgR && orgR.ok && orgR.value && typeof orgR.value === 'object') {
+        const hadHq = !!(orgSum && orgSum.hq);
+        orgSum = orgR.value;
+        // 間取りを選んでいないとき、既定は全社の事業の有無で変わる（部門ごと／大きなフロア）。変わったら、上の帯の選択の印も描き直す
+        if (hadHq !== !!orgSum.hq) syncToolbarAndPanelVis();
+      }
       const next = new Map();
       const units = new Map();
       for (const x of list) {
