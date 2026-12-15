@@ -892,6 +892,156 @@
   }
  },
  {
+  "name": "org_propose",
+  "description": "【経営・組織の変更案】組織の形の変更を、1 つの案にまとめて出す（V10.1。提案だけ。出しただけでは何も変わらない。反映・却下は、オーナーが「🏛 経営」→「🏛 全体」で中身を見て決める。AI からは反映・却下できない）。Hub が起動したセッション（セッションごとの合言葉）からだけ受ける（名乗り・未確認は断る）。停止中（全体・あなたの事業・案が触れる事業）は断る。オーナーが決めていない案は全体で 5 件まで・1 案 60 項目まで・7 日で期限切れ（くり返し出さない）。種類と欄：business_cwd（business・cwd）／set_hq（business：全社の事業にする）／install（business：経営の仕組みを入れる）／goals（business・text：目標の全文。20,000 字まで。案のあとで目標が変われば反映されない）／session_dept（session・dept：dev・qa・security・marketing。空で外す。社長・秘書は変えられない）／unit（新しく：ref〔この案の中の名前。英数字・-・_〕・business・name。変える：id。どちらも dept・name〔40 字〕・scope〔200 字〕・gates〔qa・security の並びか \"default\"〕・model・effort〔オーナーが許した一覧の中だけ〕）／unit_member（session・unit：課 id か ref。空で外す）／set_head（dept と、session か new:true〔＋name〕。外すことはできない）／set_chief（unit：課 id か ref・session）／start（role：president・secretary・head〔＋dept〕・chief〔＋unit〕。最初の指示は Hub の決まった文）。この順に反映される：作業フォルダ → 全社の事業 → 仕組み → 目標 → 部門 → 課 → メンバー → 部門長 → 課長 → 起動。組織のルール・AI の枠・一覧・上限・止まりの時間・工程の決まり・承認・停止・接続・起動の設定（mode）・プロンプトは入れられない（知らない種類・欄は、案ごと断る）。セッションは ID で書く。確認の画面に使われる語・制御文字は断る。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "title": {
+     "type": "string",
+     "description": "題（1 行・80 字まで）"
+    },
+    "reason": {
+     "type": "string",
+     "description": "理由（2,000 字まで。オーナーが判断に使う）"
+    },
+    "items": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 60,
+     "description": "変更の項目（1〜60 件）",
+     "items": {
+      "type": "object",
+      "properties": {
+       "type": {
+        "type": "string",
+        "enum": [
+         "business_cwd",
+         "set_hq",
+         "install",
+         "goals",
+         "session_dept",
+         "unit",
+         "unit_member",
+         "set_head",
+         "set_chief",
+         "start"
+        ]
+       },
+       "business": {
+        "type": "string",
+        "description": "事業の id"
+       },
+       "session": {
+        "type": "string",
+        "description": "セッションの ID"
+       },
+       "dept": {
+        "type": "string",
+        "description": "部門（dev・qa・security・marketing）"
+       },
+       "unit": {
+        "type": "string",
+        "description": "課の id か、この案の unit の ref"
+       },
+       "ref": {
+        "type": "string",
+        "description": "unit で新しく作る課の、この案の中の名前"
+       },
+       "id": {
+        "type": "string",
+        "description": "unit で変える、いまの課の id"
+       },
+       "name": {
+        "type": "string",
+        "description": "課の名前（unit）・新しく作る部門長の名前（set_head の new）"
+       },
+       "scope": {
+        "type": "string",
+        "description": "課の担当範囲（1 行）"
+       },
+       "gates": {
+        "description": "通す工程：qa・security の並びか \"default\"",
+        "anyOf": [
+         {
+          "type": "string",
+          "enum": [
+           "default"
+          ]
+         },
+         {
+          "type": "array",
+          "items": {
+           "type": "string",
+           "enum": [
+            "qa",
+            "security"
+           ]
+          }
+         }
+        ]
+       },
+       "model": {
+        "type": "string",
+        "description": "課の既定のモデル（オーナーが許した一覧の中だけ。空で既定）"
+       },
+       "effort": {
+        "type": "string",
+        "description": "課の既定の effort（オーナーが許した一覧の中だけ。空で既定）"
+       },
+       "text": {
+        "type": "string",
+        "description": "目標（GOALS.md）の全文（goals）"
+       },
+       "cwd": {
+        "type": "string",
+        "description": "作業フォルダ（business_cwd）"
+       },
+       "new": {
+        "type": "boolean",
+        "description": "set_head：新しく作る"
+       },
+       "role": {
+        "type": "string",
+        "enum": [
+         "president",
+         "secretary",
+         "head",
+         "chief"
+        ],
+        "description": "start：起動する役"
+       }
+      },
+      "required": [
+       "type"
+      ]
+     }
+    }
+   },
+   "required": [
+    "title",
+    "reason",
+    "items"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "org_proposals",
+  "description": "【経営・組織の変更案】案の一覧を読む（V10.1。読むだけ）。Hub が起動したセッションからの呼び出しなら、自分の案は項目と項目ごとの結果（反映した・失敗と理由）まで、ほかの案は状態だけ。状態：pending 待ち・partial 一部だけ反映した・applied 反映した・rejected 却下・expired 期限切れ。反映・却下は、オーナーが画面で決める（AI からはできない）。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
   "name": "ui_layout",
   "description": "画面の列数（1〜4）を変える。",
   "inputSchema": {

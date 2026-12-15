@@ -398,6 +398,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "company:plans" => hub.plans_for_ui(a.first().and_then(|v| v.as_str()).filter(|x| !x.is_empty())),
         // 日報・数字・経営会議（V10 ③。meetings.rs）：読む（org:metrics・org:reports・org:meetings）と、人だけの操作（「持ち主が決めること」の印 org:meetingMark・「▶ 経営会議」org:meetingStart）。MCP からは呼ばない（不変条件 16・18）
         ch if crate::meetings::IPC.contains(&ch) => crate::meetings::ipc(hub, ch, a)?,
+        // 組織の変更案（V10.1。orgprop.rs）：一覧・1 件を読む（org:proposals・org:proposalGet）と、人だけの反映・却下（org:proposalApply・org:proposalReject）。MCP からは呼ばない（不変条件 16 の例外 ④）
+        ch if crate::orgprop::IPC.contains(&ch) => crate::orgprop::ipc(hub, ch, a)?,
         _ => bail!("この操作は、Rust 版（V9 の試作）では、まだ使えません：{ch}"),
     })
 }
@@ -436,6 +438,9 @@ mod tests {
         assert!(allowed("org:orderCancel"));
         assert!(allowed("org:orderMemo"));
         for ch in crate::meetings::IPC {
+            assert!(allowed(ch), "{ch}");
+        }
+        for ch in crate::orgprop::IPC {
             assert!(allowed(ch), "{ch}");
         }
         assert!(!allowed("org"));

@@ -1200,7 +1200,7 @@ impl Hub {
     }
 
     /// 書き戻し・検証用に読む（FILE_MAX=256KB 超は切り詰めずエラーにして破壊を防ぐ）
-    fn company_read_for_edit(&self, b: &Business, parts: &[&str]) -> Result<Option<String>> {
+    pub(crate) fn company_read_for_edit(&self, b: &Business, parts: &[&str]) -> Result<Option<String>> {
         let Some(t) = self.company_read_full(b, parts)? else { return Ok(None) };
         if t.encode_utf16().count() > FILE_MAX {
             let name = parts.last().copied().unwrap_or("");
@@ -1805,6 +1805,8 @@ impl Hub {
             "by": by,
             // AI の全体の枠（0 は枠なし。オフィスの情報パネルに小さく出す。#62）
             "limitTotal": limit_total,
+            // V10.1：オーナーがまだ決めていない組織の変更案の数（「🏛 経営」の印。中身は、人の画面の org:proposals で読む）
+            "proposals": self.org_proposals_open(),
         });
         *self.company_badge_cache.lock() = Some((now_ms(), v.clone()));
         v
