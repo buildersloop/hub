@@ -175,6 +175,7 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .orgacts { display:flex; flex-wrap:wrap; gap:4px; margin:2px 0 4px 14px; }
 .orgacts button { font-size:11px; padding:1px 7px; }
 .orgacts[hidden] { display:none; }
+.orgp .dot.st-asking { background:#e0674d; } .orgp .dot.st-slept { background:#8a7a3a; } .orgp .dot.st-crashed { background:#c0392b; box-shadow:0 0 0 1px #f0a397; }
 .ldtree { border-color:#3c4a48; }
 .ldgates { margin:4px 0 6px; }
 .ldgate { font-size:11px; padding:1px 7px; border-radius:8px; background:#2e2e2e; color:var(--dim); }

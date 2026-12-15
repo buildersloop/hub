@@ -358,6 +358,23 @@ impl Hub {
         out
     }
 
+    /// 組織図の人の状態（V10 ④。見るだけ）：running・asking（確認の画面が出ている。控えつきの検出）・slept（休止）・crashed（異常終了）・stopped
+    fn org_person_state(&self, x: &Session) -> &'static str {
+        if self.ptys.is_running(&x.id) {
+            if self.ptys.prompt_visible_cached(&x.id) {
+                "asking"
+            } else {
+                "running"
+            }
+        } else if Self::was_slept(x) {
+            "slept"
+        } else if Self::was_crashed(x) {
+            "crashed"
+        } else {
+            "stopped"
+        }
+    }
+
     fn org_chart_locked(&self) -> Value {
         let d = self.store.data.lock();
         let hq = Self::hq_id_locked(&d);
@@ -372,6 +389,7 @@ impl Hub {
                 "orgRoleLabel": Self::org_role_label_locked(&d, &r),
                 "duty": crate::orders::duty_of(x),
                 "status": if self.ptys.is_running(&x.id) { "running" } else { "stopped" },
+                "state": self.org_person_state(x),
                 "order": crate::orders::order_brief(&d, &x.id),
             })
         };

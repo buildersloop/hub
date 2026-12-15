@@ -1467,6 +1467,26 @@ impl Hub {
         self.emit_session_pub(sid);
         dropped.len()
     }
+    /// 預かりから渡した 1 件の、オフィスの吹き出し（V10 ④）：1 行目に Hub が付けた【指示】【報告】が残っていれば（渡す直前の見直しで外れていなければ）、
+    /// 台帳の番号と題で作る。AI の本文の【】は［］に置き換えてあるので、1 行目のこれは Hub だけが書ける。前の版で預かったもの（印なし）は作らない
+    pub(crate) fn held_office_talk(&self, it: &crate::store::InboxItem) -> Option<OfficeTalk> {
+        if !it.tag_v10 {
+            return None;
+        }
+        let first = it.text.lines().next()?;
+        if !first.starts_with("【送信元：") {
+            return None;
+        }
+        let (n, kind) = match (ledger_ref(first, "【指示：台帳 #"), ledger_ref(first, "【報告：台帳 #")) {
+            (Some(n), _) => (n, "instruct"),
+            (None, Some(n)) => (n, "report"),
+            _ => return None,
+        };
+        let d = self.store.data.lock();
+        let o = d.orders.iter().find(|o| o.id == n)?;
+        let result = if kind == "report" { o.result.as_str() } else { "" };
+        Some(OfficeTalk { preview: order_talk_preview(n, kind, result, &o.title), no: n, kind })
+    }
     /// 課員の最初の【指示】（session_create の prompt）を、打つ直前に見直す。合わなければ、渡さず台帳に残して false
     pub(crate) fn org_first_order_ok(&self, sid: &str, n: u64) -> bool {
         let why = {
@@ -2853,12 +2873,19 @@ mod tests {
         let m = u["members"].as_array().unwrap().iter().find(|m| m["id"] == json!(t.member)).unwrap().clone();
         assert_eq!(m["order"], Value::Null);
         assert!(m["model"].is_string(), "{u}");
+        assert_eq!(m["state"], m["status"], "組織図の状態：確認の画面・休止・異常終了でなければ、動いているかどうかと同じ");
         assert_eq!(u["limit"], json!(crate::store::MEMBERS_PER_UNIT_DEFAULT));
         assert!(chart["heads"][0]["head"]["order"]["no"].as_u64() == Some(r));
         // 会議：開いている会議があれば、社長・秘書・部門長に「会議中」。課長・課員・役なしには付けない
         assert!(item(&t.pres).get("meeting").is_none());
         let now = now_ms();
         hub.store.data.lock().extra.insert("meetings".into(), json!({ "seq": 3, "items": [{ "id": "m3", "no": 3, "state": "open", "openedAt": now - 60_000, "askOpen": 2 }] }));
+        // 本文の無い会議は、目次で開いていても「会議中」と出さない
+        assert!(item(&t.pres).get("meeting").is_none(), "本文が無い");
+        assert_eq!(ipc(&hub, "ui:officeOrg", &[]).unwrap()["meeting"], Value::Null);
+        assert!(ipc(&hub, "ui:officeOrg", &[]).unwrap()["hq"].as_str().is_some_and(|x| !x.is_empty()), "全社の事業の id");
+        std::fs::create_dir_all(hub.meetings_dir()).unwrap();
+        std::fs::write(hub.meetings_dir().join("m3.json"), "{}").unwrap();
         for id in [&t.pres, &sec, &t.dev_head, &t.qa_head] {
             assert_eq!(item(id)["meeting"], json!({ "no": 3 }), "{id}");
         }
@@ -2890,6 +2917,17 @@ mod tests {
         assert_eq!(order_talk_preview(12, "instruct", "", "画面を直す"), "#12 画面を直す");
         assert_eq!(order_talk_preview(7, "report", "done", "【偽】題"), "#7 完了：［偽］題");
         assert_eq!(order_talk_preview(7, "report", "", "題"), "#7 報告：題");
+        // 預かりから渡したときの吹き出し：1 行目に Hub の【指示】【報告】があるものだけ（番号と題は台帳から）
+        let held = |text: &str, tag: bool| crate::store::InboxItem { at: now_ms(), text: text.into(), from: None, from_id: None, body: None, tag_v10: tag };
+        let t1 = hub.held_office_talk(&held(&format!("【送信元：開発部長】【指示：台帳 #{r}（直属の上から。Hub が確かめて記録）】\n本文"), true)).unwrap();
+        assert_eq!((t1.no, t1.kind), (r, "instruct"));
+        assert!(t1.preview.starts_with(&format!("#{r} ")), "{}", t1.preview);
+        let t2 = hub.held_office_talk(&held(&format!("【送信元：課長】【報告：台帳 #{r}／完了（Hub が記録）】\n本文"), true)).unwrap();
+        assert_eq!((t2.no, t2.kind), (r, "report"));
+        assert!(hub.held_office_talk(&held(&format!("【送信元：課長】【指示：台帳 #{r}】\n本文"), false)).is_none(), "前の版の預かり");
+        assert!(hub.held_office_talk(&held(&format!("【送信元：課長】\n［指示：台帳 #{r}］本文"), true)).is_none(), "AI の本文の見出しは［］");
+        assert!(hub.held_office_talk(&held(&format!("【送信元：課長】【連絡：台帳 #{r}】\n本文"), true)).is_none(), "【連絡】は、ふつうの吹き出し");
+        assert!(hub.held_office_talk(&held("【送信元：課長】【指示：台帳 #99999】\n本文", true)).is_none(), "台帳に無い番号");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

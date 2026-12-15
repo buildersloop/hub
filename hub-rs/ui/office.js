@@ -467,8 +467,13 @@
   let lastPanelKey = '';
 
   const isActive = () => S.ui.view === 'office' && !document.hidden;
-  // 間取り：dept＝部門ごと（V10 の既定）・rooms＝事業ごとの部屋・floor＝大きなフロア
-  const getLayoutMode = () => (S.ui.officeLayout === 'rooms' ? 'rooms' : S.ui.officeLayout === 'floor' ? 'floor' : 'dept');
+  // 間取り：dept＝部門ごと・rooms＝事業ごとの部屋・floor＝大きなフロア。
+  // 選んでいないときの既定：全社の事業（全体・戦略）が決まっていれば部門ごと（V10）、決まっていなければ大きなフロア
+  const getLayoutMode = () => {
+    const v = S.ui.officeLayout;
+    if (v === 'rooms' || v === 'floor' || v === 'dept') return v;
+    return orgSum && orgSum.hq ? 'dept' : 'floor';
+  };
   const getSkinName = () => (Object.hasOwn(SKINS, S.ui.officeSkin) ? S.ui.officeSkin : 'standard');
   const getSkin = () => SKINS[getSkinName()];
   const getPanelOpen = () => S.ui.officePanel !== false;
@@ -592,10 +597,11 @@
   // ---- 画面の骨組み（初回だけ作る。すべて DOM・textContent）
   function setOfficePrefs(patch) {
     const next = {
-      officeLayout: patch.officeLayout !== undefined ? patch.officeLayout : getLayoutMode(),
       officeSkin: patch.officeSkin !== undefined ? patch.officeSkin : getSkinName(),
       officePanel: patch.officePanel !== undefined ? patch.officePanel : getPanelOpen(),
     };
+    // 間取りは、選んだときだけ保存する（内装などを変えただけで、いまの既定を保存しない。既定は全社の事業の有無で変わる）
+    if (patch.officeLayout !== undefined) next.officeLayout = patch.officeLayout;
     Object.assign(S.ui, next);
     if (patch.officeLayout !== undefined) resetDynamicMoves();
     syncToolbarAndPanelVis();
@@ -973,7 +979,7 @@
     const th = Math.min(28, Math.max(20, fh - 38));
     const tx = fx + Math.floor((fw - tw) / 2);
     const ty = fy + Math.floor((fh - th) / 2) + 2;
-    const chairN = Math.max(2, Math.floor((tw - 6) / 16));
+    const chairN = Math.max(3, Math.floor((tw - 6) / 16));   // 少なくとも 6 席（社長・秘書・部門長 4 人）
     const step = Math.floor(tw / chairN);
     const seats = [];
     for (let i = 0; i < chairN; i++) seats.push({ x: tx + 1 + i * step, y: ty - 17, room: r });
@@ -1545,6 +1551,8 @@
     const fromS = ev.from ? sessOf(ev.from) : null;
     const fromDesk = fromS ? layout.deskById.get(fromS.id) : null;
     const fromSt = fromS ? sessionState(fromS) : 'stopped';
+    // 台帳の【指示】【報告】：吹き出しの色と札は、Hub が渡す ev.order.kind からだけ作る（文の中身では決めない。ふつうの連絡の「#12 …」と見分ける）
+    const orderKind = ev.order && (ev.order.kind === 'instruct' || ev.order.kind === 'report') ? ev.order.kind : '';
     const toSt = sessionState(toS);
     // 会議に出ている人は、席を立たない（手紙にする）
     const away = (id) => { const a = actors.get(id); return !!(a && a.zone === 'meeting'); };
@@ -1561,13 +1569,14 @@
       const goPath = buildCorridorPath(startPt, fromDesk.room, toSpot, toDesk.room);
       const backPath = buildCorridorPath(toSpot, toDesk.room, homePt, fromDesk.room);
       // 台帳の【指示】【報告】は、吹き出しを「#番号 題の頭」のまま出す（Hub が作った文）
-      const consult = !ev.order && ((isSecretary(fromS) && isPresident(toS)) || (isPresident(fromS) && isSecretary(toS)));
+      const consult = !orderKind && ((isSecretary(fromS) && isPresident(toS)) || (isPresident(fromS) && isSecretary(toS)));
       activeTalks.push({
         kind: 'walk',
         fromId: fromS.id,
         toId: toS.id,
         preview: consult ? '相談中' : (ev.preview || '連絡'),
         consult,
+        orderKind,
         phase: 'go',
         t0: now,
         dur: walkDuration(goPath),
@@ -1590,6 +1599,7 @@
       fromId: ev.from || '',
       toId: toS.id,
       preview: ev.preview || '連絡',
+      orderKind,
       phase: 'fly',
       t0: now,
       dur: 1100,
@@ -2121,7 +2131,7 @@
     const tx = fx + Math.floor((fw - tw) / 2);
     const ty = fy + Math.floor((fh - th) / 2) + 2;
     // 上下の椅子
-    const chairN = Math.max(2, Math.floor((tw - 6) / 16));
+    const chairN = Math.max(3, Math.floor((tw - 6) / 16));   // 少なくとも 6 席（社長・秘書・部門長 4 人）
     const step = Math.floor(tw / chairN);
     for (let i = 0; i < chairN; i++) {
       const cx = tx + 4 + i * step;
@@ -2471,15 +2481,30 @@
   }
 
   // 高解像度キャンバスに読みやすい吹き出しを描く
+  // 台帳の【指示】【報告】の吹き出し（V10 ④）：ふつうの連絡（金色の枠）と違う色と、札（Hub が渡す種類だけから作る）
+  const ORDER_BUBBLE = {
+    instruct: { bg: 'rgba(22, 34, 56, 0.97)', border: '#6b9ac4', fg: '#e2ecf8', tag: '指示', tagBg: '#3d6fa8', tagFg: '#ffffff' },
+    report: { bg: 'rgba(42, 26, 48, 0.97)', border: '#c586c0', fg: '#f6e8f4', tag: '報告', tagBg: '#8a4f86', tagFg: '#ffffff' },
+  };
+  const BUBBLE_TAG_FONT = '700 10px "Yu Gothic UI","Segoe UI",sans-serif';
+
   function drawSpeechBubble(c, lx, ly, text, opts = {}, placed = null) {
     const label = String(text || '').trim();
     if (!label) return;
     c.save();
+    // 札（台帳の吹き出しだけ）の幅
+    const tag = opts.tag ? String(opts.tag) : '';
+    let tagW = 0;
+    if (tag) {
+      c.font = BUBBLE_TAG_FONT;
+      tagW = Math.ceil(c.measureText(tag).width) + 8;
+    }
+    const tagGap = tag ? tagW + 4 : 0;
     c.font = (opts.bold ? '700 ' : '600 ') + '11px "Yu Gothic UI","Segoe UI",sans-serif';
-    const shown = trimLabel(c, label, opts.maxW || 170);
+    const shown = trimLabel(c, label, (opts.maxW || 170) - tagGap);
     const tw = c.measureText(shown).width;
     const padX = 7, h = 20;
-    const bw = Math.max(24, Math.ceil(tw + padX * 2));
+    const bw = Math.max(24, Math.ceil(tw + padX * 2 + tagGap));
     const maxCanvasW = layout.w * SCALE;
     const maxCanvasH = layout.h * SCALE;
     const anchorY = Math.round(ly * SCALE);
@@ -2513,10 +2538,21 @@
     c.closePath();
     c.fill();
 
-    c.fillStyle = opts.fg || '#f6ecd0';
     c.textAlign = 'center';
     c.textBaseline = 'middle';
-    c.fillText(shown, bx + bw / 2, by + h / 2 + 0.5);
+    if (tag) {
+      const tx = bx + padX - 3;
+      c.fillStyle = opts.tagBg || '#3d6fa8';
+      roundRectPath(c, tx, by + 4, tagW, h - 8, 3);
+      c.fill();
+      c.fillStyle = opts.tagFg || '#ffffff';
+      c.font = BUBBLE_TAG_FONT;
+      c.fillText(tag, tx + tagW / 2, by + h / 2 + 0.5);
+      c.font = (opts.bold ? '700 ' : '600 ') + '11px "Yu Gothic UI","Segoe UI",sans-serif';
+    }
+    c.fillStyle = opts.fg || '#f6ecd0';
+    const textLeft = bx + padX + tagGap - (tag ? 3 : 0);
+    c.fillText(shown, textLeft + (bx + bw - padX - textLeft) / 2, by + h / 2 + 0.5);
     c.restore();
   }
 
@@ -2699,10 +2735,11 @@
       }, placedBubbles);
     }
 
-    // D-1 / D-3：連絡の吹き出し（送り主：preview または 相談中、手紙：preview）
+    // D-1 / D-3：連絡の吹き出し（送り主：preview または 相談中、手紙：preview）。台帳の【指示】【報告】は、色を変えて「指示」「報告」の札を付ける
     for (const t of activeTalks) {
+      const ord = ORDER_BUBBLE[t.orderKind];
       if (t.kind === 'walk' && t.phase === 'talk') {
-        drawSpeechBubble(ctx, t.x + 8, t.y - 14, t.preview, {
+        drawSpeechBubble(ctx, t.x + 8, t.y - 14, t.preview, ord ? { ...ord, maxW: 190 } : {
           bg: t.consult ? 'rgba(28, 44, 46, 0.96)' : 'rgba(38, 34, 24, 0.96)',
           border: t.consult ? '#4ec9b0' : '#d8b468',
           fg: t.consult ? '#d4f7ef' : '#faf0d2',
@@ -2710,7 +2747,7 @@
           maxW: 175,
         }, placedBubbles);
       } else if (t.kind === 'letter' && t.phase === 'show') {
-        drawSpeechBubble(ctx, t.toPt.x, t.toPt.y - 8, t.preview, {
+        drawSpeechBubble(ctx, t.toPt.x, t.toPt.y - 8, t.preview, ord ? { ...ord, maxW: 190 } : {
           bg: 'rgba(38, 34, 24, 0.96)', border: '#d8b468', fg: '#faf0d2', maxW: 175,
         }, placedBubbles);
       }

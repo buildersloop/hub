@@ -985,11 +985,13 @@ async function coAll(ov) {
     b.dataset.tab = k;
     return b;
   });
+  let drawSeq = 0;   // 描き直しの番号（読み込みのあいだに、別のタブ・同じタブの描き直しが来たら、古い結果は捨てる）
   const show = async (k) => {
+    const my = ++drawSeq;
     coTab = k;
     tabs.forEach((b) => b.classList.toggle('on', b.dataset.tab === k));
     const kids = await coTabBody(k, ov, O, ctx);
-    if (coTab === k) body.replaceChildren(...kids);   // 読み込みのあいだに別のタブを押したら、古い方は出さない
+    if (my === drawSeq && coTab === k) body.replaceChildren(...kids);
   };
   coTabRender = () => show(coTab);
   body.append(...await coTabBody(coTab, ov, O, ctx));
@@ -1083,6 +1085,11 @@ function orgOrderLine(o) {
     el('span', { className: o.stall ? 'cowarn' : 'codim', textContent: o.stall ? `⚠ ${o.stall}` : o.stateLabel }),
     ...(o.open > 1 ? [el('span', { className: 'codim', textContent: `+${o.open - 1}` })] : []));
 }
+// 組織図の人の状態（org:chart の state。見るだけ）：印の色と説明
+const ORG_STATE = {
+  running: ['st-running', '動作中'], asking: ['st-asking', '確認待ち（端末で答える）'], slept: ['st-slept', '休止中（連絡で起きる・続きから再開できる）'],
+  crashed: ['st-crashed', '異常終了'], stopped: ['st-stopped', '停止中'],
+};
 function orgPerson(p, opts = {}) {
   const acts = el('div', { className: 'orgacts' });
   acts.hidden = true;
@@ -1091,7 +1098,7 @@ function orgPerson(p, opts = {}) {
   acts.append(el('button', { textContent: '端末を開く', onclick: openTerm }), el('button', { textContent: '⚙ 起動の設定', onclick: gear }),
     opts.off ? el('button', { textContent: '役を外す', onclick: opts.off }) : el('span', { className: 'codim', textContent: opts.offNote || '' }));
   const head = el('div', { className: 'orgp' + (p.order && p.order.stall ? ' stall' : ''), title: `${p.orgRoleLabel ? p.orgRoleLabel + '：' : ''}${p.name}${p.model ? `（モデル ${p.model}）` : ''}${p.duty ? `　担当：${p.duty}` : ''}\n押すと、端末を開く・起動の設定・役を外す`, onclick: () => { acts.hidden = !acts.hidden; } },
-    el('span', { className: 'dot ' + (p.status === 'running' ? 'st-running' : 'st-stopped') }),
+    el('span', { className: 'dot ' + (ORG_STATE[p.state] || ORG_STATE[p.status === 'running' ? 'running' : 'stopped'])[0], title: (ORG_STATE[p.state] || ORG_STATE[p.status === 'running' ? 'running' : 'stopped'])[1] }),
     el('span', { className: 'orgrole', textContent: opts.label || ORG_ROLE_SHORT[p.orgRole] || '' }),
     el('span', { className: 'orgname', textContent: p.name }),
     ...(p.model ? [el('span', { className: 'orgmodel', textContent: p.model })] : []),
