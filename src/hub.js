@@ -42,7 +42,7 @@ const SETUP_ROLE = `あなたは「BuildersLoop Hub」の【セットアップ�
 
 // 名前・役割など「1 行の表示名」：改行・制御文字・見出しの記号（【】）を除いて、長さを切る。
 // 自己紹介（system prompt）に入るため、エージェントが名前に偽の見出し（例：【組織のルール】）を仕込めないようにする。
-const cleanLabel = (s, max = 80) => String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[【】]/g, '').replace(/\s+/g, ' ').trim().slice(0, max);
+const cleanLabel = (s, max = 80) => { const t = String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/[【】]/g, '').replace(/\s+/g, ' ').trim(); return activity.cutHead(t, max); };
 // 引数として、引用符なしで渡してよいパス（cmd 経由で壊れない、安全な文字だけ）
 const SAFE_ARG_PATH = /^[\w\-./:\\@=]+$/;
 
@@ -98,7 +98,7 @@ class Hub extends EventEmitter {
   session(id) { return this.d.sessions.find((s) => s.id === id); }
 
   audit(source, tool, summary) {
-    const e = { t: Date.now(), source, tool, summary: String(summary).slice(0, 200) };
+    const e = { t: Date.now(), source, tool, summary: activity.cutHead(String(summary), 200) };
     this.auditLog.push(e);
     if (this.auditLog.length > 300) this.auditLog.shift();
     this.emit('audit', e);
@@ -1017,7 +1017,7 @@ ${b.note ? `\n## 事業メモ\n${b.note}\n` : ''}
         if (hit.length) warnings.push({ kind: 'editing', with: s.name, files: hit.map((h) => h.path), minutesAgo: hit[0].minutesAgo });
       }
     }
-    const rec = { id: crypto.randomUUID(), owner, areas, summary: String(summary || '').slice(0, 300), since: Date.now() };
+    const rec = { id: crypto.randomUUID(), owner, areas, summary: activity.cutHead(String(summary || ''), 300), since: Date.now() };
     this.d.claims.push(rec);
     this.store.save();
     this.emit('board:update');
