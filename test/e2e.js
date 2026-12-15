@@ -357,7 +357,8 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     const rp = await call('org_reports', { days: 2 });
     check('V10 ③：org_reports が読める（名乗りの日報は残っていない）', !rp.isError && JSON.parse(txt(rp)).days.every((d) => d.items.length === 0), txt(rp).slice(0, 200));
     const ml = await call('meeting_list', {});
-    check('V10 ③：meeting_list が読める（会議は開いていない）', !ml.isError && JSON.parse(txt(ml)).open === null, txt(ml).slice(0, 200));
+    const mlv = ml.isError ? {} : JSON.parse(txt(ml));
+    check('V10 ③：meeting_list が読める（会議は開いていない・印は承認ではないと書く・画面用の全件は返さない）', !ml.isError && mlv.open === null && /承認ではありません/.test(mlv.note || '') && mlv.openAsks === undefined, txt(ml).slice(0, 200));
   } else {
     console.log('SKIP V10 ③ の日報・数字・経営会議（道具が無い版）');
   }
