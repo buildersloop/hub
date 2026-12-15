@@ -371,6 +371,22 @@ impl Hub {
                     warn.push("課長に付けたセッションが、いまは課長として効いていません（片付けた・課から外した・部門を変えた）".into());
                 }
                 let old: Vec<String> = u.checks.clone();
+                // 課長の候補：課の担当の事業の Claude Code（片付けていない）。部門が空・課の部門・前の版の社長のもの。社長・秘書・部門長・ほかの課の課長は除く
+                let chief_cands: Vec<Value> = if u.dept.is_empty() {
+                    Vec::new()
+                } else {
+                    d.sessions
+                        .iter()
+                        .filter(|x| !x.archived && x.kind == "claude" && x.business_id == u.business_id)
+                        .filter(|x| x.dept.is_empty() || x.dept == u.dept || x.dept == "lead")
+                        .filter(|x| match Self::org_role_locked(&d, &hq, x) {
+                            OrgRole::President | OrgRole::Secretary | OrgRole::Head(_) => false,
+                            OrgRole::Chief { unit: ref v, .. } => *v == u.id,
+                            _ => true,
+                        })
+                        .map(&person)
+                        .collect()
+                };
                 json!({
                     "id": u.id,
                     "business": u.business_id,
@@ -384,6 +400,7 @@ impl Hub {
                     "gatesSet": u.gates.is_some(),
                     "launch": u.launch.clone().map(|l| json!({ "model": l.model, "effort": l.effort })).unwrap_or(Value::Null),
                     "members": inside.iter().map(|x| person(x)).collect::<Vec<_>>(),
+                    "chiefCandidates": chief_cands,
                     // 前の版の設定（読むだけ。V10 では使わない）
                     "oldShared": u.shared,
                     "oldServes": u.serves,
@@ -1132,6 +1149,20 @@ mod tests {
         assert!(tl.contains("- 役：開発部（課なし）") && tl.contains("どの課にも入っていない"), "{tl}");
         let tlead = hub.identity_text(&sess(&hub, &o.lead));
         assert!(tlead.contains("【あなたの部門の決まり：前の版の社長") && !tlead.contains("## あなたの役"), "{tlead}");
+        // 画面の組織図：課長・部門長の候補（社長・秘書・部門長・ほかの課の課長は、候補にしない）
+        let chart = hub.org_chart();
+        let cu = chart["units"].as_array().unwrap().iter().find(|u| u["id"] == json!(o.u1)).unwrap().clone();
+        let ids = |v: &Value| v.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let cc = ids(&cu["chiefCandidates"]);
+        for x in [&o.chief, &o.member, &o.lone, &o.lead] {
+            assert!(cc.contains(x), "{x}");
+        }
+        for x in [&o.head, &o.pres, &o.sec] {
+            assert!(!cc.contains(x), "{x}");
+        }
+        let hc = ids(&chart["headCandidates"]);
+        assert!(hc.contains(&o.head) && !hc.contains(&o.pres) && !hc.contains(&o.sec), "{hc:?}");
+        assert_eq!(chart["heads"][0]["head"]["id"], json!(o.head));
         // 最初の指示に入れる形（自己紹介を渡せないとき）：AI が付けた名前は入れない
         let first = hub.rules_text_for(&sess(&hub, &o.chief), false);
         assert!(first.contains(&format!("  - ID={}【役：開発部（開発一課）課員】\n", o.member)) && !first.contains("一課の A"), "{first}");

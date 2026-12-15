@@ -2235,6 +2235,8 @@ impl Hub {
                     "deptLabel": dept_def(&u.dept).map(|x| x.label).unwrap_or(""),
                     "chief": chief,
                     "gates": u.gates_eff(),
+                    "gatesSet": u.gates.is_some(),
+                    "launch": u.launch.as_ref().map(|l| json!({ "model": l.model, "effort": l.effort })).unwrap_or(Value::Null),
                     "shared": shared,
                     "serves": if shared { u.serves.clone() } else { Vec::new() },
                     "checks": checks,
