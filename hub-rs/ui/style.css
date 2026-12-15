@@ -155,6 +155,7 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .off-stat { background:#1c1f26; border:1px solid #2e323d; border-radius:4px; padding:4px 5px; text-align:center; }
 .off-stat .n { font-size:14px; font-weight:700; line-height:1.2; }
 .off-stat .k { font-size:10px; color:#8d96a8; margin-top:1px; }
+.off-stat .n .sub { font-size:10px; font-weight:400; color:#8d96a8; }
 .off-ask-list { display:flex; flex-direction:column; gap:4px; }
 .off-ask-btn { width:100%; text-align:left; display:flex; align-items:center; gap:6px; padding:4px 7px; background:#332322; border:1px solid #6e3b34; color:#f4dcd7; border-radius:4px; font-size:12px; }
 .off-ask-btn:hover { background:#442c29; }

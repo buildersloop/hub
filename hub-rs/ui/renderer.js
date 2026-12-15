@@ -1011,7 +1011,7 @@ function coLimits(ov) {
     if (b.hq) tgt = el('span', { className: 'codim', textContent: '（全体・戦略の事業。いつでも送れる）' });
     else {
       tgtIn[b.id] = el('input', { type: 'checkbox', checked: targets.includes(b.id) });
-      tgt = el('label', { style: 'display:inline-flex;gap:4px;align-items:center;margin:0;cursor:pointer' }, tgtIn[b.id], '送れる');
+      tgt = el('label', { className: 'cocheck' }, tgtIn[b.id], '送れる');
     }
     return el('tr', {},
       el('td', {}, el('span', { className: 'dot', style: `background:${b.color};display:inline-block;margin-right:6px` }), (b.hq ? '★ ' : '') + b.name),

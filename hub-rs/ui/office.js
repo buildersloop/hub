@@ -1659,13 +1659,14 @@
     if (!force && fullKey === lastPanelKey) return;
     lastPanelKey = fullKey;
 
-    const statBox = (label, num, color) => el('div', { className: 'off-stat' },
-      el('div', { className: 'n', style: `color:${color}`, textContent: String(num) }),
+    // sub：数のあとに小さく添える文（例：AI の全体の枠「/枠 6」）
+    const statBox = (label, num, color, sub) => el('div', { className: 'off-stat' },
+      el('div', { className: 'n', style: `color:${color}` }, String(num), ...(sub ? [el('span', { className: 'sub', textContent: sub })] : [])),
       el('div', { className: 'k', textContent: label }));
 
     const statCards = [
       // 全体の枠があるときだけ、小さく添える（超えていれば赤。#62）
-      statBox(cd.limitTotal ? `動いている／枠 ${cd.limitTotal}` : '動いている', counts.running, cd.limitTotal && counts.running > cd.limitTotal ? '#e0674d' : '#dce2ec'),
+      statBox('動いている', counts.running, cd.limitTotal && counts.running > cd.limitTotal ? '#e0674d' : '#dce2ec', cd.limitTotal ? ` /枠 ${cd.limitTotal}` : ''),
       statBox('作業中', counts.working, '#4ec9b0'),
       statBox('指示待ち', counts.idle, '#569cd6'),
       statBox('確認待ち', counts.asking, counts.asking ? '#e05344' : '#8d96a8'),
