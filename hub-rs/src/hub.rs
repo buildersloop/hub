@@ -1694,12 +1694,13 @@ impl Hub {
     /// 課（人が画面で決めたもの）が関わるときは、その節も足す（社長：この事業の組織／課のメンバー：あなたの課）
     fn dept_block(&self, s: &Session) -> String {
         let unit = self.unit_of(s);
-        self.rules_text_with_unit(self.dept_of(s), &s.business_id, unit.as_ref())
+        self.rules_text_with_unit(self.dept_of(s), &s.business_id, unit.as_ref(), true)
     }
+    /// 最初の指示に入れる部門の決まり（自己紹介を渡せないとき）。課のメンバーの名前（AI が付けたもの）は省く（不変条件 12）
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
-        self.rules_text_with_unit(dept, business_id, None)
+        self.rules_text_with_unit(dept, business_id, None, false)
     }
-    fn rules_text_with_unit(&self, dept: &str, business_id: &str, unit: Option<&Unit>) -> String {
+    fn rules_text_with_unit(&self, dept: &str, business_id: &str, unit: Option<&Unit>, names: bool) -> String {
         let Some(d) = dept_def(dept) else { return String::new() };
         let bname = self.business_name(business_id);
         let where_s = if is_hq_dept(dept) {
@@ -1707,7 +1708,7 @@ impl Hub {
         } else {
             format!("事業「{}」（id={}）", if bname.is_empty() { business_id.to_string() } else { clean_label(&bname, 40) }, business_id)
         };
-        format!("\n\n【あなたの部門の決まり：{}（{}。Hub が渡しています）】\n{}", d.label, where_s, self.unit_rules(d, business_id, unit))
+        format!("\n\n【あなたの部門の決まり：{}（{}。Hub が渡しています）】\n{}", d.label, where_s, self.unit_rules_ex(d, business_id, unit, names))
     }
 
     pub fn identity_text(&self, s: &Session) -> String {
