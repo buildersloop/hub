@@ -78,10 +78,10 @@ fn main() {
     // データの置き場：版ごと（buildersloop-hub-v10）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
     let custom = std::env::var_os("BL_HUB_USERDATA").map(PathBuf::from);
     let data_dir = custom.clone().unwrap_or_else(|| app_data().join(data_dir_name()));
-    // 同じデータを、2 つの Hub が同時に使わない（版が違う Hub は、同時に動かせる）。前の版のデータのコピーより先に取る。
+    // 同じデータを、2 つの Hub が同時に使わない（データの置き場が違う Hub は、同時に動かせる。V10.1 など小さな修正の版は、前の版と同じ置き場）。前の版のデータのコピーより先に取る。
     let lock_key = format!("{:x}", fxhash(&data_dir.to_string_lossy().to_lowercase()));
     if !platform::single_instance(&lock_key) {
-        platform::message_box(&title, &format!("{title} は、すでに動いています。\n同じデータを使うため、同じ版は2つ同時には動かせません。\nタスクバーを確認するか、いったん閉じてから、開き直してください。"));
+        platform::message_box(&title, &format!("同じデータ（{}）を使う Hub（{HUB_VERSION}・{HUB_VERSION}.1 など）が、すでに動いています。\n同じデータを、2 つの Hub で同時には使えません。\nタスクバーを確認するか、動いている Hub を閉じてから、開き直してください。", data_dir_name()));
         return;
     }
     let hub_json = data_dir.join("hub.json");
@@ -288,8 +288,13 @@ mod tests {
         // 版の名前・データの置き場・MCP のポートは、組み立ての版（Cargo.toml）とそろえる（V10：buildersloop-hub-v10・17900）
         assert_eq!(HUB_VERSION, "V10");
         assert_eq!(format!("V{VER_N}"), HUB_VERSION);
-        assert_eq!(changelog::release_name(env!("CARGO_PKG_VERSION")), HUB_VERSION, "Cargo.toml の version と HUB_VERSION をそろえる");
+        // 同じ版の中の更新（V10.1 など）は、データの置き場とポートが同じなので、頭の番号だけをそろえる
+        let rel = changelog::release_name(env!("CARGO_PKG_VERSION"));
+        assert!(rel == HUB_VERSION || rel.starts_with(&format!("{HUB_VERSION}.")), "Cargo.toml の version の頭の番号と HUB_VERSION をそろえる：{rel}");
         assert_eq!(data_dir_name(), "buildersloop-hub-v10");
+        // exe のファイルのプロパティの版（tauri.conf.json）も、Cargo.toml とそろえる
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["version"].as_str(), Some(env!("CARGO_PKG_VERSION")), "tauri.conf.json と Cargo.toml の version をそろえる");
         let mut d = store::Data::default();
         store::apply_first_run(&mut d, VER_N, "V9");
         assert_eq!(d.settings.mcp_port, 17900);

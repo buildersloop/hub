@@ -11,6 +11,7 @@
    - V8（Electron）：`package.json` の `hubVersion` と `version` を上げる。Rust 版（V9 以降）：`hub-rs/src/main.rs` の `HUB_VERSION`・`VER_N` と、`hub-rs/Cargo.toml`・`hub-rs/tauri.conf.json` の `version` を上げる（`package.json` は V8 のまま変えない）。
    - `CHANGELOG.md` に、`## V9（9.0.0）— …` の節を作り、変更点と「入れ替えるとき」の注意を書く。節の中の `- **太字**` の項目（上から 3 つ）が、前の版から入れ替えた初回の、起動時のお知らせになる。節や太字の項目が無いと、単体試験が落ちる。
    - Rust 版（V9 以降）：作っているあいだは「## 次の版（まだ出していない）」に書き、`hub-rs/src/changelog.rs` の `UNRELEASED_BUILDS` に版の名前を入れる。出すときに、その節を「## V<n>（<n>.0.0）— …」に直し（頭に「大きな変更」の太字 3 つと「入れ替えるとき」）、`UNRELEASED_BUILDS` から外す。
+   - Rust 版の小さな修正の版（V10.1 など）：`HUB_VERSION`・`VER_N` は変えない（データの置き場とポートは前の版と同じ。同時には動かせない）。`hub-rs/Cargo.toml`・`hub-rs/tauri.conf.json` の `version` だけを `<n>.<m>.0` に上げ、節は「## V<n>.<m>（<n>.<m>.0）— …」。`hub-rs/src/changelog.rs` に、その版の起動時のお知らせの試験を足す。exe の名前は `buildersloop-hub-v<n>.exe` のまま、`V<n>.<m>` のフォルダに置く。
    - `npm test` と `npm run e2e` が通ること。
 4. **ビルド**：版ごとに、別のフォルダへ（起動中の exe は上書きできないため）。**Git Bash で**実行する（PowerShell・cmd からだと、`npx.cmd` を通るため、`|` と `^` が cmd に解釈されて壊れる）。
    ```
