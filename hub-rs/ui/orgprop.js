@@ -19,7 +19,8 @@ function opRefresh(id) {
   openCompany('all');
 }
 
-// 決裁箱の「組織の変更案」の中身：{ count（待ちの案の数）, nodes, error }。決まった案は、たたんで下に
+// 決裁箱の「組織の変更案」の中身：{ count（待ちの案の数）, nodes, error, keepOpen }。決まった案は、たたんで下に。
+// keepOpen：直前の反映・却下の結果（opLast）を出している案を開いている（すべて反映して 0 件になっても、節をたたまずに結果を見せる）
 async function orgPropInbox() {
   const r = await window.hub.invoke('org:proposals');
   if (!r.ok) return { count: null, nodes: [], error: r.error };
@@ -36,7 +37,8 @@ async function orgPropInbox() {
     if (done.some((p) => p.id === opOpen)) sec.open = true;
     nodes.push(sec);
   }
-  return { count: open.length, nodes };
+  const keepOpen = !!(opLast && opOpen && opLast.id === opOpen && list.some((p) => p.id === opOpen));
+  return { count: open.length, nodes, keepOpen };
 }
 
 // 一覧の 1 行（押すと、その下に中身を開く）

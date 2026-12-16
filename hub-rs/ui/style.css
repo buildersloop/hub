@@ -311,6 +311,8 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .ibdiff { margin-top:6px; }
 .ibdiffpre { white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; background:#141414; border:1px solid #333; border-radius:4px; padding:6px; max-height:360px; overflow:auto; font:11px Consolas,"Yu Gothic UI",monospace; margin:4px 0; }
 .ibdiffpre .dadd { background:#1f3a2c; color:#8fe3b0; } .ibdiffpre .ddel { background:#3a2020; color:#f0a0a0; } .ibdiffpre .dsame { color:#888; }
+/* 差分を出せない大きい案：案の全文（読むための文なので、薄くしない） */
+.ibdiffpre.ibfull .dsame { color:#d4d4d4; }
 /* 事業の設定（V10.1・#78：「🏛 経営」の「事業」のタブ） */
 .bizset .bizsel { width:auto; min-width:180px; max-width:100%; }
 .bizgrid { display:grid; grid-template-columns:150px minmax(0, 1fr); gap:6px 10px; align-items:center; margin:6px 0; }

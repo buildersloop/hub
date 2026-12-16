@@ -98,10 +98,19 @@ function sideBizPicker() {
   const live = S.businesses.filter((b) => !b.archived);
   const has = live.some((b) => b.id === S.current);
   const dot = bizDot(has ? bizOf(S.current).color : '#555');
-  // 選んだときは焦点を外さない（矢印キーで 1 つずつ選べるように）。一覧の描き直しは、焦点が外れたとき（renderSide が後回しにする）。印の色だけ、すぐ変える
+  // キーで選んだときは焦点を外さない（矢印キーで 1 つずつ選べるように。一覧の描き直しは、焦点が外れたとき〔renderSide が後回しにする〕）。
+  // マウスで選んだときは、焦点を外して、すぐ一覧を描き直す（状態の印などが止まって見えないように）。印の色は、どちらでもすぐ変える
+  let byPointer = false;
   const sel = el('select', { id: 'sideBiz', title: 'いまの事業：ブラウザの新しいタブとログイン領域・新規セッションの最初の事業に使います',
-    onchange: () => { const v = sel.value; if (!v) return; dot.style.background = bizOf(v).color || '#888'; setCurrentBiz(v); },
-    onblur: () => { if (sideRenderLater) renderSide(); } },
+    onpointerdown: () => { byPointer = true; },
+    onkeydown: () => { byPointer = false; },
+    onchange: () => {
+      const v = sel.value; if (!v) return;
+      dot.style.background = bizOf(v).color || '#888';
+      setCurrentBiz(v);
+      if (byPointer) { byPointer = false; sel.blur(); }
+    },
+    onblur: () => { byPointer = false; if (sideRenderLater) renderSide(); } },
   ...(has ? [] : [el('option', { value: '', textContent: '（事業を選ぶ）' })]),
   ...live.map((b) => el('option', { value: b.id, textContent: b.name })));
   sel.value = has ? S.current : '';
@@ -592,12 +601,13 @@ async function openChangelog(all = false) {
 
 // ---------------------------------------------------------------- モーダル
 function modal(content, wide = false) {
+  if (!bizSetLeaveOk()) return;   // 事業の設定の書きかけがあれば、置き換える前に確かめる
   const m = $('#modal');
   m.replaceChildren(el('div', { className: wide ? 'card wide' : 'card' }, content));
   m.classList.remove('hidden');
   window.hub.invoke('browser:visible', false);
 }
-function closeModal() { $('#modal').classList.add('hidden'); window.hub.invoke('browser:visible', true); setTimeout(sendBounds, 30); }
+function closeModal() { if (!bizSetLeaveOk()) return; $('#modal').classList.add('hidden'); window.hub.invoke('browser:visible', true); setTimeout(sendBounds, 30); }
 function openNewSession() {
   const b0 = bizOf(S.current);
   const biz = el('select', {}, ...S.businesses.filter((b) => !b.archived).map((b) => el('option', { value: b.id, textContent: b.name, selected: b.id === S.current })));
@@ -680,20 +690,7 @@ function openOrgRules() {
 }
 
 // ---------------------------------------------------------------- 事業の管理（事業・フォルダ・CLAUDE.md）
-function lineDiff(a, b) {   // 行単位の差分（LCS）。戻り値：[{t:' '|'+'|'-', s}]
-  const A = a.split('\n'), B = b.split('\n');
-  if (A.length * B.length > 4_000_000) return [{ t: ' ', s: '（差分が大きすぎるため、全文を比較してください）' }];
-  const dp = Array.from({ length: A.length + 1 }, () => new Uint16Array(B.length + 1));
-  for (let i = A.length - 1; i >= 0; i--) for (let j = B.length - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-  const out = [];
-  let i = 0, j = 0;
-  while (i < A.length && j < B.length) {
-    if (A[i] === B[j]) { out.push({ t: ' ', s: A[i] }); i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: '-', s: A[i++] }); else out.push({ t: '+', s: B[j++] });
-  }
-  while (i < A.length) out.push({ t: '-', s: A[i++] });
-  while (j < B.length) out.push({ t: '+', s: B[j++] });
-  return out;
-}
+// 行単位の差分 lineDiff は linediff.js（決裁箱と単体試験が使う）
 const fmtTime = (t) => new Date(t).toLocaleString('ja-JP', { hour12: false });
 
 async function openBizEditorNew() {
@@ -714,6 +711,15 @@ async function openBizEditorNew() {
 // AI が出した CLAUDE.md の変更案は、決裁箱（inbox.js）で、差分を見て反映・却下する（不変条件 2）。
 let bizSetId = '';          // 事業の設定で選んでいる事業（開き直しても、そのまま）
 const bizSetDir = {};       // 事業ごとに、CLAUDE.md で選んでいる場所
+// 事業の設定の書きかけ（保存していない名前・作業フォルダ・色・メモ・CLAUDE.md）。経営の画面の描き直し（決裁箱の操作・タブ・「更新」・事業のボタン・
+// 「＋ 事業を追加」・閉じる）の前に確かめる。いま出している事業の設定に書きかけがあるかを返す関数（出していなければ null）
+let bizSetDirty = null;
+function bizSetLeaveOk() {
+  if (!bizSetDirty || !bizSetDirty()) return true;
+  if (!confirm('事業の設定に、保存していない書きかけ（名前・作業フォルダ・色・メモ・CLAUDE.md のどれか）があります。画面を描き直すと、消えます。よいですか？\n（「キャンセル」なら、いまの画面のまま残します）')) return false;
+  bizSetDirty = null;
+  return true;
+}
 // 左の一覧の「🗂 事業の設定」・事業を追加したあと：「🏛 経営」の「事業」のタブの、事業の設定を開く（全社の事業が無くても開ける）
 function openBizManager(bid) {
   if (bid) bizSetId = bid;
@@ -741,21 +747,31 @@ async function bizSetBody(draw) {
   const cur = all.find((b) => b.id === (bizSetId || S.current)) || all[0];
   bizSetId = cur.id;
   let mdDirty = () => false;   // CLAUDE.md の書きかけ（保存していない変更）があるか（下で決める）
-  const leave = () => !mdDirty() || confirm('CLAUDE.md の書きかけ（保存していない変更）は、消えます。よいですか？');
-  const sel = el('select', { className: 'bizsel' }, ...all.map((b) => el('option', { value: b.id, textContent: b.name + (b.archived ? '（片付け済み）' : ''), selected: b.id === cur.id })));
-  sel.onchange = () => { if (!leave()) { sel.value = cur.id; return; } bizSetId = sel.value; draw(); };
   const name = el('input', { value: cur.name }), cwd = el('input', { value: cur.cwd }), color = el('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(cur.color) ? cur.color : '#9cdcfe' });
   const note = el('textarea', { value: cur.note || '' });
+  const color0 = color.value;
+  const fieldsDirty = () => name.value !== cur.name || cwd.value !== cur.cwd || color.value !== color0 || note.value !== (cur.note || '');
+  // この欄の中の操作で描き直す前に確かめる（md：CLAUDE.md の書きかけだけ見る。保存する欄の値は消えないとき）。確かめたら、外の確かめはもうしない
+  const leave = (mdOnly) => {
+    const md = mdDirty(), f = !mdOnly && fieldsDirty();
+    if (!md && !f) return true;
+    if (!confirm(`${[f ? '名前・作業フォルダ・色・メモ' : '', md ? 'CLAUDE.md' : ''].filter(Boolean).join('と、')}の書きかけ（保存していない変更）は、消えます。よいですか？`)) return false;
+    bizSetDirty = null;
+    return true;
+  };
+  const sel = el('select', { className: 'bizsel' }, ...all.map((b) => el('option', { value: b.id, textContent: b.name + (b.archived ? '（片付け済み）' : ''), selected: b.id === cur.id })));
+  sel.onchange = () => { if (!leave()) { sel.value = cur.id; return; } bizSetId = sel.value; draw(); };
   // 保存したら、上の表・事業のボタンと、下の欄（作業フォルダ・登録フォルダ・CLAUDE.md の読み込み先）を、保存した値で描き直す。
   // 作業フォルダが変わったら、CLAUDE.md を新しい場所で読み直す（読み終えるまで「CLAUDE.md を保存」は押せない）
   const save = el('button', { className: 'on', textContent: '保存' });
   save.onclick = async () => {
-    if (!leave()) return;
+    if (!leave(true)) return;
     const moved = cwd.value.trim() !== cur.cwd;
     save.disabled = true;
     const r = await window.hub.invoke('business:upsert', { id: cur.id, name: name.value, cwd: cwd.value, color: color.value, note: note.value });
     save.disabled = false;
     if (!r.ok) return toast(r.error);
+    bizSetDirty = null;   // 欄の値は保存した（CLAUDE.md の書きかけは、上で確かめた）
     await reloadState();
     toast(moved ? '保存しました（作業フォルダが変わったので、登録フォルダと CLAUDE.md を、新しい場所で読み直します）' : '保存しました');
     if (moved) delete bizSetDir[cur.id];
@@ -767,6 +783,7 @@ async function bizSetBody(draw) {
     if (!leave()) return;
     const r = await window.hub.invoke('business:archive', cur.id, !cur.archived);
     if (!r.ok) return toast(r.error);
+    bizSetDirty = null;
     await reloadState();
     coFocus = 'bizset';
     openCompany('all');
@@ -774,7 +791,7 @@ async function bizSetBody(draw) {
 
   // 登録フォルダ
   const dirs = cur.dirs || [{ label: '作業フォルダ', path: cur.cwd }];
-  const redraw = async () => { await reloadState(); draw(); };
+  const redraw = async () => { bizSetDirty = null; await reloadState(); draw(); };
   const dirRows = dirs.map((d, i) => el('div', { className: 'bizdir' },
     el('span', { className: 'bizdirl', textContent: d.label, title: d.label }), el('code', { className: 'bizdirp', textContent: d.path }),
     el('button', { textContent: '開く', onclick: () => api('business:dirOpen', cur.id, i) }),
@@ -793,6 +810,7 @@ async function bizSetBody(draw) {
   const status = el('div', { className: 'codim bizmdst' });
   let loaded = null;   // 読み込んだ中身（書きかけの判定）
   mdDirty = () => loaded !== null && ta.value !== loaded;
+  bizSetDirty = () => ta.isConnected && (fieldsDirty() || mdDirty());
   const saveMd = el('button', { className: 'on', textContent: 'CLAUDE.md を保存（バックアップつき）', disabled: true });
   const tmpl = el('button', { textContent: '雛形を入れる', disabled: true });
   let lastDir = dirSel.value;
@@ -808,7 +826,7 @@ async function bizSetBody(draw) {
     status.textContent = r.value.exists ? `読み込みました：${r.value.file}` : `まだありません：${r.value.file}（雛形を入れて、保存すると作られます）`;
     saveMd.disabled = false; tmpl.disabled = false;
   };
-  dirSel.onchange = () => { if (!leave()) { dirSel.value = lastDir; return; } lastDir = dirSel.value; bizSetDir[cur.id] = dirSel.value; load(); };
+  dirSel.onchange = () => { if (!leave(true)) { dirSel.value = lastDir; return; } lastDir = dirSel.value; bizSetDir[cur.id] = dirSel.value; load(); };
   saveMd.onclick = async () => {
     if (!confirm('CLAUDE.md を、この内容で書き込みます。以後、その場所で起動する Claude Code が、これを読みます。よいですか？（元の内容は、バックアップに残ります）')) return;
     saveMd.disabled = true;
@@ -816,6 +834,9 @@ async function bizSetBody(draw) {
     if (!r.ok) { saveMd.disabled = false; return toast(r.error); }
     toast(r.value.backup ? '保存しました（バックアップ済み）' : '作成しました');
     bizSetDir[cur.id] = dirSel.value;
+    // 上の欄（名前など）に書きかけがあれば、描き直さずに、読み込んだ中身だけを保存した値にする（書きかけを消さない）
+    if (fieldsDirty()) { loaded = ta.value; status.textContent = `保存しました：${r.value.file || ''}`; saveMd.disabled = false; return; }
+    bizSetDirty = null;
     draw();
   };
   tmpl.onclick = async () => { const r = await window.hub.invoke('business:claudeTemplate', cur.id); if (r.ok) { ta.value = r.value; toast('雛形を入れました（保存するまで、書き込まれません）'); } else toast(r.error); };
@@ -1203,6 +1224,7 @@ function installBtn(b) {
     } });
 }
 async function openCompany(scope = coScope) {
+  if (!bizSetLeaveOk()) return;   // 事業の設定の書きかけがあれば、描き直す前に確かめる
   const r = await window.hub.invoke('company:overview');
   if (!r.ok) return toast(r.error);
   const ov = r.value;
@@ -1264,6 +1286,7 @@ async function coAll(ov) {
   });
   let drawSeq = 0;   // 描き直しの番号（読み込みのあいだに、別のタブ・同じタブの描き直しが来たら、古い結果は捨てる）
   const show = async (k) => {
+    if (!bizSetLeaveOk()) return;   // 事業のタブの、事業の設定の書きかけ
     const my = ++drawSeq;
     coTab = k;
     tabs.forEach((b) => b.classList.toggle('on', b.dataset.tab === k));

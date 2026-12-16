@@ -1405,6 +1405,41 @@ check('状態の取得：起動の環境・cmd の絶対パス・起動するフ
 });
 // ---- 時間を使う試験（タイマーを待つ）
 const checkAsync = async (name, fn) => { try { await fn(); pass++; console.log('PASS ' + name); } catch (e) { fail++; console.log('FAIL ' + name + '  [' + e.message + ']'); } };
+// 決裁箱（#78 の見直し）：CLAUDE.md の変更案の差分。大きすぎて差分を出せないとき、「差分を見た」ことにして中身を見ずに反映させない
+check('CLAUDE.md の差分：前後の同じ行を除いてから比べる（大きいファイルの小さな編集も差分で出す）', () => {
+  const { lineDiff } = require('../hub-rs/ui/linediff.js');
+  const base = Array.from({ length: 3000 }, (_, i) => `行 ${i}`);
+  const edited = base.slice(); edited[1500] = '直した行';
+  const d = lineDiff(base.join('\n'), edited.join('\n'));
+  assert.ok(d, '差分を出せる');
+  assert.deepStrictEqual(d.filter((l) => l.t !== ' '), [{ t: '-', s: '行 1500' }, { t: '+', s: '直した行' }]);
+  assert.strictEqual(d.length, 3001);
+  // 1,000 行のあとに 3,001 行を足す（前の同じ行を除くと、足す行だけ）
+  const more = base.slice(0, 1000).concat(Array.from({ length: 3001 }, (_, i) => `新しい ${i}`));
+  const d2 = lineDiff(base.slice(0, 1000).join('\n'), more.join('\n'));
+  assert.ok(d2 && d2.filter((l) => l.t === '+').length === 3001 && !d2.some((l) => l.t === '-'));
+  // ふつうの小さな差分
+  assert.deepStrictEqual(lineDiff('a\nb\nc', 'a\nx\nc'), [{ t: ' ', s: 'a' }, { t: '-', s: 'b' }, { t: '+', s: 'x' }, { t: ' ', s: 'c' }]);
+  assert.deepStrictEqual(lineDiff('', '# 新しい'), [{ t: '-', s: '' }, { t: '+', s: '# 新しい' }]);
+});
+check('CLAUDE.md の差分：それでも大きすぎるときは null（画面は、差分の代わりに案の全文を出し、全文を出すまで反映を押せない）', () => {
+  const { lineDiff, LINE_DIFF_MAX } = require('../hub-rs/ui/linediff.js');
+  const cur = Array.from({ length: 1000 }, (_, i) => `いま ${i}`).join('\n');
+  const prop = Array.from({ length: 4001 }, (_, i) => `案 ${i}`).join('\n');
+  assert.ok(1000 * 4001 > LINE_DIFF_MAX);
+  assert.strictEqual(lineDiff(cur, prop), null, '「足す 0・消す 0」の 1 行を返さない');
+  // 画面：差分が null なら全文を出し、反映のボタンは、出したあとにだけ押せるようにする
+  const ib = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8');
+  assert.ok(/差分を出せません（全文を表示）/.test(ib) && /cur\.contentShown/.test(ib), '全文を出す');
+  assert.ok(/textContent: '反映する…', disabled: true/.test(ib), '反映は、はじめは押せない');
+  // V8（Electron）の事業の管理の画面も、同じ差分（同じ関数）を使う
+  const lib = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'linediff.js'), 'utf8').replace(/\r\n/g, '\n');
+  const fn = lib.slice(lib.indexOf('const LINE_DIFF_MAX'), lib.indexOf('if (typeof module')).trim();
+  const v8 = fs.readFileSync(path.join(__dirname, '..', 'src', 'renderer', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.ok(fn.length > 200 && v8.includes(fn), 'src/renderer/renderer.js の lineDiff が、hub-rs/ui/linediff.js と同じ');
+  assert.ok(/textContent: '反映する', disabled: true/.test(v8) && /差分を出せません（全文を表示）/.test(v8), 'V8 の画面も、差分を見るまで反映を押せず、大きいときは全文');
+});
+
 (async () => {
   await checkAsync('最初の指示・預かった送信：確認の画面が出ているあいだは渡さない（承認の代わりにしない）', async () => {
     const { hub, ptys } = mkHub();

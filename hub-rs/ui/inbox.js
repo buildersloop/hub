@@ -9,13 +9,14 @@ const IB_KINDS = [
   ['claudemd', 'CLAUDE.md の変更案', 'AI が出した、CLAUDE.md（その場所で起動した Claude Code が最初に読む指示書）の書き換えの案です。差分を見てから、反映か却下を選びます。'],
   ['asks', '会議の「持ち主が決めること」', '経営会議で、社長があなたに聞いたことです。印（対応した・見送る）は、社長に知らせるだけで、承認ではありません。'],
 ];
-const ibUser = {};   // 種類ごとに、人が開いた（true）・たたんだ（false）。開き直しても、そのまま。件数が 0 の種類は、いつもたたむ
+const ibUser = {};   // 種類ごとに、人が開いた（true）・たたんだ（false）。開き直しても、そのまま。件数が 0 の種類は、人が開いたとき・直前の操作の結果を見せるときだけ開く
 const ibSeen = {};   // CLAUDE.md の変更案ごとに、差分を出したか（差分を見るまでは、反映を押せない）
 
 // 決裁箱の 1 つの種類（たためる節。見出しに件数）
-function ibSection(k, label, help, count, kids, warnCount) {
+function ibSection(k, label, help, count, kids, warnCount, keepOpen) {
   const any = (count || 0) + (warnCount || 0) > 0;   // 記録の無い [x]（⚠）だけでも開く
-  const open = any && ibUser[k] !== false;
+  // 0 件でも開く：人が開いた（ibUser が true）・直前の操作の結果を見せる（keepOpen。組織の変更案をすべて反映したあと など）
+  const open = ibUser[k] === true || ((any || keepOpen) && ibUser[k] !== false);
   const sum = el('summary', {}, el('span', { className: 'ibname', textContent: label }),
     el('span', { className: 'ibn' + (count ? '' : ' zero'), textContent: count === null ? '?' : `${count} 件` }),
     ...(warnCount ? [el('span', { className: 'ibwarn', textContent: `⚠ ${warnCount}` })] : []));
@@ -50,7 +51,7 @@ async function coInbox(ov) {
   // 2. 計画の承認待ち（全事業）
   secs.plans = pl.ok ? { count: pl.value.length, kids: pl.value.length ? pl.value.map((p) => planBox(p, true)) : [ibNone()] } : { count: null, kids: [ibErr('計画の承認待ち', pl.error)] };
   // 3. 組織の変更案（orgprop.js）
-  secs.orgprop = op.error ? { count: null, kids: [ibErr('組織の変更案', op.error)] } : { count: op.count, kids: op.nodes.length ? op.nodes : [ibNone()] };
+  secs.orgprop = op.error ? { count: null, kids: [ibErr('組織の変更案', op.error)] } : { count: op.count, kids: op.nodes.length ? op.nodes : [ibNone()], keepOpen: !!op.keepOpen };
   // 4. CLAUDE.md の変更案（全事業）
   secs.claudemd = cl.ok ? { count: cl.value.length, kids: cl.value.length ? cl.value.map((p) => claudePendRow(p)) : [ibNone()] } : { count: null, kids: [ibErr('CLAUDE.md の変更案', cl.error)] };
   // 5. 会議の「持ち主が決めること」（印の無いもの。経営会議のタブと同じ行・同じ IPC）
@@ -69,7 +70,9 @@ async function coInbox(ov) {
   box.dataset.co = 'inbox';
   box.append(el('div', { className: 'corow' }, el('b', { textContent: total ? `📥 決裁箱：あなたが決めること ${total} 件` : '📥 決裁箱：いま、あなたが決めることはありません' }),
     el('span', { className: 'codim', textContent: '承認・反映・却下・印は、あなただけが押せます（AI からはできません）。' })),
-    ...IB_KINDS.map(([k, label, help]) => ibSection(k, label, help, secs[k].count, secs[k].kids, secs[k].warn)));
+    ...IB_KINDS.map(([k, label, help]) => ibSection(k, label, help, secs[k].count, secs[k].kids, secs[k].warn, secs[k].keepOpen)));
+  // 「🏛 経営」のボタンの数も、いま読んだ数にそろえる（経営の画面を開くと、Hub は上の数の覚えを捨てる）
+  refreshCompanyBadge();
   return box;
 }
 // 決裁箱の中で操作したあと：同じ種類の節を見せて、経営の画面を開き直す
@@ -79,39 +82,54 @@ function ibRefresh(k) {
   openCompany('all');
 }
 
-// CLAUDE.md の変更案の 1 件：差分を見る → 反映する（差分を見るまでは押せない）・却下
+// CLAUDE.md の変更案の 1 件：差分を見る → 反映する（差分〔出せないときは案の全文〕を出しているあいだだけ押せる）・却下
 function claudePendRow(p) {
   const seen = ibSeen[p.id];
-  const box = el('div', { className: 'cobox ibmd' + (p.invisible ? ' warn' : '') });
+  const box = el('div', { className: 'cobox ibmd' + (p.invisible || p.fileInvisible ? ' warn' : '') });
+  box.dataset.pend = p.id;
   const diffBox = el('div', { className: 'ibdiff hidden' });
   const show = el('button', { textContent: seen ? '差分を閉じる' : '差分を見る' });
-  const ok = el('button', { className: 'on', textContent: '反映する…', disabled: true, title: '差分を見てから押せます' });
+  const ok = el('button', { className: 'on', textContent: '反映する…', disabled: true, title: '差分（出せないときは案の全文）を出しているあいだだけ押せます' });
   let cur = null;   // 読んだ差分（反映の確かめに使う）
   const load = async () => {
     show.disabled = true;
+    ok.disabled = true;
     const r = await window.hub.invoke('business:pendingGet', p.id);
     show.disabled = false;
     if (!r.ok) { toast(r.error); return; }
     cur = r.value;
     const lines = lineDiff(cur.currentShown, cur.contentShown);
-    const add = lines.filter((l) => l.t === '+').length, del = lines.filter((l) => l.t === '-').length;
-    diffBox.replaceChildren(
-      el('div', { className: 'codim', textContent: `${cur.current ? '' : '（いまは、ファイルがありません。反映すると作ります）　'}足す行 ${add}・消す行 ${del}　緑が足す行、赤が消す行です。` }),
-      ...(cur.invisible ? [markNote('この案の中身')] : []),
-      el('pre', { className: 'ibdiffpre' }, ...lines.map((l) => el('div', { className: l.t === '+' ? 'dadd' : l.t === '-' ? 'ddel' : 'dsame', textContent: `${l.t} ${l.s}` }))));
+    const head = cur.current ? '' : '（いまは、ファイルがありません。反映すると作ります）　';
+    const where = cur.fileInvisible ? [markNote('ファイルの場所')] : [];
+    if (lines) {
+      const add = lines.filter((l) => l.t === '+').length, del = lines.filter((l) => l.t === '-').length;
+      diffBox.replaceChildren(
+        el('div', { className: 'codim ibcount', textContent: `${head}足す行 ${add}・消す行 ${del}　緑が足す行、赤が消す行です。` }),
+        ...where, ...(cur.invisible ? [markNote('この案の中身')] : []),
+        el('pre', { className: 'ibdiffpre' }, ...lines.map((l) => el('div', { className: l.t === '+' ? 'dadd' : l.t === '-' ? 'ddel' : 'dsame', textContent: `${l.t} ${l.s}` }))));
+    } else {
+      // 差分を出せないほど大きい：差分の代わりに、案の全文（反映すると、このとおりになる）を出す。全文を出すまでは、反映を押せない
+      const n = (t) => String(t || '').split('\n').length;
+      diffBox.replaceChildren(
+        el('div', { className: 'cobox warn ibcount', textContent: `差分を出せません（全文を表示）　${head}行が多いため、差分を出せません。下は、案の全文（${n(cur.contentShown)} 行。反映すると、ファイルはこのとおりになります）です。いまのファイルは ${cur.current ? n(cur.currentShown) + ' 行' : 'ありません'}。` }),
+        ...where, ...(cur.invisible ? [markNote('この案の中身')] : []),
+        el('pre', { className: 'ibdiffpre ibfull' }, ...String(cur.contentShown || '').split('\n').map((s) => el('div', { className: 'dsame', textContent: s }))));
+    }
     diffBox.classList.remove('hidden');
     ibSeen[p.id] = true;
     ok.disabled = false;
     show.textContent = '差分を閉じる';
   };
   show.onclick = () => {
-    if (!diffBox.classList.contains('hidden')) { diffBox.classList.add('hidden'); show.textContent = '差分を見る'; ibSeen[p.id] = false; return; }
+    // 閉じたら、反映も押せなくする（見ているあいだだけ押せる）
+    if (!diffBox.classList.contains('hidden')) { diffBox.classList.add('hidden'); show.textContent = '差分を見る'; ibSeen[p.id] = false; ok.disabled = true; return; }
     load();
   };
   ok.onclick = async () => {
-    if (!cur) return toast('先に、差分を見てください');
-    const warn = cur.invisible ? `\n\n⚠ この案には、見えない文字（${INV_MARK} の所）があります。見た目と中身が違うおそれがあります。` : '';
-    if (!confirm(`この変更案を、CLAUDE.md に書き込みます（${p.businessName}）。\n${p.file || ''}\n\n以後、その場所で起動する Claude Code が、これを読みます。元の内容は、バックアップに残ります。差分を確かめましたか？${warn}`)) return;
+    if (!cur || diffBox.classList.contains('hidden')) return toast('先に、差分を見てください');
+    const warn = (cur.invisible ? `\n\n⚠ この案には、見えない文字（${INV_MARK} の所）があります。見た目と中身が違うおそれがあります。` : '')
+      + (cur.fileInvisible ? `\n\n⚠ ファイルの場所に、見えない文字（${INV_MARK} の所）があります。思っている場所と違うおそれがあります。` : '');
+    if (!confirm(`この変更案を、CLAUDE.md に書き込みます（${p.businessName}）。\n${cur.fileShown || p.file || ''}\n\n以後、その場所で起動する Claude Code が、これを読みます。元の内容は、バックアップに残ります。差分を確かめましたか？${warn}`)) return;
     ok.disabled = true;
     const r = await window.hub.invoke('business:pendingApply', p.id);
     if (!r.ok) { ok.disabled = false; return toast(r.error); }
@@ -134,6 +152,7 @@ function claudePendRow(p) {
     el('div', { className: 'codim ibpath', textContent: p.file || '', title: p.file || '' }),
     el('div', { className: 'ibreason', textContent: '理由：' + (p.reason || '（なし）') }),
     ...(p.invisible ? [el('div', { className: 'costop', textContent: `⚠ この案には、見えない文字（幅のない文字・文字の向きの制御）があります。差分では ${INV_MARK} で見せます。見た目と中身が違うおそれがあります。` })] : []),
+    ...(p.fileInvisible ? [markNote('ファイルの場所')] : []),
     ...(hasMark(p.reason) ? [markNote('理由')] : []),
     diffBox);
   if (seen) load();
