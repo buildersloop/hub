@@ -321,18 +321,27 @@ function openOrgRules() {
 }
 
 // ---------------------------------------------------------------- 事業の管理（事業・フォルダ・CLAUDE.md）
-function lineDiff(a, b) {   // 行単位の差分（LCS）。戻り値：[{t:' '|'+'|'-', s}]
-  const A = a.split('\n'), B = b.split('\n');
-  if (A.length * B.length > 4_000_000) return [{ t: ' ', s: '（差分が大きすぎるため、全文を比較してください）' }];
-  const dp = Array.from({ length: A.length + 1 }, () => new Uint16Array(B.length + 1));
-  for (let i = A.length - 1; i >= 0; i--) for (let j = B.length - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-  const out = [];
+// 行単位の差分（hub-rs/ui/linediff.js と同じもの。単体試験が、同じかを確かめる）。大きすぎるときは null（全文を出す）
+const LINE_DIFF_MAX = 4_000_000;
+function lineDiff(a, b) {
+  const A = String(a ?? '').split('\n'), B = String(b ?? '').split('\n');
+  let s = 0;
+  while (s < A.length && s < B.length && A[s] === B[s]) s++;
+  let ea = A.length, eb = B.length;
+  while (ea > s && eb > s && A[ea - 1] === B[eb - 1]) { ea--; eb--; }
+  const X = A.slice(s, ea), Y = B.slice(s, eb);
+  if (X.length * Y.length > LINE_DIFF_MAX) return null;
+  // dp[i][j]：X[i..] と Y[j..] の共通の行の数（積が上の値までなので、短いほうは 2,000 行まで。Uint16 で足りる）
+  const dp = Array.from({ length: X.length + 1 }, () => new Uint16Array(Y.length + 1));
+  for (let i = X.length - 1; i >= 0; i--) for (let j = Y.length - 1; j >= 0; j--) dp[i][j] = X[i] === Y[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const out = A.slice(0, s).map((x) => ({ t: ' ', s: x }));
   let i = 0, j = 0;
-  while (i < A.length && j < B.length) {
-    if (A[i] === B[j]) { out.push({ t: ' ', s: A[i] }); i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: '-', s: A[i++] }); else out.push({ t: '+', s: B[j++] });
+  while (i < X.length && j < Y.length) {
+    if (X[i] === Y[j]) { out.push({ t: ' ', s: X[i] }); i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: '-', s: X[i++] }); else out.push({ t: '+', s: Y[j++] });
   }
-  while (i < A.length) out.push({ t: '-', s: A[i++] });
-  while (j < B.length) out.push({ t: '+', s: B[j++] });
+  while (i < X.length) out.push({ t: '-', s: X[i++] });
+  while (j < Y.length) out.push({ t: '+', s: Y[j++] });
+  for (const x of A.slice(ea)) out.push({ t: ' ', s: x });
   return out;
 }
 const fmtTime = (t) => new Date(t).toLocaleString('ja-JP', { hour12: false });
@@ -400,11 +409,15 @@ async function openBizManager(bid) {
     const box = el('div', { style: 'border:1px solid #dcdcaa;border-radius:6px;padding:8px;margin:6px 0;background:#2b2a1e' });
     const head = el('div', { style: 'font-size:12px' }, `🤖 ${p.by === 'agent' ? 'エージェント' : p.by} の変更案　${fmtTime(p.at)}　`, el('span', { style: 'color:#8a8a8a', textContent: p.reason || '（理由なし）' }));
     const diffBox = el('pre', { style: 'max-height:220px;overflow:auto;background:#141414;padding:6px;font-size:11px;margin:6px 0;white-space:pre-wrap' });
+    // 反映は、差分（大きすぎて出せないときは、案の全文）を出してから押せる
     const show = el('button', { textContent: '差分を見る', onclick: async () => {
       const r = await window.hub.invoke('business:pendingGet', p.id); if (!r.ok) return toast(r.error);
-      diffBox.replaceChildren(...lineDiff(r.value.current, r.value.content).map((l) => el('div', { style: l.t === '+' ? 'background:#1f3a2c;color:#8fe3b0' : l.t === '-' ? 'background:#3a2020;color:#f0a0a0' : 'color:#888', textContent: `${l.t} ${l.s}` })));
-      diffBox.title = r.value.file; } });
-    const ok = el('button', { className: 'on', textContent: '反映する', onclick: async () => {
+      const lines = lineDiff(r.value.current, r.value.content);
+      if (lines) diffBox.replaceChildren(...lines.map((l) => el('div', { style: l.t === '+' ? 'background:#1f3a2c;color:#8fe3b0' : l.t === '-' ? 'background:#3a2020;color:#f0a0a0' : 'color:#888', textContent: `${l.t} ${l.s}` })));
+      else diffBox.replaceChildren(el('div', { style: 'color:#dcdcaa', textContent: '差分を出せません（全文を表示）：行が多いため、差分を出せません。下は、案の全文です（反映すると、ファイルはこのとおりになります）。' }),
+        ...String(r.value.content || '').split('\n').map((s) => el('div', { textContent: s })));
+      diffBox.title = r.value.file; ok.disabled = false; } });
+    const ok = el('button', { className: 'on', textContent: '反映する', disabled: true, title: '差分を見てから押せます', onclick: async () => {
       if (!confirm('この変更案を、CLAUDE.md に書き込みます。差分を確認しましたか？（元の内容は、バックアップに残ります）')) return;
       const r = await window.hub.invoke('business:pendingApply', p.id); if (!r.ok) return toast(r.error); toast('反映しました'); openBizManager(cur.id); } });
     const no = el('button', { textContent: '却下', onclick: async () => { await api('business:pendingReject', p.id); openBizManager(cur.id); } });

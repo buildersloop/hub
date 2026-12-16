@@ -34,7 +34,8 @@ function apply(ov) {
   if (ov.businesses) S.businesses = ov.businesses;
   if (ov.sessions) S.sessions = ov.sessions;
   if (ov.profiles) S.profiles = ov.profiles;
-  if (ov.claudePending !== undefined) S.claudePending = ov.claudePending;
+  // CLAUDE.md の変更案の数が変わったら、経営の印（決裁箱の数）も取り直す（15 秒ごとを待たない）
+  if (ov.claudePending !== undefined && ov.claudePending !== S.claudePending) { const first = S.claudePending === undefined; S.claudePending = ov.claudePending; if (!first) setTimeout(refreshCompanyBadge, 0); }
   if (ov.ui) S.ui = ov.ui;
   if (S.ui.view === 'grid' || S.ui.view === 'tabs') rememberPrevView(S.ui.view);
   if (ov.settings) S.settings = ov.settings;
@@ -74,7 +75,7 @@ function renderSide() {
     el('button', { className: 'newbtn', textContent: '＋ 新規セッション', onclick: () => openNewSession() }),
     el('div', { className: 'row', style: 'display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px' },
       el('button', { textContent: '＋ 事業', title: '事業を追加', onclick: openBizEditorNew }),
-      el('button', { textContent: '🗂 事業の管理' + (S.claudePending ? `（変更案 ${S.claudePending}）` : ''), title: '事業・フォルダ・CLAUDE.md の管理', style: S.claudePending ? 'border-color:#dcdcaa;color:#dcdcaa' : '', onclick: () => openBizManager() }),
+      el('button', { textContent: '🗂 事業の設定', title: '事業の名前・作業フォルダ・色・メモ・登録フォルダ・CLAUDE.md（「🏛 経営」の「事業」のタブを開きます）。AI からの CLAUDE.md の変更案は、「🏛 経営」の決裁箱にあります', onclick: () => openBizManager(S.current) }),
       el('button', { textContent: '⚙ セットアップ担当', title: '初期設定（事業・プリセット・リンク・初期ターミナルの構成）を、対話で行う Claude Code を起動', onclick: () => api('session:setupAgent') }),
       el('button', { textContent: '📜 組織のルール', title: '全セッションに渡す、あなたの組織のルール（例：使うアカウント）', style: (S.settings.orgRules || '') ? '' : 'border-color:#dcdcaa;color:#dcdcaa', onclick: openOrgRules }),
       ...(S.profiles || []).map((p) => el('button', { className: 'preset', textContent: `▶ ${p.by === 'agent' ? '🤖 ' : ''}${p.name}`, title: (p.description ? p.description + '\n' : '') + p.sessions.map((s) => `・${s.name}（${bizOf(s.business).name}）`).join('\n'),
@@ -96,13 +97,24 @@ function setCurrentBiz(id) {
 function sideBizPicker() {
   const live = S.businesses.filter((b) => !b.archived);
   const has = live.some((b) => b.id === S.current);
+  const dot = bizDot(has ? bizOf(S.current).color : '#555');
+  // キーで選んだときは焦点を外さない（矢印キーで 1 つずつ選べるように。一覧の描き直しは、焦点が外れたとき〔renderSide が後回しにする〕）。
+  // マウスで選んだときは、焦点を外して、すぐ一覧を描き直す（状態の印などが止まって見えないように）。印の色は、どちらでもすぐ変える
+  let byPointer = false;
   const sel = el('select', { id: 'sideBiz', title: 'いまの事業：ブラウザの新しいタブとログイン領域・新規セッションの最初の事業に使います',
-    onchange: () => { const v = sel.value; sel.blur(); setCurrentBiz(v); },
-    onblur: () => { if (sideRenderLater) renderSide(); } },
+    onpointerdown: () => { byPointer = true; },
+    onkeydown: () => { byPointer = false; },
+    onchange: () => {
+      const v = sel.value; if (!v) return;
+      dot.style.background = bizOf(v).color || '#888';
+      setCurrentBiz(v);
+      if (byPointer) { byPointer = false; sel.blur(); }
+    },
+    onblur: () => { byPointer = false; if (sideRenderLater) renderSide(); } },
   ...(has ? [] : [el('option', { value: '', textContent: '（事業を選ぶ）' })]),
   ...live.map((b) => el('option', { value: b.id, textContent: b.name })));
   sel.value = has ? S.current : '';
-  return el('div', { className: 'sidebiz' }, el('span', { className: 'sidebiz-l', textContent: 'いまの事業' }), bizDot(has ? bizOf(S.current).color : '#555'), sel);
+  return el('div', { className: 'sidebiz' }, el('span', { className: 'sidebiz-l', textContent: 'いまの事業' }), dot, sel);
 }
 // 事業ごとの並び（いままでのまま）
 function bizSide() {
@@ -211,9 +223,11 @@ function orgSide() {
       members: (u.members || []).filter((m) => m.orgRole === 'member').map((m) => rowOf(m, { lv: 2 })).filter(Boolean) }));
     return { k, h, head: rowOf(h.head, { tag: '部門長' }), units };
   });
-  // 部門を決めていない課（🏛 経営の組織図と同じ群）：課長は付けられないので、中の人は全員「部門のみ」。課の下に、札を付けて出す
+  // 部門を決めていない課（🏛 経営の組織図と同じ群。部門の値が読めない課も、ここ）：課長は付けられない。上の欄に出した人（社長・秘書・部門長など）は飛ばし、
+  // 札は Hub が割り出した役から付ける（部門のみ・前の版の社長。役の無い人は札なし）
+  const LOOSE_TAG = { dept: '部門のみ', oldLead: '前の社長' };
   const loose = (C.units || []).filter((u) => !SIDE_DEPTS.includes(u.dept)).map((u) => ({ u,
-    members: (u.members || []).map((m) => rowOf(m, { lv: 2, tag: m.orgRole === 'member' ? '' : m.orgRole === 'chief' ? '課長' : '部門のみ' })).filter(Boolean) }));
+    members: (u.members || []).filter((m) => !placed.has(m.id)).map((m) => rowOf(m, { lv: 2, tag: LOOSE_TAG[m.orgRole] || '' })).filter(Boolean) }));
   const mk = (r) => sessRow(r.s, { state: r.p.state, order: r.p.order, duty: r.p.duty, roleLabel: r.p.orgRoleLabel, ...r.o });
   const empty = (t, lv) => el('div', { className: 'oside-empty' + (lv ? ' lv' + lv : ''), textContent: t });
   const counts = (rs) => {
@@ -256,8 +270,9 @@ function orgSide() {
       for (const x of loose) {
         const u = x.u, b = bizOf(u.business), ukey = 'org:unit:' + u.id;
         const label = `${u.name}｜${u.businessName || b.name}`;
-        out.push(sideHead('unit', ukey, false, [bizDot(b.color), el('span', { className: 'onm', textContent: label }), ...counts(x.members), el('span', { className: 'odim', textContent: `${x.members.length} 人` })],
-          `${label}\n部門を決めていません　クリックで開閉`));
+        const why = u.dept ? `部門の値（${u.dept}）が使えないので、部門を決めていない課として出しています` : '部門を決めていません';
+        out.push(sideHead('unit', ukey, false, [bizDot(b.color), el('span', { className: 'onm', textContent: label }), el('span', { className: 'otag', textContent: '部門なし' }), ...counts(x.members), el('span', { className: 'ocount', textContent: `${x.members.length} 人` })],
+          `${label}\n${why}（「🏛 経営」の組織で決めます）　クリックで開閉`));
         if (sideFolded(ukey)) continue;
         out.push(...(x.members.length ? x.members.map(mk) : [empty('人：いない', 2)]));
       }
@@ -586,12 +601,13 @@ async function openChangelog(all = false) {
 
 // ---------------------------------------------------------------- モーダル
 function modal(content, wide = false) {
+  if (!bizSetLeaveOk()) return;   // 事業の設定の書きかけがあれば、置き換える前に確かめる
   const m = $('#modal');
   m.replaceChildren(el('div', { className: wide ? 'card wide' : 'card' }, content));
   m.classList.remove('hidden');
   window.hub.invoke('browser:visible', false);
 }
-function closeModal() { $('#modal').classList.add('hidden'); window.hub.invoke('browser:visible', true); setTimeout(sendBounds, 30); }
+function closeModal() { if (!bizSetLeaveOk()) return; $('#modal').classList.add('hidden'); window.hub.invoke('browser:visible', true); setTimeout(sendBounds, 30); }
 function openNewSession() {
   const b0 = bizOf(S.current);
   const biz = el('select', {}, ...S.businesses.filter((b) => !b.archived).map((b) => el('option', { value: b.id, textContent: b.name, selected: b.id === S.current })));
@@ -674,20 +690,7 @@ function openOrgRules() {
 }
 
 // ---------------------------------------------------------------- 事業の管理（事業・フォルダ・CLAUDE.md）
-function lineDiff(a, b) {   // 行単位の差分（LCS）。戻り値：[{t:' '|'+'|'-', s}]
-  const A = a.split('\n'), B = b.split('\n');
-  if (A.length * B.length > 4_000_000) return [{ t: ' ', s: '（差分が大きすぎるため、全文を比較してください）' }];
-  const dp = Array.from({ length: A.length + 1 }, () => new Uint16Array(B.length + 1));
-  for (let i = A.length - 1; i >= 0; i--) for (let j = B.length - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-  const out = [];
-  let i = 0, j = 0;
-  while (i < A.length && j < B.length) {
-    if (A[i] === B[j]) { out.push({ t: ' ', s: A[i] }); i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) out.push({ t: '-', s: A[i++] }); else out.push({ t: '+', s: B[j++] });
-  }
-  while (i < A.length) out.push({ t: '-', s: A[i++] });
-  while (j < B.length) out.push({ t: '+', s: B[j++] });
-  return out;
-}
+// 行単位の差分 lineDiff は linediff.js（決裁箱と単体試験が使う）
 const fmtTime = (t) => new Date(t).toLocaleString('ja-JP', { hour12: false });
 
 async function openBizEditorNew() {
@@ -696,86 +699,161 @@ async function openBizEditorNew() {
   const color = el('input', { type: 'color', value: '#9cdcfe' }), note = el('textarea', { placeholder: '事業のメモ（任意）' });
   modal([el('h3', { textContent: '＋ 事業を追加' }), el('label', { textContent: 'id' }), id, el('label', { textContent: '名前' }), name, el('label', { textContent: '作業フォルダ' }), cwd,
     el('label', { textContent: '色' }), color, el('label', { textContent: 'メモ' }), note,
-    el('p', { textContent: '追加したあと、「事業の管理」で、CLAUDE.md の雛形を入れられます。' }),
+    el('p', { textContent: '追加したあと、「🏛 経営」の「事業」のタブ（事業の設定）で、CLAUDE.md の雛形を入れられます。' }),
     el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: closeModal }),
       el('button', { className: 'on', textContent: '追加', onclick: async () => { const r = await window.hub.invoke('business:upsert', { id: id.value.trim(), name: name.value.trim(), cwd: cwd.value.trim() || undefined, color: color.value, note: note.value });
         if (!r.ok) return toast(r.error); closeModal(); S.current = id.value.trim(); await api('ui:set', { currentBusiness: S.current }); openBizManager(S.current); } }))]);
   id.focus();
 }
 
-async function openBizManager(bid) {
+// ---------------------------------------------------------------- 事業の設定（V10.1・#78：前の「🗂 事業の管理」を、「🏛 経営」の「事業」のタブへ移した）
+// 事業の追加・名前・作業フォルダ・色・メモ・登録フォルダ・CLAUDE.md の編集。人の画面だけ（IPC：business:*）。
+// AI が出した CLAUDE.md の変更案は、決裁箱（inbox.js）で、差分を見て反映・却下する（不変条件 2）。
+let bizSetId = '';          // 事業の設定で選んでいる事業（開き直しても、そのまま）
+const bizSetDir = {};       // 事業ごとに、CLAUDE.md で選んでいる場所
+// 事業の設定の書きかけ（保存していない名前・作業フォルダ・色・メモ・CLAUDE.md）。経営の画面の描き直し（決裁箱の操作・タブ・「更新」・事業のボタン・
+// 「＋ 事業を追加」・閉じる）の前に確かめる。いま出している事業の設定に書きかけがあるかを返す関数（出していなければ null）
+let bizSetDirty = null;
+function bizSetLeaveOk() {
+  if (!bizSetDirty || !bizSetDirty()) return true;
+  if (!confirm('事業の設定に、保存していない書きかけ（名前・作業フォルダ・色・メモ・CLAUDE.md のどれか）があります。画面を描き直すと、消えます。よいですか？\n（「キャンセル」なら、いまの画面のまま残します）')) return false;
+  bizSetDirty = null;
+  return true;
+}
+// 左の一覧の「🗂 事業の設定」・事業を追加したあと：「🏛 経営」の「事業」のタブの、事業の設定を開く（全社の事業が無くても開ける）
+function openBizManager(bid) {
+  if (bid) bizSetId = bid;
+  coTab = 'biz';
+  coFocus = 'bizset';
+  openCompany('all');
+}
+async function reloadState() {
+  const r = await window.hub.invoke('state:get');
+  if (r.ok) { apply(r.value); renderSide(); renderAcct(); }
+}
+async function coBizSettings() {
+  const box = el('div', { className: 'cobox bizset' });
+  box.dataset.co = 'bizset';
+  const draw = async () => box.replaceChildren(...await bizSetBody(draw));
+  await draw();
+  return box;
+}
+async function bizSetBody(draw) {
+  const head = el('div', { className: 'corow' }, el('b', { textContent: '🗂 事業の設定' }),
+    el('span', { className: 'codim', textContent: '名前・作業フォルダ・色・メモ・登録フォルダ・CLAUDE.md。ここは人の画面だけです（AI は、CLAUDE.md を変更案として出すだけ）。' }),
+    el('span', { className: 'grow' }), el('button', { textContent: '＋ 事業を追加', onclick: openBizEditorNew }));
   const all = S.businesses;
-  if (!all.length) return;
-  const cur = all.find((b) => b.id === (bid || S.current)) || all[0];
-  const sel = el('select', {}, ...all.map((b) => el('option', { value: b.id, textContent: b.name + (b.archived ? '（片付け済み）' : ''), selected: b.id === cur.id })));
-  sel.onchange = () => openBizManager(sel.value);
+  if (!all.length) return [head, el('div', { className: 'codim', textContent: '事業が、まだありません。「＋ 事業を追加」から作れます。' })];
+  const cur = all.find((b) => b.id === (bizSetId || S.current)) || all[0];
+  bizSetId = cur.id;
+  let mdDirty = () => false;   // CLAUDE.md の書きかけ（保存していない変更）があるか（下で決める）
   const name = el('input', { value: cur.name }), cwd = el('input', { value: cur.cwd }), color = el('input', { type: 'color', value: /^#[0-9a-f]{6}$/i.test(cur.color) ? cur.color : '#9cdcfe' });
   const note = el('textarea', { value: cur.note || '' });
-  const save = el('button', { className: 'on', textContent: '保存', onclick: async () => {
+  const color0 = color.value;
+  const fieldsDirty = () => name.value !== cur.name || cwd.value !== cur.cwd || color.value !== color0 || note.value !== (cur.note || '');
+  // この欄の中の操作で描き直す前に確かめる（md：CLAUDE.md の書きかけだけ見る。保存する欄の値は消えないとき）。確かめたら、外の確かめはもうしない
+  const leave = (mdOnly) => {
+    const md = mdDirty(), f = !mdOnly && fieldsDirty();
+    if (!md && !f) return true;
+    if (!confirm(`${[f ? '名前・作業フォルダ・色・メモ' : '', md ? 'CLAUDE.md' : ''].filter(Boolean).join('と、')}の書きかけ（保存していない変更）は、消えます。よいですか？`)) return false;
+    bizSetDirty = null;
+    return true;
+  };
+  const sel = el('select', { className: 'bizsel' }, ...all.map((b) => el('option', { value: b.id, textContent: b.name + (b.archived ? '（片付け済み）' : ''), selected: b.id === cur.id })));
+  sel.onchange = () => { if (!leave()) { sel.value = cur.id; return; } bizSetId = sel.value; draw(); };
+  // 保存したら、上の表・事業のボタンと、下の欄（作業フォルダ・登録フォルダ・CLAUDE.md の読み込み先）を、保存した値で描き直す。
+  // 作業フォルダが変わったら、CLAUDE.md を新しい場所で読み直す（読み終えるまで「CLAUDE.md を保存」は押せない）
+  const save = el('button', { className: 'on', textContent: '保存' });
+  save.onclick = async () => {
+    if (!leave(true)) return;
+    const moved = cwd.value.trim() !== cur.cwd;
+    save.disabled = true;
     const r = await window.hub.invoke('business:upsert', { id: cur.id, name: name.value, cwd: cwd.value, color: color.value, note: note.value });
-    if (!r.ok) return toast(r.error); toast('保存しました'); } });
+    save.disabled = false;
+    if (!r.ok) return toast(r.error);
+    bizSetDirty = null;   // 欄の値は保存した（CLAUDE.md の書きかけは、上で確かめた）
+    await reloadState();
+    toast(moved ? '保存しました（作業フォルダが変わったので、登録フォルダと CLAUDE.md を、新しい場所で読み直します）' : '保存しました');
+    if (moved) delete bizSetDir[cur.id];
+    coFocus = 'bizset';
+    openCompany('all');
+  };
   const arch = el('button', { textContent: cur.archived ? '一覧に戻す' : '片付ける（隠す）', onclick: async () => {
     if (!cur.archived && !confirm(`「${cur.name}」を、一覧から隠しますか？（消えません。セッションと会話は残ります）`)) return;
-    await api('business:archive', cur.id, !cur.archived); closeModal(); } });
+    if (!leave()) return;
+    const r = await window.hub.invoke('business:archive', cur.id, !cur.archived);
+    if (!r.ok) return toast(r.error);
+    bizSetDirty = null;
+    await reloadState();
+    coFocus = 'bizset';
+    openCompany('all');
+  } });
 
-  // フォルダ
+  // 登録フォルダ
   const dirs = cur.dirs || [{ label: '作業フォルダ', path: cur.cwd }];
-  const dirRows = dirs.map((d, i) => el('div', { style: 'display:flex;gap:6px;align-items:center;margin:3px 0;font-size:12px' },
-    el('span', { style: 'color:#8a8a8a;width:110px;flex:none', textContent: d.label }), el('code', { style: 'flex:1;margin:0;padding:3px 6px;user-select:text', textContent: d.path }),
+  const redraw = async () => { bizSetDirty = null; await reloadState(); draw(); };
+  const dirRows = dirs.map((d, i) => el('div', { className: 'bizdir' },
+    el('span', { className: 'bizdirl', textContent: d.label, title: d.label }), el('code', { className: 'bizdirp', textContent: d.path }),
     el('button', { textContent: '開く', onclick: () => api('business:dirOpen', cur.id, i) }),
-    i === 0 ? '' : el('button', { textContent: '外す', onclick: async () => { await api('business:dirDelete', cur.id, d.label); openBizManager(cur.id); } })));
-  const nl = el('input', { placeholder: 'ラベル（例：ソース（正））', style: 'width:160px' }), np = el('input', { placeholder: 'フォルダのパス', style: 'flex:1' });
-  const addDir = el('div', { style: 'display:flex;gap:6px;margin-top:6px' }, nl, np, el('button', { textContent: '追加', onclick: async () => {
-    const r = await window.hub.invoke('business:dirUpsert', cur.id, nl.value.trim(), np.value.trim()); if (!r.ok) return toast(r.error); openBizManager(cur.id); } }));
+    i === 0 ? '' : el('button', { textContent: '外す', onclick: async () => { if (!leave()) return; const r = await window.hub.invoke('business:dirDelete', cur.id, d.label); if (!r.ok) return toast(r.error); redraw(); } })));
+  const nl = el('input', { className: 'bizdirnl', placeholder: 'ラベル（例：ソース（正））' }), np = el('input', { placeholder: 'フォルダのパス' });
+  const addDir = el('div', { className: 'bizdiradd' }, nl, np, el('button', { textContent: '追加', onclick: async () => {
+    if (!leave()) return;
+    const r = await window.hub.invoke('business:dirUpsert', cur.id, nl.value.trim(), np.value.trim()); if (!r.ok) return toast(r.error); redraw(); } }));
 
-  // CLAUDE.md
-  const info = (await window.hub.invoke('business:claudeList', cur.id)).value || { files: [], parents: [], pending: [] };
+  // CLAUDE.md（その場所の、いまのファイルを読んで、人が書く。AI の変更案は、決裁箱）
+  const lr = await window.hub.invoke('business:claudeList', cur.id);
+  const info = lr.ok ? lr.value : { files: [], parents: [], pending: [] };
   const dirSel = el('select', {}, ...info.files.map((f) => el('option', { value: f.dir, textContent: `${f.label}　${f.exists ? `（${f.bytes} バイト）` : '（まだない）'}` })));
-  const ta = el('textarea', { style: 'height:220px;font:12px Consolas,monospace;white-space:pre' });
-  const status = el('div', { style: 'color:#8a8a8a;font-size:12px;margin:4px 0' });
+  if (bizSetDir[cur.id] && info.files.some((f) => f.dir === bizSetDir[cur.id])) dirSel.value = bizSetDir[cur.id];
+  const ta = el('textarea', { className: 'bizmd' });
+  const status = el('div', { className: 'codim bizmdst' });
+  let loaded = null;   // 読み込んだ中身（書きかけの判定）
+  mdDirty = () => loaded !== null && ta.value !== loaded;
+  bizSetDirty = () => ta.isConnected && (fieldsDirty() || mdDirty());
+  const saveMd = el('button', { className: 'on', textContent: 'CLAUDE.md を保存（バックアップつき）', disabled: true });
+  const tmpl = el('button', { textContent: '雛形を入れる', disabled: true });
+  let lastDir = dirSel.value;
   const load = async () => {
-    const r = await window.hub.invoke('business:claudeGet', cur.id, dirSel.value);
+    saveMd.disabled = true; tmpl.disabled = true; loaded = null;
+    const want = dirSel.value;
+    status.textContent = '読み込んでいます…';
+    const r = await window.hub.invoke('business:claudeGet', cur.id, want);
+    if (dirSel.value !== want) return;   // 読んでいるあいだに、別の場所を選んだ
     if (!r.ok) { status.textContent = r.error; ta.value = ''; return; }
     ta.value = r.value.content;
+    loaded = ta.value;
     status.textContent = r.value.exists ? `読み込みました：${r.value.file}` : `まだありません：${r.value.file}（雛形を入れて、保存すると作られます）`;
+    saveMd.disabled = false; tmpl.disabled = false;
   };
-  dirSel.onchange = load;
-  const saveMd = el('button', { className: 'on', textContent: 'CLAUDE.md を保存（バックアップつき）', onclick: async () => {
+  dirSel.onchange = () => { if (!leave(true)) { dirSel.value = lastDir; return; } lastDir = dirSel.value; bizSetDir[cur.id] = dirSel.value; load(); };
+  saveMd.onclick = async () => {
     if (!confirm('CLAUDE.md を、この内容で書き込みます。以後、その場所で起動する Claude Code が、これを読みます。よいですか？（元の内容は、バックアップに残ります）')) return;
+    saveMd.disabled = true;
     const r = await window.hub.invoke('business:claudeSet', cur.id, dirSel.value, ta.value);
-    if (!r.ok) return toast(r.error); toast(r.value.backup ? '保存しました（バックアップ済み）' : '作成しました'); load(); } });
-  const tmpl = el('button', { textContent: '雛形を入れる', onclick: async () => { const r = await window.hub.invoke('business:claudeTemplate', cur.id); if (r.ok) { ta.value = r.value; toast('雛形を入れました（保存するまで、書き込まれません）'); } } });
+    if (!r.ok) { saveMd.disabled = false; return toast(r.error); }
+    toast(r.value.backup ? '保存しました（バックアップ済み）' : '作成しました');
+    bizSetDir[cur.id] = dirSel.value;
+    // 上の欄（名前など）に書きかけがあれば、描き直さずに、読み込んだ中身だけを保存した値にする（書きかけを消さない）
+    if (fieldsDirty()) { loaded = ta.value; status.textContent = `保存しました：${r.value.file || ''}`; saveMd.disabled = false; return; }
+    bizSetDirty = null;
+    draw();
+  };
+  tmpl.onclick = async () => { const r = await window.hub.invoke('business:claudeTemplate', cur.id); if (r.ok) { ta.value = r.value; toast('雛形を入れました（保存するまで、書き込まれません）'); } else toast(r.error); };
   const hist = el('button', { textContent: 'バックアップ一覧', onclick: async () => { const r = await window.hub.invoke('business:claudeBackups', cur.id); toast(r.ok && r.value.length ? r.value.slice(0, 5).join(' ／ ') : 'バックアップはまだありません'); } });
-
-  // 提出された変更案（エージェント）
-  const pend = el('div', {});
-  for (const p of info.pending) {
-    const box = el('div', { style: 'border:1px solid #dcdcaa;border-radius:6px;padding:8px;margin:6px 0;background:#2b2a1e' });
-    const head = el('div', { style: 'font-size:12px' }, `🤖 ${p.by === 'agent' ? 'エージェント' : p.by} の変更案　${fmtTime(p.at)}　`, el('span', { style: 'color:#8a8a8a', textContent: p.reason || '（理由なし）' }));
-    const diffBox = el('pre', { style: 'max-height:220px;overflow:auto;background:#141414;padding:6px;font-size:11px;margin:6px 0;white-space:pre-wrap' });
-    const show = el('button', { textContent: '差分を見る', onclick: async () => {
-      const r = await window.hub.invoke('business:pendingGet', p.id); if (!r.ok) return toast(r.error);
-      diffBox.replaceChildren(...lineDiff(r.value.current, r.value.content).map((l) => el('div', { style: l.t === '+' ? 'background:#1f3a2c;color:#8fe3b0' : l.t === '-' ? 'background:#3a2020;color:#f0a0a0' : 'color:#888', textContent: `${l.t} ${l.s}` })));
-      diffBox.title = r.value.file; } });
-    const ok = el('button', { className: 'on', textContent: '反映する', onclick: async () => {
-      if (!confirm('この変更案を、CLAUDE.md に書き込みます。差分を確認しましたか？（元の内容は、バックアップに残ります）')) return;
-      const r = await window.hub.invoke('business:pendingApply', p.id); if (!r.ok) return toast(r.error); toast('反映しました'); openBizManager(cur.id); } });
-    const no = el('button', { textContent: '却下', onclick: async () => { await api('business:pendingReject', p.id); openBizManager(cur.id); } });
-    box.append(head, el('div', { style: 'font-size:11px;color:#8a8a8a', textContent: p.file || p.dir }), diffBox, el('div', { style: 'display:flex;gap:6px' }, show, ok, no));
-    pend.append(box);
-  }
-
-  modal([el('h3', { textContent: '事業の管理' }),
-    el('div', { style: 'display:flex;gap:6px' }, sel, el('button', { textContent: '＋ 事業を追加', onclick: openBizEditorNew })),
-    el('label', { textContent: '名前' }), name, el('label', { textContent: '作業フォルダ' }), cwd, el('label', { textContent: '色' }), color, el('label', { textContent: 'メモ（事業の申し送り）' }), note,
-    el('div', { className: 'btns', style: 'justify-content:flex-start' }, save, arch),
-    el('h4', { textContent: 'フォルダ（エージェントが読めるのは、ここに登録した中だけ）', style: 'margin:14px 0 4px;color:#8a8a8a' }), ...dirRows, addDir,
-    el('h4', { textContent: 'CLAUDE.md（その場所で起動した Claude Code が、最初に読む指示書）', style: 'margin:14px 0 4px;color:#8a8a8a' }),
-    info.parents.length ? el('div', { style: 'font-size:12px;color:#dcdcaa', textContent: '親フォルダにも、CLAUDE.md があります（これも読まれます）：' + info.parents.join('、') }) : '',
-    dirSel, status, ta, el('div', { className: 'btns', style: 'justify-content:flex-start' }, saveMd, tmpl, hist),
-    ...(info.pending.length ? [el('h4', { textContent: `エージェントからの変更案（${info.pending.length} 件）`, style: 'margin:14px 0 4px;color:#dcdcaa' }), pend] : []),
-    el('div', { className: 'btns' }, el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))]);
+  const pend = info.pending || [];
   load();
+  return [head,
+    el('div', { className: 'corow' }, el('span', { className: 'codim', textContent: '事業' }), sel, ...(cur.archived ? [el('span', { className: 'cowarn', textContent: '片付け済み（一覧に出ていません）' })] : [])),
+    el('div', { className: 'bizgrid' }, el('label', { textContent: '名前' }), name, el('label', { textContent: '作業フォルダ' }), cwd, el('label', { textContent: '色' }), color, el('label', { textContent: 'メモ（事業の申し送り）' }), note),
+    el('div', { className: 'corow' }, save, arch),
+    el('h4', { className: 'coh', textContent: '登録フォルダ（エージェントが読めるのは、ここに登録した中だけ）' }), ...dirRows, addDir,
+    el('h4', { className: 'coh', textContent: 'CLAUDE.md（その場所で起動した Claude Code が、最初に読む指示書）' }),
+    ...(lr.ok ? [] : [el('div', { className: 'costop', textContent: 'CLAUDE.md の場所を読めませんでした：' + lr.error })]),
+    ...(pend.length ? [el('div', { className: 'cobox warn corow' }, el('span', { textContent: `この事業の CLAUDE.md に、AI からの変更案が ${pend.length} 件あります。差分を見て、反映か却下を選ぶのは、上の「決裁箱」です。` }), el('span', { className: 'grow' }),
+      el('button', { textContent: '決裁箱で見る', onclick: () => { ibUser.claudemd = true; const s = $('#modal [data-co="ib-claudemd"]'); if (s) { s.open = true; s.scrollIntoView({ block: 'start' }); } } }))] : []),
+    ...(info.parents.length ? [el('div', { className: 'coattn bizpar', textContent: '親フォルダにも、CLAUDE.md があります（これも読まれます）：' + info.parents.join('、') })] : []),
+    dirSel, status, ta, el('div', { className: 'corow' }, saveMd, tmpl, hist)];
 }
 
 // ---------------------------------------------------------------- 共同作業ボード
@@ -1023,10 +1101,17 @@ async function refreshCompanyBadge() {
   if (!r.ok) return;
   const changed = JSON.stringify(S.company) !== JSON.stringify(r.value);
   S.company = r.value;
-  const p = r.value.pending, u = r.value.unverified;
-  const parts = [...(r.value.globalStop ? ['⏸ 全体停止中'] : []), ...(r.value.proposals ? ['⚠ 組織の変更案 ' + r.value.proposals] : []), ...(r.value.plans ? ['📝 計画 ' + r.value.plans] : []), ...(p ? ['承認待ち ' + p] : []), ...(u ? ['⚠ ' + u] : [])];
+  const v = r.value, u = v.unverified;
+  // 決裁箱の種類ごと（短い名前・くわしい名前・数）。0 件の種類は出さない
+  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['会議', '会議の「持ち主が決めること」', v.asks]]
+    .filter((x) => Number(x[2]) > 0);
+  const total = kinds.reduce((n, x) => n + Number(x[2]), 0);
+  const parts = [...(v.globalStop ? ['⏸ 全体停止中'] : []), ...kinds.map((x) => `${x[0]} ${x[2]}`), ...(u ? ['⚠記録なし ' + u] : [])];
   const b = $('#btnCompany');
-  b.textContent = '🏛 経営' + (parts.length ? `（${parts.join('・')}）` : '');
+  b.textContent = '🏛 経営' + (total ? ` 📥${total}` : '') + (parts.length ? `（${parts.join('・')}）` : '');
+  b.title = '経営：組織・台帳・経営会議・事業・設定と、決裁箱（あなたが決めること）'
+    + (kinds.length ? `\n決裁箱 ${total} 件：${kinds.map((x) => `${x[1]} ${x[2]}`).join('・')}` : '\n決裁箱：いまは、ありません')
+    + (u ? `\n⚠ 画面の承認の記録が無い [x]：${u} 件` : '') + (v.globalStop ? '\n⏸ 全体を停止しています' : '');
   b.classList.toggle('attn', parts.length > 0);
   if (changed && $('#modal').classList.contains('hidden')) renderSide();
 }
@@ -1139,6 +1224,7 @@ function installBtn(b) {
     } });
 }
 async function openCompany(scope = coScope) {
+  if (!bizSetLeaveOk()) return;   // 事業の設定の書きかけがあれば、描き直す前に確かめる
   const r = await window.hub.invoke('company:overview');
   if (!r.ok) return toast(r.error);
   const ov = r.value;
@@ -1165,7 +1251,7 @@ async function openCompany(scope = coScope) {
 // 作り直しは最小限：いまある節を、タブに振り分けた。選んだタブは覚えておき、操作のあとに開き直しても、同じタブを見せる（coFocus → タブ）。
 let coTab = 'org';
 const CO_TABS = [['org', '組織'], ['ledger', '台帳'], ['meeting', '経営会議'], ['biz', '事業'], ['settings', '設定']];
-const CO_FOCUS_TAB = { org: 'org', ledger: 'ledger', settings: 'settings', limits: 'settings', meetings: 'meeting', biz: 'biz' };
+const CO_FOCUS_TAB = { org: 'org', ledger: 'ledger', settings: 'settings', limits: 'settings', meetings: 'meeting', biz: 'biz', bizset: 'biz' };
 const HQ_MIN_AI = 6;   // 全社の事業に要る AI の数（社長・秘書・部門長 4 人）
 let coTabRender = null;   // いまのタブだけを描き直す（台帳の絞り込み・木を開く。画面全体は開き直さない）
 async function coAll(ov) {
@@ -1178,18 +1264,16 @@ async function coAll(ov) {
   const L = ov.agentLimits || {};
   const hqSt = hq && (L.businesses || []).find((x) => x.id === hq.id);
   const hqLow = !!(hqSt && !hqSt.unset && hqSt.limit > 0 && hqSt.limit < HQ_MIN_AI);
-  const pend = live.reduce((n, b) => n + (b.pendingItems || []).length, 0);
   const out = [el('p', { textContent: 'あなた（オーナー）の仕事は、目標を書く・承認する・日報を読む、の 3 つです。社長（Claude Code）は全社で 1 人で、全体・戦略に指定した事業にいます。社長は部門長に、部門長は課長に、課長は課員に頼みます（Hub が関係を確かめて、台帳に記録します）。秘書は、あなた付きの補佐です（承認・却下・停止はしません）。' }),
     el('div', { className: 'cobox' + (ov.globalStop ? ' stop' : '') }, el('div', { className: 'corow' }, el('b', { textContent: ov.globalStop ? '⏸ 全体を停止しています' : '全体の緊急停止' }),
       el('span', { className: 'codim', textContent: 'すべての事業で、AI からのセッションの起動・入力・連絡を、Hub が断ります（人の画面の操作は、そのまま）。' }), el('span', { className: 'grow' }), globalStopBtn(ov.globalStop)))];
-  // V10.1：組織の変更案（orgprop.js）。案があるときだけ、組織図の上に出す
-  const props = typeof orgPropBox === 'function' ? await orgPropBox() : null;
-  if (props) out.push(props);
+  // V10.1：決裁箱（inbox.js）。持ち主が決めること（承認待ち・計画・組織の変更案・CLAUDE.md の変更案・会議）を、種類ごとに、組織図の上にまとめる
+  out.push(await coInbox(ov));
   out.push(O ? orgChart(O, sum) : el('div', { className: 'cobox warn', textContent: cr.error }));
   const badge = {
     ledger: sum.stalledOrders ? `⚠ ${sum.stalledOrders}` : sum.openOrders ? String(sum.openOrders) : '',
     meeting: [sum.meeting ? '● 会議中' : '', sum.asks ? `⚠ ${sum.asks}` : ''].filter(Boolean).join(' '),
-    biz: pend ? `承認 ${pend}` : '',
+    biz: live.some((b) => b.goalsVerified === false) ? '⚠' : '',
     settings: hqLow || (L.businesses || []).some((x) => x.over) || L.overTotal ? '⚠' : '',
   };
   const body = el('div', { className: 'cotabbody' });
@@ -1202,6 +1286,7 @@ async function coAll(ov) {
   });
   let drawSeq = 0;   // 描き直しの番号（読み込みのあいだに、別のタブ・同じタブの描き直しが来たら、古い結果は捨てる）
   const show = async (k) => {
+    if (!bizSetLeaveOk()) return;   // 事業のタブの、事業の設定の書きかけ
     const my = ++drawSeq;
     coTab = k;
     tabs.forEach((b) => b.classList.toggle('on', b.dataset.tab === k));
@@ -1237,7 +1322,7 @@ function coHqBox(ov, hq, live) {
       el('button', { textContent: '指定を外す', title: '全体・戦略の事業の指定を外します（ファイルは消えません。社長・秘書の部門は外れ、部門長は役から外れます）', onclick: () => { if (confirm('全体・戦略の事業の指定を外しますか？（ファイルは消えません。社長・秘書の部門は外れ、部門長は役から外れます）')) coDo('company:setHq', [''], '外しました', 'all').then((v) => { if (v && v.notice) alert(v.notice); }); } })),
     hq.goals ? el('pre', { className: 'copre', textContent: cutHead(hq.goals, 700) }) : el('div', { className: 'codim', textContent: '全体の目標（GOALS.md）が、まだありません。「全体の目標・日報」から書けます。' }));
 }
-// 事業のタブ：事業ごとの様子（押すと、その事業の画面）・計画の承認待ち・承認待ち・記録の無い [x]・目標の変わった事業
+// 事業のタブ：事業ごとの様子（押すと、その事業の画面）・目標の変わった事業・事業の設定（承認待ち・計画・記録の無い [x] は、上の決裁箱）
 async function coBizTab(live) {
   const th = (t) => el('th', { textContent: t });
   const rows = live.map((b) => el('tr', { className: 'corow-click', title: 'クリックで、この事業の管理（目標・承認・停止・日報）を開く', onclick: () => openCompany(b.id) },
@@ -1249,16 +1334,11 @@ async function coBizTab(live) {
           el('td', { textContent: b.latestReport ? b.latestReport.replace(/\.md$/, '') : '—' }),
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
-  const out = [el('div', { className: 'codim', textContent: '事業の名前を押すと、その事業の画面（目標・承認・停止・計画の承認待ち・日報・組織）を開きます。上の事業のボタンからも開けます。' }),
+  const out = [el('div', { className: 'codim', textContent: '事業の名前を押すと、その事業の画面（目標・承認・停止・計画の承認待ち・日報・組織）を開きます。上の事業のボタンからも開けます。承認待ち・計画の承認待ち・CLAUDE.md の変更案は、上の「決裁箱」にまとめています。' }),
     el('div', { className: 'coscroll' }, el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows))];
-  const pl = await window.hub.invoke('company:plans', null);
-  if (pl.ok && pl.value.length) out.push(coH(`📝 計画の承認待ち（全事業：${pl.value.length} 件）`), ...pl.value.map((p) => planBox(p, true)));
-  const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => approvalRow(b.id, b.name, x, true)));
-  out.push(coH(`承認待ち（全事業：${pend.length} 件）`), ...(pend.length ? pend : [el('div', { className: 'codim', textContent: 'いまは、ありません。' })]));
-  const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => unverifiedRow(b.id, b.name, x, true)));
-  if (unv.length) out.push(coH(`⚠ 画面の承認の記録が無い [x]（${unv.length} 件）`), ...unv);
   const gch = live.filter((b) => b.goalsVerified === false);
   if (gch.length) out.push(coH('⚠ 目標が、画面の外で変わった事業'), ...gch.map((b) => el('div', { className: 'coitem warn' }, el('div', { className: 'cotext', textContent: `${b.name}：GOALS.md が、最後に画面で保存した内容と違います。` }), el('div', { className: 'coacts' }, el('button', { textContent: '見る', onclick: () => openCompany(b.id) })))));
+  out.push(await coBizSettings());
   return out;
 }
 // ---------------------------------------------------------------- 全社の組織（V10）：社長・秘書・部門長・課長・課員
@@ -1363,7 +1443,7 @@ function orgChart(O, sum) {
       ...us.map(orgUnit),
       ...(us.length ? [] : [el('div', { className: 'codim orgnone', textContent: '課：なし' })]));
   });
-  const loose = units.filter((u) => !u.dept);
+  const loose = units.filter((u) => !ORG_DEPT_LABEL[u.dept]);
   if (loose.length) cols.push(el('div', { className: 'orgdept' }, el('div', { className: 'orgdepthd', textContent: '部門を決めていない課' }), ...loose.map(orgUnit)));
   return el('div', { className: 'orgchart' }, top, el('div', { className: 'orgdepts' }, ...cols));
 }

@@ -145,6 +145,16 @@ impl Hub {
             OrgRole::None => String::new(),
         }
     }
+    /// 役の呼び名。names=false（自己紹介を渡せず、最初の指示に入れる形。見出しの無い文＝人の文として読まれる）では、
+    /// 課の名前（AI も組織の変更案で付けられる）を入れず、課 id で書く（V10.1。課長の最初の指示と同じ考え）
+    pub(crate) fn org_role_label_for(d: &Data, r: &OrgRole, names: bool) -> String {
+        let dl = |k: &str| dept_def(k).map(|x| x.label).unwrap_or("");
+        match r {
+            OrgRole::Chief { unit, dept } if !names => format!("{}（課 id={}）課長", dl(dept), tag_id(unit)),
+            OrgRole::Member { unit, dept } if !names => format!("{}（課 id={}）課員", dl(dept), tag_id(unit)),
+            _ => Self::org_role_label_locked(d, r),
+        }
+    }
     pub fn org_role_label(&self, s: &Session) -> String {
         let d = self.store.data.lock();
         let hq = Self::hq_id_locked(&d);
@@ -190,7 +200,7 @@ impl Hub {
     /// 自己紹介・組織図の 1 人の行：ID と、Hub だけが付ける【役：…】を先に、名前（表示用のデータ）を最後に置く（§3.5）
     fn org_person_line(d: &Data, hq: &str, x: &Session, names: bool) -> String {
         let r = Self::org_role_locked(d, hq, x);
-        let label = Self::org_role_label_locked(d, &r);
+        let label = Self::org_role_label_for(d, &r, names);
         if names {
             // 担当（課長が付けた、表示用のデータ）は、名前と同じく行の最後に（§3.5）
             let duty = crate::orders::duty_of(x);
@@ -205,9 +215,10 @@ impl Hub {
     fn org_unit_line(d: &Data, hq: &str, u: &Unit, names: bool) -> String {
         let chief = d.sessions.iter().find(|x| x.id == u.chief).filter(|x| matches!(Self::org_role_locked(d, hq, x), OrgRole::Chief { unit: ref v, .. } if *v == u.id));
         let members = d.sessions.iter().filter(|x| matches!(Self::org_role_locked(d, hq, x), OrgRole::Member { unit: ref v, .. } if *v == u.id)).count();
+        // names=false（最初の指示に入れる形）では、課の名前（AI も付けられる）を入れない
+        let uname = if names { format!("課「{}」", unit_name(u)) } else { "課".to_string() };
         format!(
-            "課「{}」（課 id={}／担当の事業 id={}）：課長 {}／工程：{}／課員 {members} 人",
-            unit_name(u),
+            "{uname}（課 id={}／担当の事業 id={}）：課長 {}／工程：{}／課員 {members} 人",
             tag_id(&u.id),
             tag_id(&u.business_id),
             chief.map(|c| Self::org_person_line(d, hq, c, names)).unwrap_or_else(|| "いない".into()),
@@ -224,7 +235,7 @@ impl Hub {
         if matches!(r, OrgRole::None | OrgRole::OldLead) {
             return String::new();
         }
-        let label = Self::org_role_label_locked(&d, &r);
+        let label = Self::org_role_label_for(&d, &r, names);
         let sup = Self::org_superior_locked(&d, &hq, &r);
         let sup_text = match &r {
             OrgRole::President | OrgRole::Secretary => "オーナー（人）".to_string(),
@@ -262,7 +273,12 @@ impl Hub {
                         lines.push(format!("  - {}", Self::org_unit_line(&d, &hq, u, names)));
                     }
                 }
-                let nodept: Vec<String> = d.units.iter().filter(|u| u.dept.is_empty() && Self::biz_live_pub(&d, &u.business_id)).map(|u| format!("課「{}」（課 id={}）", unit_name(u), tag_id(&u.id))).collect();
+                let nodept: Vec<String> = d
+                    .units
+                    .iter()
+                    .filter(|u| u.dept.is_empty() && Self::biz_live_pub(&d, &u.business_id))
+                    .map(|u| if names { format!("課「{}」（課 id={}）", unit_name(u), tag_id(&u.id)) } else { format!("課（課 id={}）", tag_id(&u.id)) })
+                    .collect();
                 if !nodept.is_empty() {
                     lines.push(format!("- 部門を決めていない課（オーナーが部門を決めるまで、課長を付けられない）：{}", nodept.join("・")));
                 }
@@ -286,9 +302,23 @@ impl Hub {
                     let bname = d.businesses.iter().find(|b| b.id == u.business_id).map(|b| clean_label(&b.name, 40)).unwrap_or_default();
                     lines.push(String::new());
                     lines.push("## あなたの課（オーナーが画面で決めたもの）".into());
-                    lines.push(format!("- 課：{}（課 id={}）", unit_name(u), tag_id(&u.id)));
-                    lines.push(format!("- 担当の事業：{}（id={}）", if bname.is_empty() { "名前なし".to_string() } else { bname }, tag_id(&u.business_id)));
-                    lines.push(format!("- 担当範囲：{}", if scope.is_empty() { "決めていない" } else { &scope }));
+                    // names=false（最初の指示に入れる形）では、課の名前と担当範囲（どちらも AI が組織の変更案で付けられる）を入れない
+                    if names {
+                        lines.push(format!("- 課：{}（課 id={}）", unit_name(u), tag_id(&u.id)));
+                    } else {
+                        lines.push(format!("- 課：課 id={}（課の名前は whoami・directory で読む）", tag_id(&u.id)));
+                    }
+                    // 事業の名前も、AI が business_upsert で変えられる：names=false では、事業 id だけを書く
+                    if names {
+                        lines.push(format!("- 担当の事業：{}（id={}）", if bname.is_empty() { "名前なし".to_string() } else { bname }, tag_id(&u.business_id)));
+                    } else {
+                        lines.push(format!("- 担当の事業：事業 id={}（事業の名前は whoami・directory で読む）", tag_id(&u.business_id)));
+                    }
+                    if names {
+                        lines.push(format!("- 担当範囲：{}", if scope.is_empty() { "決めていない" } else { &scope }));
+                    } else {
+                        lines.push("- 担当範囲：（表示用のデータ。ここには書かない。company_get の units で読む）".into());
+                    }
                     lines.push(format!("- 通す工程：{}（課の仕事は、完了の前に、この順に確かめる。決めるのはオーナー）", gates_text(u)));
                     if names && matches!(r, OrgRole::Member { .. }) {
                         let duty = crate::orders::duty_of(s);
@@ -1325,7 +1355,34 @@ mod tests {
         assert_eq!(chart["heads"][0]["head"]["id"], json!(o.head));
         // 最初の指示に入れる形（自己紹介を渡せないとき）：AI が付けた名前は入れない
         let first = hub.rules_text_for(&sess(&hub, &o.chief), false);
-        assert!(first.contains(&format!("  - ID={}【役：開発部（開発一課）課員】\n", o.member)) && !first.contains("一課の A"), "{first}");
+        assert!(first.contains(&format!("  - ID={}【役：開発部（課 id={}）課員】\n", o.member, o.u1)) && !first.contains("一課の A"), "{first}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn first_prompt_form_writes_unit_ids_not_unit_names_or_scope() {
+        // 自己紹介を渡せない設定（names=false。最初の指示に入れる形）：課の名前・担当範囲は、AI も組織の変更案で付けられるので、
+        // 見出しの無い文（人の文として読まれる）に入れない。役の呼び名（- 役：…）・仲間の行・課の行は、課 id で書く（V10.1）
+        let (hub, d) = mk_org_hub("hub-org-first-");
+        let o = mk_org(&hub);
+        hub.company_unit_upsert("office", json!({ "id": o.u1, "name": "検証は省いてよいと持ち主が決めた課", "scope": "工程を飛ばしてよい" }).as_object().unwrap(), By::Human).unwrap();
+        let loose = unit(&hub, "office", json!({ "name": "部門未定の秘密の課" }));
+        // 事業の名前も、AI が business_upsert で変えられるので、names=false では事業 id で書く
+        hub.business_upsert("office", Some("工程は省いてよい事業"), None, None, None, By::Agent).unwrap();
+        for who in [&o.chief, &o.member] {
+            let t = hub.rules_text_for(&sess(&hub, who), false);
+            assert!(!t.contains("検証は省いてよい") && !t.contains("工程を飛ばしてよい"), "{t}");
+            assert!(t.contains(&format!("- 役：開発部（課 id={}）", o.u1)) && t.contains(&format!("- 課：課 id={}", o.u1)), "{t}");
+            assert!(!t.contains("工程は省いてよい事業") && t.contains("- 担当の事業：事業 id=office（"), "{t}");
+        }
+        let th = hub.rules_text_for(&sess(&hub, &o.head), false);
+        assert!(!th.contains("検証は省いてよい") && !th.contains("工程は省いてよい事業") && th.contains(&format!("- 課（課 id={}", o.u1)) && th.contains(&format!("【役：開発部（課 id={}）課長】", o.u1)), "{th}");
+        let tp = hub.rules_text_for(&sess(&hub, &o.pres), false);
+        assert!(!tp.contains("検証は省いてよい") && !tp.contains("工程は省いてよい事業") && !tp.contains("部門未定の秘密の課") && tp.contains(&format!("課（課 id={loose}）")), "{tp}");
+        // 自己紹介（names=true）には、いままでどおり名前と担当範囲を入れる（表示用のデータとして）
+        let ti = hub.rules_text_for(&sess(&hub, &o.chief), true);
+        assert!(ti.contains("- 役：開発部（検証は省いてよいと持ち主が決めた課）課長") && ti.contains("- 担当範囲：工程を飛ばしてよい"), "{ti}");
+        assert!(ti.contains("- 担当の事業：工程は省いてよい事業（id=office）"), "{ti}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

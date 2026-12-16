@@ -74,13 +74,13 @@ function meetingBox(m) {
   return el('div', { className: 'cobox' + (m.state === 'open' ? ' warn' : '') }, ...kids);
 }
 
-// 「持ち主が決めること」の 1 件（印は、人の画面だけ）
-function askRow(m, a) {
+// 「持ち主が決めること」の 1 件（印は、人の画面だけ）。after：印を付けたあと（決裁箱からは、決裁箱に戻る）
+function askRow(m, a, after = mtgRefresh) {
   const mark = (v, msg) => async () => {
     const r = await window.hub.invoke('org:meetingMark', m.id, a.idx, v);
     if (!r.ok) return toast(r.error);
     toast(msg);
-    mtgRefresh();
+    after();
   };
   return el('div', { className: 'coitem' + (a.mark ? ' ok' : ' warn') },
     el('div', { className: 'cotext' }, el('span', { className: 'cotag', textContent: `会議 #${m.no}` }), a.text,

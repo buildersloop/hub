@@ -1644,6 +1644,10 @@ impl Hub {
 
     /// 全事業（片付けた事業は除く）。全体・戦略部門（MCP）と、人の画面（ui）が使う。
     pub fn company_overview(&self, ui: bool) -> Value {
+        // 人の画面が経営の画面を開いたら、上の数の覚えも捨てる（決裁箱と「🏛 経営」の数を、すぐそろえる）
+        if ui {
+            *self.company_badge_cache.lock() = None;
+        }
         let hq = self.company_hq_id();
         let bizs: Vec<Business> = self.store.data.lock().businesses.iter().filter(|b| !b.archived).cloned().collect();
         let list: Vec<Value> = bizs.iter().map(|b| self.company_summary(b, ui)).collect();
@@ -1760,8 +1764,20 @@ impl Hub {
         self.openable_dir(&b.id, 0)
     }
 
-    /// 画面の上の数（承認待ち・記録の無い [x]・計画・停止）。ファイルを読むので、少しのあいだ覚えておく。
+    /// 画面の上の数（決裁箱：承認待ち・記録の無い [x]・計画・組織の変更案・CLAUDE.md の変更案・会議の「持ち主が決めること」と、停止）。
+    /// ファイルを読む分は、少しのあいだ覚えておく。CLAUDE.md の変更案と会議の印の無い質問の数は、データ（と目次）だけで数えるので、毎回数え直す（反映・印のあとに、すぐ減るように）
     pub fn company_badge(&self) -> Value {
+        let mut v = self.company_badge_files();
+        let (claudemd, asks) = {
+            let d = self.store.data.lock();
+            let asks = crate::meetings::office_meeting_in(&d, now_ms(), &self.meetings_dir()).1;
+            (d.claude_pending.len(), asks)
+        };
+        v["claudemd"] = json!(claudemd);
+        v["asks"] = json!(asks);
+        v
+    }
+    fn company_badge_files(&self) -> Value {
         if let Some((t, ref v)) = *self.company_badge_cache.lock() {
             if now_ms() - t < 10_000 {
                 return v.clone();
@@ -4604,6 +4620,57 @@ mod tests {
         unit_ipc(&hub, "gamma", json!({ "id": s1, "name": "全社QA2" })).unwrap();
         assert!(unit_rec(&hub, &s1).shared);
         assert!(unit_ipc(&hub, "gamma", json!({ "id": s1, "name": "全社QA2", "shared": true })).unwrap_err().to_string().contains("全体・戦略"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inbox_counts_claude_md_proposals_at_once_and_marks_invisible_chars() {
+        // 決裁箱（V10.1・#78）：経営の印に、CLAUDE.md の変更案と、会議の印の無い質問の数を足す（データだけで数えるので、覚えておかずに、すぐ変わる）
+        let (hub, d) = mk_co_hub("hubco-inbox-");
+        let info = UiInfo { version: "V10".into(), notices: vec![] };
+        let b0 = dispatch(&hub, &info, "company:badge", &[]).unwrap();
+        assert_eq!((b0["claudemd"].as_u64(), b0["asks"].as_u64()), (Some(0), Some(0)), "{b0}");
+        let r = hub.claude_md_propose("alpha", None, "# 指示\n見えない\u{200b}文\n<b>太字</b>", "理由\u{200b}です", By::Agent).unwrap();
+        let id = r["id"].as_str().unwrap().to_string();
+        assert_eq!(dispatch(&hub, &info, "company:badge", &[]).unwrap()["claudemd"], json!(1), "覚えた数のまま出さない");
+        // 全事業の一覧（読むだけ）：事業の名前・行の数・見えない文字の印
+        let l = dispatch(&hub, &info, "business:pendingList", &[]).unwrap();
+        assert_eq!((l[0]["id"].as_str(), l[0]["businessName"].as_str(), l[0]["lines"].as_u64(), l[0]["invisible"].as_bool()), (Some(id.as_str()), Some("事業A"), Some(3), Some(true)), "{l}");
+        assert_eq!(l[0]["reason"], json!("理由⟦?⟧です"));
+        assert!(l[0].get("content").is_none(), "一覧には本文を入れない");
+        // 差分：画面に出す形は、見えない文字を印にしたもの。反映するのは、保存した中身そのもの
+        let g = dispatch(&hub, &info, "business:pendingGet", &[json!(id)]).unwrap();
+        assert_eq!(g["invisible"], json!(true));
+        assert!(g["contentShown"].as_str().unwrap().contains("見えない⟦?⟧文") && g["content"].as_str().unwrap().contains("見えない\u{200b}文"), "{g}");
+        assert_eq!((g["fileInvisible"].as_bool(), l[0]["fileInvisible"].as_bool()), (Some(false), Some(false)), "{g}");
+        // ファイルの場所に見えない文字があれば、一覧と差分の両方で印にする（登録フォルダは、AI も dir_upsert で足せる）
+        {
+            let mut dd = hub.store.data.lock();
+            let f = dd.claude_pending[0]["file"].as_str().unwrap().replace("CLAUDE.md", "x\u{202e}dm.EDUALC");
+            dd.claude_pending[0]["file"] = json!(f);
+        }
+        let l = dispatch(&hub, &info, "business:pendingList", &[]).unwrap();
+        assert!(l[0]["file"].as_str().unwrap().contains("x⟦?⟧dm.EDUALC") && l[0]["fileInvisible"] == json!(true), "{l}");
+        let g = dispatch(&hub, &info, "business:pendingGet", &[json!(id)]).unwrap();
+        assert!(g["fileShown"].as_str().unwrap().contains("x⟦?⟧dm.EDUALC") && g["fileInvisible"] == json!(true), "{g}");
+        dispatch(&hub, &info, "business:pendingReject", &[json!(id)]).unwrap();
+        assert_eq!(dispatch(&hub, &info, "company:badge", &[]).unwrap()["claudemd"], json!(0));
+        assert_eq!(dispatch(&hub, &info, "business:pendingList", &[]).unwrap(), json!([]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn opening_the_company_screen_refreshes_the_badge_counts() {
+        // 決裁箱（画面）と「🏛 経営」の数を、すぐそろえる：人の画面が経営の画面を開いたら、上の数の覚え（10 秒）を捨てる
+        let (hub, d) = mk_co_hub("hubco-badge-");
+        hub.company_install("alpha").unwrap();
+        assert_eq!(hub.company_badge()["pending"], json!(0));
+        std::fs::write(co_file(&hub, "alpha", "APPROVALS.md"), "## 承認待ち\n- [ ] 2026-12-16 ドメインを買う\n\n## 承認済み（実行待ち）\n").unwrap();
+        assert_eq!(hub.company_badge()["pending"], json!(0), "覚えているあいだは、前の数");
+        hub.company_overview(false);
+        assert_eq!(hub.company_badge()["pending"], json!(0), "MCP の読み取りでは、覚えを捨てない");
+        hub.company_overview(true);
+        assert_eq!(hub.company_badge()["pending"], json!(1), "画面が開いたら、数え直す");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

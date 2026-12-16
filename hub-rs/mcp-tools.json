@@ -1483,7 +1483,7 @@
  },
  {
   "name": "claudemd_propose",
-  "description": "【CLAUDE.md】変更案を提出する。**ファイルは書き換わらない**。人が画面（事業の管理）で、差分を見て反映する。reason に、変えたい理由を書く。",
+  "description": "【CLAUDE.md】変更案を提出する。**ファイルは書き換わらない**。人が画面（🏛 経営の決裁箱）で、差分を見て反映する。reason に、変えたい理由を書く。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
