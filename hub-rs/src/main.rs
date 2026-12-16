@@ -288,7 +288,9 @@ mod tests {
         // 版の名前・データの置き場・MCP のポートは、組み立ての版（Cargo.toml）とそろえる（V10：buildersloop-hub-v10・17900）
         assert_eq!(HUB_VERSION, "V10");
         assert_eq!(format!("V{VER_N}"), HUB_VERSION);
-        assert_eq!(changelog::release_name(env!("CARGO_PKG_VERSION")), HUB_VERSION, "Cargo.toml の version と HUB_VERSION をそろえる");
+        // 同じ版の中の更新（V10.1 など）は、データの置き場とポートが同じなので、頭の番号だけをそろえる
+        let rel = changelog::release_name(env!("CARGO_PKG_VERSION"));
+        assert!(rel == HUB_VERSION || rel.starts_with(&format!("{HUB_VERSION}.")), "Cargo.toml の version の頭の番号と HUB_VERSION をそろえる：{rel}");
         assert_eq!(data_dir_name(), "buildersloop-hub-v10");
         let mut d = store::Data::default();
         store::apply_first_run(&mut d, VER_N, "V9");
