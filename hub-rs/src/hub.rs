@@ -1915,13 +1915,16 @@ impl Hub {
     }
     /// 最初の指示に入れる部門の決まり（自己紹介を渡せないとき。セッションがまだ無い）：決まりの本文だけ
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
-        self.rules_head(dept, business_id).map(|(h, d)| format!("{h}{}", d.rules)).unwrap_or_default()
+        self.rules_head(dept, business_id, false).map(|(h, d)| format!("{h}{}", d.rules)).unwrap_or_default()
     }
-    fn rules_head(&self, dept: &str, business_id: &str) -> Option<(String, &'static crate::company::DeptDef)> {
+    /// names=false（最初の指示に入れる形）では、事業の名前（AI も business_upsert で変えられる）を入れず、事業 id だけを書く
+    fn rules_head(&self, dept: &str, business_id: &str, names: bool) -> Option<(String, &'static crate::company::DeptDef)> {
         let d = dept_def(dept)?;
         let bname = self.business_name(business_id);
         let where_s = if is_hq_dept(dept) {
             "全社".to_string()
+        } else if !names {
+            format!("事業 id={business_id}")
         } else {
             format!("事業「{}」（id={}）", if bname.is_empty() { business_id.to_string() } else { clean_label(&bname, 40) }, business_id)
         };
@@ -1931,7 +1934,7 @@ impl Hub {
     pub(crate) fn rules_text_for(&self, s: &Session, names: bool) -> String {
         // 前の版の社長（lead）は、どの事業にいても、前の版の社長の文（役なし・新しい仕事を始めない）を渡す
         let dept = if s.dept == "lead" && s.kind == "claude" { "lead" } else { self.dept_of(s) };
-        let Some((head, d)) = self.rules_head(dept, &s.business_id) else { return String::new() };
+        let Some((head, d)) = self.rules_head(dept, &s.business_id, names) else { return String::new() };
         format!("{head}{}{}{}", d.rules, self.org_role_block(s, names), self.org_ledger_block(s))
     }
 

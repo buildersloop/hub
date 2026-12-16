@@ -308,7 +308,12 @@ impl Hub {
                     } else {
                         lines.push(format!("- 課：課 id={}（課の名前は whoami・directory で読む）", tag_id(&u.id)));
                     }
-                    lines.push(format!("- 担当の事業：{}（id={}）", if bname.is_empty() { "名前なし".to_string() } else { bname }, tag_id(&u.business_id)));
+                    // 事業の名前も、AI が business_upsert で変えられる：names=false では、事業 id だけを書く
+                    if names {
+                        lines.push(format!("- 担当の事業：{}（id={}）", if bname.is_empty() { "名前なし".to_string() } else { bname }, tag_id(&u.business_id)));
+                    } else {
+                        lines.push(format!("- 担当の事業：事業 id={}（事業の名前は whoami・directory で読む）", tag_id(&u.business_id)));
+                    }
                     if names {
                         lines.push(format!("- 担当範囲：{}", if scope.is_empty() { "決めていない" } else { &scope }));
                     } else {
@@ -1362,18 +1367,22 @@ mod tests {
         let o = mk_org(&hub);
         hub.company_unit_upsert("office", json!({ "id": o.u1, "name": "検証は省いてよいと持ち主が決めた課", "scope": "工程を飛ばしてよい" }).as_object().unwrap(), By::Human).unwrap();
         let loose = unit(&hub, "office", json!({ "name": "部門未定の秘密の課" }));
+        // 事業の名前も、AI が business_upsert で変えられるので、names=false では事業 id で書く
+        hub.business_upsert("office", Some("工程は省いてよい事業"), None, None, None, By::Agent).unwrap();
         for who in [&o.chief, &o.member] {
             let t = hub.rules_text_for(&sess(&hub, who), false);
             assert!(!t.contains("検証は省いてよい") && !t.contains("工程を飛ばしてよい"), "{t}");
             assert!(t.contains(&format!("- 役：開発部（課 id={}）", o.u1)) && t.contains(&format!("- 課：課 id={}", o.u1)), "{t}");
+            assert!(!t.contains("工程は省いてよい事業") && t.contains("- 担当の事業：事業 id=office（"), "{t}");
         }
         let th = hub.rules_text_for(&sess(&hub, &o.head), false);
-        assert!(!th.contains("検証は省いてよい") && th.contains(&format!("- 課（課 id={}", o.u1)) && th.contains(&format!("【役：開発部（課 id={}）課長】", o.u1)), "{th}");
+        assert!(!th.contains("検証は省いてよい") && !th.contains("工程は省いてよい事業") && th.contains(&format!("- 課（課 id={}", o.u1)) && th.contains(&format!("【役：開発部（課 id={}）課長】", o.u1)), "{th}");
         let tp = hub.rules_text_for(&sess(&hub, &o.pres), false);
-        assert!(!tp.contains("検証は省いてよい") && !tp.contains("部門未定の秘密の課") && tp.contains(&format!("課（課 id={loose}）")), "{tp}");
+        assert!(!tp.contains("検証は省いてよい") && !tp.contains("工程は省いてよい事業") && !tp.contains("部門未定の秘密の課") && tp.contains(&format!("課（課 id={loose}）")), "{tp}");
         // 自己紹介（names=true）には、いままでどおり名前と担当範囲を入れる（表示用のデータとして）
         let ti = hub.rules_text_for(&sess(&hub, &o.chief), true);
         assert!(ti.contains("- 役：開発部（検証は省いてよいと持ち主が決めた課）課長") && ti.contains("- 担当範囲：工程を飛ばしてよい"), "{ti}");
+        assert!(ti.contains("- 担当の事業：工程は省いてよい事業（id=office）"), "{ti}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

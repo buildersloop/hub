@@ -245,6 +245,10 @@ impl Hub {
         v["contentShown"] = json!(crate::guard::mark_invisible(&content));
         v["currentShown"] = json!(crate::guard::mark_invisible(&cur));
         v["current"] = json!(cur);
+        // ファイルの場所も、印にした形で出す（登録フォルダは、AI も MCP の dir_upsert で足せる）
+        let file = v["file"].as_str().unwrap_or("").to_string();
+        v["fileShown"] = json!(crate::guard::mark_invisible(&file));
+        v["fileInvisible"] = json!(crate::guard::has_invisible(&file));
         Ok(v)
     }
     /// 決裁箱（人の画面だけ）：全事業の CLAUDE.md の変更案の一覧。理由は AI が書いた文なので、見えない文字を印にして渡す
@@ -257,12 +261,15 @@ impl Hub {
                 let biz = p["business"].as_str().unwrap_or("");
                 let b = d.businesses.iter().find(|b| b.id == biz);
                 let content = p["content"].as_str().unwrap_or("");
+                let file = p["file"].as_str().unwrap_or("");
                 json!({
                     "id": p["id"],
                     "business": biz,
                     "businessName": b.map(|b| clean_label(&b.name, 40)).unwrap_or_else(|| clean_label(biz, 40)),
                     "archived": b.map(|b| b.archived).unwrap_or(true),
-                    "file": p["file"],
+                    // ファイルの場所も、見えない文字を印にして出す（登録フォルダは、AI も MCP の dir_upsert で足せる）
+                    "file": crate::guard::mark_invisible(file),
+                    "fileInvisible": crate::guard::has_invisible(file),
                     "reason": crate::guard::mark_invisible(p["reason"].as_str().unwrap_or("")),
                     "by": p["by"],
                     "at": p["at"],
