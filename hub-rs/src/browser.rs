@@ -95,30 +95,35 @@ fn tail_of(s: &str, max: usize) -> String {
 fn site_name(host: &str) -> &str {
     psl::domain_str(host).unwrap_or(host)
 }
-/// http／https のページの「登録した名前＋ポート」と、ホスト名（登録した名前と同じ・IP のときは無し）。ほか（about:blank・空など）は None
+/// http／https のページの「登録した名前＋ポート」と、ホスト名（登録した名前と同じ・IP のときは無し）。blob: のページは、それを作ったサイト。ほかは None
 fn site_of(url: &str) -> Option<(String, Option<String>)> {
-    let u = url::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+    let mut u = url::Url::parse(url).ok()?;
+    if u.scheme() == "blob" {
+        u = url::Url::parse(&u.origin().ascii_serialization()).ok()?; // 出どころの無いもの（null）は、ここで None
+    }
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
     let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
     Some(match u.host()? {
         // url の決まりで、小文字・xn-- の形になっている（見た目の似た文字で、別のサイトに見せかけられないように、戻さない）
         url::Host::Domain(d) => {
             let d = d.trim_end_matches('.');
             let site = site_name(d);
-            (format!("{}{port}", tail_of(site, 60)), (site != d).then(|| d.to_string()))
+            (format!("{site}{port}"), (site != d).then(|| d.to_string()))
         }
         ip => (format!("{ip}{port}"), None),
     })
 }
-/// ログインのポップアップの窓の題。url：その窓に、いま出ているページ（移り終わったものだけ。Source）。opener：開いた元のページ。
-/// 題の欄は、長いと後ろから切られるので、登録した名前を前に出し、ホスト名は後ろを残す。ページの題（document.title）は使わない（ページが好きに書けるため）
-fn popup_title(url: &str, opener: &str) -> String {
+/// ログインのポップアップの窓の題。url：その窓に、いま出ているページ（移り終わったものだけ。Source）。
+/// 題の欄は、長いと後ろから切られるので、登録した名前を前に（切らずに）出し、ホスト名は後ろを残す。ページの題（document.title）は使わない（ページが好きに書けるため）
+/// 空のページ（about:blank・まだ何も出ていないとき）には、サイトの名前を出さない（中身は、開いたタブの中のほかのサイトの枠も書けるため、開いた元の名前も出さない）
+fn popup_title(url: &str) -> String {
     match site_of(url) {
         Some((site, None)) => format!("ログイン － {site}"),
         Some((site, Some(host))) => format!("ログイン － {site}（{}）", tail_of(&host, 60)),
-        None => match site_of(opener) {
-            Some((site, _)) => format!("ログイン － 空のページ（開いた元：{site}）"),
-            None => "ログイン － 空のページ".into(),
-        },
+        None if url.is_empty() || url == "about:blank" => "ログイン － 空のページ（出どころは分かりません）".into(),
+        None => "ログイン － 出どころの分からないページ".into(),
     }
 }
 
@@ -328,8 +333,7 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
     let emit_w = me.emit.clone();
     let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
     // 窓の題には、いまのサイトの名前を出す（どのサイトの窓かを、人が見分けられるように）。はじめは空のページ
-    let opener = source_of(&features.opener.webview);
-    let hwnd = popup_window::create(owner, &popup_title("", &opener), w, h, visible)?;
+    let hwnd = popup_window::create(owner, &popup_title(""), w, h, visible)?;
     let (cw, ch) = popup_window::client_size(hwnd);
     let built = WebViewBuilder::new()
         .with_environment(env)
@@ -372,7 +376,7 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
         let _ = core.add_SourceChanged(
             &webview2_com::SourceChangedEventHandler::create(Box::new(move |wv, _| {
                 if let Some(wv) = wv {
-                    popup_window::set_title(key, &popup_title(&source_of(&wv), &opener));
+                    popup_window::set_title(key, &popup_title(&source_of(&wv)));
                 }
                 Ok(())
             })),
@@ -922,7 +926,7 @@ mod tests {
 
     #[test]
     fn popup_titles_show_the_registered_name_first() {
-        let t = |u: &str| popup_title(u, "https://app.example.org/x");
+        let t = popup_title;
         for (u, want) in [
             ("https://example.com/login", "ログイン － example.com"),
             ("https://accounts.example.com/o/oauth2?x=1", "ログイン － example.com（accounts.example.com）"),
@@ -935,17 +939,27 @@ mod tests {
             ("http://127.0.0.1:18123/auth", "ログイン － 127.0.0.1:18123"),
             ("http://localhost:8080/", "ログイン － localhost:8080"),
             ("http://[::1]:8080/", "ログイン － [::1]:8080"),
-            // 空のページ・知らない形は、開いた元を出す
-            ("about:blank", "ログイン － 空のページ（開いた元：example.org）"),
-            ("", "ログイン － 空のページ（開いた元：example.org）"),
-            ("data:text/html,example.com", "ログイン － 空のページ（開いた元：example.org）"),
+            // blob: のページは、それを作ったサイト
+            ("blob:https://login.other.example/0b1c-22", "ログイン － other.example（login.other.example）"),
+            ("blob:http://127.0.0.1:18123/0b1c-22", "ログイン － 127.0.0.1:18123"),
+            // サイトの分からないもの
+            ("blob:null/0b1c-22", "ログイン － 出どころの分からないページ"),
+            ("data:text/html,example.com", "ログイン － 出どころの分からないページ"),
+            ("about:srcdoc", "ログイン － 出どころの分からないページ"),
+            ("こわれた URL", "ログイン － 出どころの分からないページ"),
+            // 空のページには、サイトの名前を出さない
+            ("about:blank", "ログイン － 空のページ（出どころは分かりません）"),
+            ("", "ログイン － 空のページ（出どころは分かりません）"),
         ] {
             assert_eq!(t(u), want, "{u}");
         }
-        assert_eq!(popup_title("about:blank", "about:blank"), "ログイン － 空のページ");
         // 国際化ドメインは xn-- の形
         let idn = t("https://例え.jp/");
         assert!(idn.starts_with("ログイン － xn--") && idn.ends_with(".jp"), "{idn}");
+        // 登録した名前は、長くても切らない
+        let long = format!("{}.example", "a".repeat(63));
+        assert_eq!(t(&format!("https://{long}/")), format!("ログイン － {long}"));
+        assert!(t(&format!("https://login.{long}/")).starts_with(&format!("ログイン － {long}（…")));
         // 長いサブドメインでも、登録した名前が前に出て、ホスト名は後ろが残る
         for sub in ["a".repeat(63), format!("{0}.{0}.{0}", "a".repeat(50)), "login".into()] {
             let t = t(&format!("https://accounts.example.com.{sub}.evil.example/"));

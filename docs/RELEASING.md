@@ -28,7 +28,7 @@ V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/ma
 1. リポジトリの直下で `npm install`（画面の xterm を `node_modules` から写すため）。
 2. `cd hub-rs` → `cargo test`（単体）→ `cargo build --release`。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
    - **配る exe は、`--features test-hooks` を付けずに作る**（付けると、試験用のしかけ〔画面で JavaScript を動かす〕が入る。付けた版は、計測などの手元の試験だけに使う）。
-   - 先に、公開の接尾辞の一覧（部品 `psl`。一覧は部品の版に入っている）を新しくする：`hub-rs/Cargo.toml` の `psl = "=…"` を、crates.io のいちばん新しい版に書き換え、`cargo test` を流して、`Cargo.lock` と一緒に PR で入れる。
+   - 先に、公開の接尾辞の一覧（部品 `psl`。一覧は部品の版に入っている）を新しくする：`hub-rs/Cargo.toml` の `psl = "=…"` を、crates.io のいちばん新しい版に書き換え、`cargo test` を流して、`Cargo.lock` と一緒に PR で入れる。この部品は、自動で数日ごとに版が出るので、上げるたびに前の版と比べて確かめ、PR に書く：① 持ち主が同じ ② `build = false` と `#![forbid(unsafe_code)]` のまま ③ 依存が `psl-types` だけ ④ 変わったのが `data/rules.txt` と `src/list.rs`（と版の番号）だけ。違えば、上げずに中を見る。
    - 画面（WebView2）の起動の設定の環境変数（`WEBVIEW2_…`）を使うのも、試験用の版だけ。配る exe は、起動のときに外す。
 3. 通しの試験は、2 つの exe に流す。
    - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`

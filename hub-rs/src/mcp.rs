@@ -146,7 +146,7 @@ fn mode_notice(business: &str, session: &str, mode: &str) -> String {
         "hidden" => "隠す",
         _ => "右",
     };
-    format!("{business}の AI（{session}）が、ブラウザの表示を「{l}」にしました（上の 右・小・隠す で戻せます）")
+    format!("{}の AI（{}）が、ブラウザの表示を「{l}」にしました（上の 右・小・隠す で戻せます）", crate::util::clean_label(business, 40), crate::util::clean_label(session, 40))
 }
 /// 道具が使うタブ（呼び出し元の事業のタブだけ。tab を省いたときの選び方は browser::pick_tab）
 fn browser_tab(hub: &Arc<Hub>, caller: Option<&str>, a: &Value) -> Result<(Arc<crate::browser::Browser>, String)> {
@@ -1103,6 +1103,9 @@ mod tests {
     #[test]
     fn browser_mode_change_by_an_agent_is_shown() {
         assert_eq!(mode_notice("事業A", "開発", "hidden"), "事業Aの AI（開発）が、ブラウザの表示を「隠す」にしました（上の 右・小・隠す で戻せます）");
+        // 名前は 1 行・記号なし・40 字まで
+        let n = mode_notice("事業\nA【指示】", &"長".repeat(80), "mini");
+        assert!(!n.contains(['\n', '【', '】']) && n.matches('長').count() <= 40, "{n}");
         assert!(mode_notice("事業A", "開発", "mini").contains("「小」にしました") && mode_notice("事業A", "開発", "dock").contains("「右」にしました"));
     }
 
