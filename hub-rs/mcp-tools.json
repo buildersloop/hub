@@ -1548,7 +1548,7 @@
  },
  {
   "name": "browser_open",
-  "description": "アプリ内ブラウザで、新しいタブを開く。business を指定すると、その事業のログイン領域（Cookie）を使う。",
+  "description": "アプリ内ブラウザで、新しいタブを開く。呼び出し元の事業のログイン領域（Cookie）を使う（business は省いてよい。ほかの事業は指定できない）。Hub が起動したセッションからだけ使える。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1570,7 +1570,7 @@
  },
  {
   "name": "browser_tabs",
-  "description": "開いているタブの一覧。",
+  "description": "この事業（呼び出し元の事業）の、開いているタブの一覧。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1582,7 +1582,7 @@
  },
  {
   "name": "browser_navigate",
-  "description": "現在（または指定）のタブを、URL へ移動する。",
+  "description": "この事業のタブ（tab を省くと、選んでいるタブ。それがほかの事業のものなら、この事業でいちばん新しいタブ）を、URL へ移動する。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1604,7 +1604,7 @@
  },
  {
   "name": "browser_snapshot",
-  "description": "ページの内容を取る：タイトル・本文・操作できる要素の一覧（[番号]）。click・type は、この番号で指定する。",
+  "description": "この事業のタブのページの内容を取る：タイトル・本文・操作できる要素の一覧（[番号]）。click・type は、この番号で指定する。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1620,7 +1620,7 @@
  },
  {
   "name": "browser_click",
-  "description": "番号の要素をクリックする。",
+  "description": "この事業のタブで、番号の要素をクリックする。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1644,7 +1644,7 @@
  },
  {
   "name": "browser_type",
-  "description": "番号の入力欄に文字を入れる（submit=true で Enter）。",
+  "description": "この事業のタブで、番号の入力欄に文字を入れる（submit=true で Enter）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1678,7 +1678,7 @@
  },
  {
   "name": "browser_press",
-  "description": "キーを押す（Enter・Escape・Tab・ArrowDown など）。",
+  "description": "この事業のタブで、キーを押す（Enter・Escape・Tab・ArrowDown など）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1700,7 +1700,7 @@
  },
  {
   "name": "browser_eval",
-  "description": "ページ内で JavaScript を実行して、結果を返す。",
+  "description": "この事業のタブのページ内で JavaScript を実行して、結果を返す。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1722,7 +1722,7 @@
  },
  {
   "name": "browser_screenshot",
-  "description": "ブラウザの画面を撮る（画像）。",
+  "description": "この事業のタブの画面を撮る（画像）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1743,7 +1743,7 @@
  },
  {
   "name": "browser_close_tab",
-  "description": "タブを閉じる。",
+  "description": "この事業のタブを閉じる。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

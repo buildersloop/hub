@@ -53,6 +53,36 @@ struct Tab {
     view: WebView,
 }
 
+/// タブの数の上限（ページが窓を開き続けても、タブが増え続けないように。人の「＋」も同じ）
+pub const MAX_TABS: usize = 30;
+fn tab_room(open: usize) -> Result<()> {
+    if open >= MAX_TABS {
+        bail!("タブは {MAX_TABS} までです。使わないタブを閉じてから開いてください");
+    }
+    Ok(())
+}
+
+/// MCP の道具が使うタブを選ぶ（WebView なしで試せる形）。使えるのは、business（Hub が確かめた呼び出し元の事業）のタブだけ。
+///  - want（tab の指定）があれば、その事業のタブのときだけ（ほかの事業のタブ・無いタブは、同じ文で断る）
+///  - 省いたら、選んでいるタブがその事業のものならそれ、違えば、その事業でいちばん新しく開いたタブ
+pub fn pick_tab(tabs: &[TabInfo], business: &str, want: Option<&str>) -> Result<String> {
+    if let Some(w) = want.filter(|x| !x.is_empty()) {
+        return tabs
+            .iter()
+            .find(|t| t.id == w && t.business_id == business)
+            .map(|t| t.id.clone())
+            .ok_or_else(|| anyhow!("そのタブはありません（使えるのは、この事業のタブだけ。browser_tabs で確かめる）"));
+    }
+    if let Some(t) = tabs.iter().find(|t| t.active && t.business_id == business) {
+        return Ok(t.id.clone());
+    }
+    tabs.iter()
+        .rev()
+        .find(|t| t.business_id == business)
+        .map(|t| t.id.clone())
+        .ok_or_else(|| anyhow!("この事業のタブが開いていません（browser_open で開く）"))
+}
+
 thread_local! {
     /// 画面の糸だけが触る：タブの webview と、プロファイルの文脈
     static TABS: RefCell<Vec<Tab>> = const { RefCell::new(Vec::new()) };
@@ -162,11 +192,12 @@ mod popup_window {
 /// タブとポップアップに共通の守り（wry の外の、WebView2 の知らせ）：
 ///  - 外部のアプリを開く（mailto: 以外のアプリの呼び出し・iframe の中のものも）→ 断る
 ///  - 画面の共有（getDisplayMedia）を始める → 断る（権限の要求とは別の知らせで来るため）
-/// 古い WebView2 で、その知らせが無いときは、付けない（WebView2 の既定の確認が出る）
+/// 古い WebView2 で、その知らせが無いときは、付けない（WebView2 の既定の確認が出る）。両方を付けられたら true
 #[cfg(windows)]
-fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
+fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> bool {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_18, ICoreWebView2_27};
     use windows_core::Interface;
+    let mut all = true;
     unsafe {
         let mut token = 0i64;
         if let Ok(w) = core.cast::<ICoreWebView2_18>() {
@@ -179,6 +210,8 @@ fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
                 })),
                 &mut token,
             );
+        } else {
+            all = false;
         }
         if let Ok(w) = core.cast::<ICoreWebView2_27>() {
             let _ = w.add_ScreenCaptureStarting(
@@ -190,7 +223,18 @@ fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
                 })),
                 &mut token,
             );
+        } else {
+            all = false;
         }
+    }
+    all
+}
+
+/// harden を付けられなかったことを、画面に 1 回だけ知らせる（黙って弱い守りで動かさない）
+static HARDEN_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn warn_not_hardened(emit: &Emit) {
+    if !HARDEN_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        (emit)("ui:notice", json!(["WebView2 が古いため、アプリ内ブラウザの守りの一部（外部のアプリの呼び出し・画面の共有を断る）を付けられませんでした。それらは WebView2 の確認が出ます。Windows の更新で WebView2 を新しくしてください。"]));
     }
 }
 
@@ -224,6 +268,7 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
     let _building = BuildingGuard::new();
     let (w, h) = features.size.map(|s| (s.width.clamp(300.0, 1600.0) as i32, s.height.clamp(300.0, 1200.0) as i32)).unwrap_or((540, 760));
     let emit = me.emit.clone();
+    let emit_w = me.emit.clone();
     let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
     let hwnd = popup_window::create(owner, w, h, visible)?;
     let (cw, ch) = popup_window::client_size(hwnd);
@@ -258,7 +303,9 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
         return None;
     }
     let core = view.webview();
-    harden(&core);
+    if !harden(&core) {
+        warn_not_hardened(&emit_w);
+    }
     // ページが window.close() を呼んだら、窓を閉じる
     unsafe {
         let key = hwnd as isize;
@@ -375,6 +422,14 @@ impl Browser {
             t
         }).collect()
     }
+    /// その事業のタブだけの一覧（MCP の browser_tabs）
+    pub fn info_of(&self, business: &str) -> Vec<TabInfo> {
+        self.info().into_iter().filter(|t| t.business_id == business).collect()
+    }
+    /// MCP の道具が使うタブ（その事業のものだけ。pick_tab）
+    pub fn tab_for(&self, business: &str, want: Option<&str>) -> Result<String> {
+        pick_tab(&self.info(), business, want)
+    }
     fn changed(&self) {
         (self.emit)("browser:tabs", json!([self.info()]));
     }
@@ -457,6 +512,8 @@ impl Browser {
             // 事業ごとのプロファイル（ログイン・Cookie を分ける）。名前は英数字・_・- だけ
             let profile: String = format!("biz-{biz}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
             let info = me.info.clone();
+            // 数の確かめと追加は、どちらも画面の糸で行う（同時に開いても、上限を超えない）
+            tab_room(info.lock().len())?;
             let emit = me.emit.clone();
             let (i1, i2, i3) = (id2.clone(), id2.clone(), id2.clone());
             let (info1, info2) = (info.clone(), info.clone());
@@ -531,10 +588,11 @@ impl Browser {
                 }
             })
             .map_err(|e| anyhow!("ブラウザを開けません：{e}"))?;
-            harden(&view.webview());
+            if !harden(&view.webview()) {
+                warn_not_hardened(&emit);
+            }
             TABS.with(|t| t.borrow_mut().push(Tab { id: id2.clone(), view }));
             info.lock().push(TabInfo { id: id2.clone(), business_id: biz, title: "(読み込み中)".into(), url: url2, active: true, loading: true, can_go_back: false, can_go_forward: false });
-            let _ = emit;
             Ok(())
         })??;
         *self.active.lock() = Some(id.clone());
@@ -757,5 +815,37 @@ mod tests {
         assert_eq!(key_info("Space").unwrap()["key"], " ");
         assert_eq!(key_info("a").unwrap()["code"], "KeyA");
         assert!(key_info("F13").is_err());
+    }
+
+    fn tab(id: &str, biz: &str, active: bool) -> TabInfo {
+        TabInfo { id: id.into(), business_id: biz.into(), title: String::new(), url: String::new(), active, loading: false, can_go_back: false, can_go_forward: false }
+    }
+
+    #[test]
+    fn mcp_tabs_stay_in_callers_business() {
+        // 選んでいるのは事業 alpha のタブ（人が画面で選んだ・ほかの事業の AI が開いた）
+        let tabs = vec![tab("a1", "alpha", false), tab("b1", "beta", false), tab("b2", "beta", false), tab("a2", "alpha", true)];
+        // 指定：その事業のタブだけ
+        assert_eq!(pick_tab(&tabs, "beta", Some("b1")).unwrap(), "b1");
+        let other = pick_tab(&tabs, "beta", Some("a1")).unwrap_err().to_string();
+        let missing = pick_tab(&tabs, "beta", Some("nope")).unwrap_err().to_string();
+        assert_eq!(other, missing, "ほかの事業のタブと無いタブを、同じ文で断る");
+        // 省いた：選んでいるタブがほかの事業なら、その事業でいちばん新しいタブ（ほかの事業のタブは使わない）
+        assert_eq!(pick_tab(&tabs, "beta", None).unwrap(), "b2");
+        assert_eq!(pick_tab(&tabs, "beta", Some("")).unwrap(), "b2");
+        // 選んでいるタブがその事業のものなら、それ
+        assert_eq!(pick_tab(&tabs, "alpha", None).unwrap(), "a2");
+        // その事業のタブが無い
+        assert!(pick_tab(&tabs, "gamma", None).is_err());
+        assert!(pick_tab(&tabs, "gamma", Some("a1")).is_err());
+        assert!(pick_tab(&[], "beta", None).is_err());
+    }
+
+    #[test]
+    fn tab_limit() {
+        assert!(tab_room(0).is_ok());
+        assert!(tab_room(MAX_TABS - 1).is_ok());
+        assert!(tab_room(MAX_TABS).is_err());
+        assert!(tab_room(MAX_TABS + 5).is_err());
     }
 }
