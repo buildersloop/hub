@@ -1548,7 +1548,7 @@
  },
  {
   "name": "browser_open",
-  "description": "アプリ内ブラウザで、新しいタブを開く。business を指定すると、その事業のログイン領域（Cookie）を使う。",
+  "description": "アプリ内ブラウザで、新しいタブを開く。呼び出し元の事業のログイン領域（Cookie）を使う（business は省いてよい。ほかの事業は指定できない）。Hub が起動したセッションからだけ使える。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1570,7 +1570,7 @@
  },
  {
   "name": "browser_tabs",
-  "description": "開いているタブの一覧。",
+  "description": "この事業（呼び出し元の事業）の、開いているタブの一覧。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -1582,7 +1582,7 @@
  },
  {
   "name": "browser_navigate",
-  "description": "現在（または指定）のタブを、URL へ移動する。",
+  "description": "この事業のタブ（tab を省くと、選んでいるタブ。それがほかの事業のものなら、この事業でいちばん新しいタブ）を、URL へ移動する。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

@@ -124,6 +124,29 @@ pub fn call_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) ->
     }
 }
 
+/// アプリ内ブラウザの道具が使う事業（WebView・Hub なしで試せる形）：Hub が確かめた呼び出し元の事業だけ。
+/// 共通の合言葉（呼び出し元が分からない）からは使えない。ほかの事業の指定は断る（全体・戦略も例外にしない）
+fn browser_scope(caller_business: Option<&str>, given: Option<&str>) -> Result<String> {
+    let Some(b) = caller_business.filter(|x| !x.is_empty()) else {
+        bail!("アプリ内ブラウザの道具は、Hub が起動したセッションからだけ使えます（共通の合言葉では使えません）");
+    };
+    match given.filter(|x| !x.is_empty()) {
+        Some(g) if g != b => bail!("ほかの事業のブラウザは使えません（使えるのは、この事業「{b}」のタブだけ）"),
+        _ => Ok(b.to_string()),
+    }
+}
+fn browser_business(hub: &Arc<Hub>, caller: Option<&str>, given: Option<&str>) -> Result<String> {
+    let biz = caller.and_then(|c| hub.session(c)).map(|s| s.business_id);
+    browser_scope(biz.as_deref(), given)
+}
+/// 道具が使うタブ（呼び出し元の事業のタブだけ。tab を省いたときの選び方は browser::pick_tab）
+fn browser_tab(hub: &Arc<Hub>, caller: Option<&str>, a: &Value) -> Result<(Arc<crate::browser::Browser>, String)> {
+    let biz = browser_business(hub, caller, sv(a, "business"))?;
+    let b = crate::browser::get()?;
+    let tab = b.tab_for(&biz, sv(a, "tab"))?;
+    Ok((b, tab))
+}
+
 fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Result<Value> {
     Ok(match name {
         "hub_overview" => text(hub.overview(false)),
@@ -394,15 +417,23 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let (from, verified) = sender_of(hub, caller, sv(a, "from"), "from")?;
             text(hub.start_setup_agent_v(sv(a, "task"), from.as_deref(), verified, By::Agent)?)
         }
-        // ---- アプリ内ブラウザ（事業ごとにログインを分離。http／https のみ）
+        // ---- アプリ内ブラウザ（事業ごとにログインを分離。http／https のみ）。
+        // 使えるのは、Hub が確かめた呼び出し元の事業のタブだけ（browser_business・browser_tab。共通の合言葉からは使えない）
         "browser_open" => {
-            let biz = sv(a, "business").filter(|x| !x.is_empty()).map(String::from).unwrap_or_else(|| hub.current_business());
+            let biz = browser_business(hub, caller, sv(a, "business"))?;
             text(json!({ "tab": crate::browser::get()?.open_tab(req(a, "url")?, &biz)? }))
         }
-        "browser_tabs" => text(json!(crate::browser::get()?.info())),
-        "browser_navigate" => text(crate::browser::get()?.navigate(req(a, "url")?, sv(a, "tab"))?),
+        "browser_tabs" => {
+            let biz = browser_business(hub, caller, sv(a, "business"))?;
+            text(json!(crate::browser::get()?.info_of(&biz)))
+        }
+        "browser_navigate" => {
+            let (b, tab) = browser_tab(hub, caller, a)?;
+            text(b.navigate(req(a, "url")?, Some(&tab))?)
+        }
         "browser_snapshot" => {
-            let s = crate::browser::get()?.snapshot(sv(a, "tab"))?;
+            let (b, tab) = browser_tab(hub, caller, a)?;
+            let s = b.snapshot(Some(&tab))?;
             let items: Vec<String> = s["items"].as_array().map(|x| x.iter().filter_map(|i| i.as_str().map(String::from)).collect()).unwrap_or_default();
             text(format!(
                 "URL: {}\nタイトル: {}\n\n--- 操作できる要素 ---\n{}\n\n--- 本文 ---\n{}",
@@ -412,25 +443,43 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
                 s["text"].as_str().unwrap_or("")
             ))
         }
-        "browser_click" => text(crate::browser::get()?.click(a.get("ref").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("ref が必要です"))?, sv(a, "tab"))?),
-        "browser_type" => text(crate::browser::get()?.type_text(
-            a.get("ref").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("ref が必要です"))?,
-            req(a, "text")?,
-            a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),
-            a.get("clear").and_then(|v| v.as_bool()) != Some(false),
-            sv(a, "tab"),
-        )?),
-        "browser_press" => text(crate::browser::get()?.press(req(a, "key")?, sv(a, "tab"))?),
-        "browser_eval" => text(crate::browser::get()?.evaluate(req(a, "code")?, sv(a, "tab"))?.to_string()),
+        "browser_click" => {
+            let (b, tab) = browser_tab(hub, caller, a)?;
+            text(b.click(a.get("ref").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("ref が必要です"))?, Some(&tab))?)
+        }
+        "browser_type" => {
+            let (b, tab) = browser_tab(hub, caller, a)?;
+            text(b.type_text(
+                a.get("ref").and_then(|v| v.as_i64()).ok_or_else(|| anyhow!("ref が必要です"))?,
+                req(a, "text")?,
+                a.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),
+                a.get("clear").and_then(|v| v.as_bool()) != Some(false),
+                Some(&tab),
+            )?)
+        }
+        "browser_press" => {
+            let (b, tab) = browser_tab(hub, caller, a)?;
+            text(b.press(req(a, "key")?, Some(&tab))?)
+        }
+        "browser_eval" => {
+            let (b, tab) = browser_tab(hub, caller, a)?;
+            text(b.evaluate(req(a, "code")?, Some(&tab))?.to_string())
+        }
         "browser_screenshot" => {
+            let (b, tab) = browser_tab(hub, caller, a)?;
             let w = a.get("width").and_then(|v| v.as_u64()).map(|n| n.clamp(300, 1600) as u32).unwrap_or(900);
-            json!({ "content": [{ "type": "image", "data": crate::browser::get()?.screenshot(sv(a, "tab"), w)?, "mimeType": "image/png" }] })
+            json!({ "content": [{ "type": "image", "data": b.screenshot(Some(&tab), w)?, "mimeType": "image/png" }] })
         }
         "browser_close_tab" => {
-            crate::browser::get()?.close_tab(req(a, "tab")?)?;
+            let biz = browser_business(hub, caller, sv(a, "business"))?;
+            let b = crate::browser::get()?;
+            let tab = b.tab_for(&biz, Some(req(a, "tab")?))?;
+            b.close_tab(&tab)?;
             text("閉じました")
         }
         "browser_mode" => {
+            // 表示の切り替えも、Hub が起動したセッションからだけ（事業は問わない）
+            browser_business(hub, caller, None)?;
             let m = req(a, "mode")?;
             if !["dock", "mini", "hidden"].contains(&m) {
                 bail!("mode は dock／mini／hidden");
@@ -993,5 +1042,51 @@ mod tests {
         assert_eq!(props, vec!["coordination"]);
         let claim = TOOLS.iter().find(|t| t["name"] == json!("work_claim")).unwrap();
         assert!(claim["description"].as_str().unwrap().contains("相対パスは、自分の作業フォルダからの場所になる"));
+    }
+
+    #[test]
+    fn browser_scope_is_callers_business() {
+        // 共通の合言葉（呼び出し元が分からない）からは使えない
+        assert!(browser_scope(None, None).unwrap_err().to_string().contains("共通の合言葉では使えません"));
+        assert!(browser_scope(None, Some("beta")).is_err());
+        assert!(browser_scope(Some(""), None).is_err());
+        // 省いた・空・同じ事業 → 呼び出し元の事業
+        assert_eq!(browser_scope(Some("beta"), None).unwrap(), "beta");
+        assert_eq!(browser_scope(Some("beta"), Some("")).unwrap(), "beta");
+        assert_eq!(browser_scope(Some("beta"), Some("beta")).unwrap(), "beta");
+        // ほかの事業は断る（全体・戦略の呼び出し元も、例外にしない）
+        assert!(browser_scope(Some("beta"), Some("alpha")).unwrap_err().to_string().contains("ほかの事業"));
+        assert!(browser_scope(Some("strategy"), Some("alpha")).is_err());
+    }
+
+    #[test]
+    fn every_browser_tool_checks_the_caller_first() {
+        let (hub, d, a, _b) = mk_hub2();
+        let biz = hub.session(&a).unwrap().business_id;
+        let args = json!({ "url": "https://example.com/", "tab": "t", "ref": 1, "text": "x", "key": "Enter", "code": "1", "mode": "mini" });
+        let names: Vec<String> = TOOLS.iter().filter_map(|t| t["name"].as_str()).filter(|n| n.starts_with("browser_")).map(String::from).collect();
+        assert_eq!(names.len(), 11);
+        for n in &names {
+            // 共通の合言葉：ブラウザに触る前に断る（試験ではブラウザが無いので、触れば「準備がまだ」になる）
+            let e = run_tool(&hub, n, &args, None).unwrap_err().to_string();
+            assert!(e.contains("共通の合言葉では使えません"), "{n}: {e}");
+            // 確かめた呼び出し元が、ほかの事業を指定 → 断る（browser_mode は事業を問わない）
+            let mut other = args.clone();
+            other["business"] = json!("other-business");
+            let r = run_tool(&hub, n, &other, Some(&a));
+            if n == "browser_mode" {
+                assert!(r.unwrap_err().to_string().contains("準備がまだ"), "{n}");
+            } else {
+                assert!(r.unwrap_err().to_string().contains("ほかの事業"), "{n}");
+            }
+            // 確かめた呼び出し元の事業：検査を通り、ブラウザへ進む
+            let mut own = args.clone();
+            own["business"] = json!(biz);
+            let e = run_tool(&hub, n, &own, Some(&a)).unwrap_err().to_string();
+            assert!(e.contains("準備がまだ"), "{n}: {e}");
+            // 知らないセッション（片付けた・消えた）も、共通の合言葉と同じに断る
+            assert!(run_tool(&hub, n, &args, Some("no-such-session")).unwrap_err().to_string().contains("共通の合言葉では使えません"), "{n}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

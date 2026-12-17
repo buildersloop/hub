@@ -55,8 +55,9 @@ document.getElementById('ua').textContent = navigator.userAgent;</script></body>
 const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-bin-'));
 // 事業の作業フォルダ（Hub のデータのフォルダの親・中は、作業フォルダにできないため、別に作る）
 const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-work-'));
-// `claude agents --json`（会話の状態）には、fakeBin の agents.json を返す（無ければ空の一覧）
-fs.writeFileSync(path.join(fakeBin, 'claude.cmd'), '@echo off\r\nif /i "%~1"=="agents" goto agents\r\necho FAKE-CLAUDE ' + 'x'.repeat(240) + '\r\npowershell -NoLogo -NoProfile\r\nexit /b\r\n:agents\r\nif exist "%~dp0agents.json" (type "%~dp0agents.json") else (echo [])\r\n');
+// `claude agents --json`（会話の状態）には、fakeBin の agents.json を返す（無ければ空の一覧）。
+// Hub が渡したセッションごとの合言葉（BLH_HUB_TOKEN）は、fakeBin の tok-<セッション ID>.txt に書く（確かめた呼び出し元として MCP を呼ぶ試験に使う）
+fs.writeFileSync(path.join(fakeBin, 'claude.cmd'), '@echo off\r\nif /i "%~1"=="agents" goto agents\r\nif defined BLH_HUB_TOKEN if defined BL_HUB_SESSION (>"%~dp0tok-%BL_HUB_SESSION%.txt" echo %BLH_HUB_TOKEN%)\r\necho FAKE-CLAUDE ' + 'x'.repeat(240) + '\r\npowershell -NoLogo -NoProfile\r\nexit /b\r\n:agents\r\nif exist "%~dp0agents.json" (type "%~dp0agents.json") else (echo [])\r\n');
 const HUMAN_SHELL = 'e2e00000-0000-4000-8000-000000000001';
 // V10 の全社の組織（Rust 版の V10 以降で確かめる）：全社の事業 orghq・社長・開発部長、事業 orgapp の課・課長・課員・片付けた課員
 // 役を付けるのは人の画面（IPC の org:*）だけで、通しの試験（MCP）からは付けられないので、人が付けたあとの hub.json を入れておく
@@ -65,7 +66,8 @@ const orgSess = (id, biz, name, dept, extra = {}) => ({ id, businessId: biz, kin
 
 // 試験用の事業（公開の初期設定は見本 1 件だけなので、試験は自前の事業を、先に入れておく）
 fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
-  settings: { token: require('crypto').randomBytes(24).toString('hex') },
+  // mcpOverride：Hub の MCP をセッションに渡す（配る版の初回の起動と同じ。Rust 版はセッションごとの合言葉、V8 は共通の合言葉を渡す）
+  settings: { token: require('crypto').randomBytes(24).toString('hex'), mcpOverride: true },
   ui: { currentBusiness: 'alpha' },
   businesses: [
     { id: 'alpha', name: '事業A', color: '#c586c0', cwd: WORK, links: [], presets: [], note: '' },
@@ -199,64 +201,119 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
   list = JSON.parse(txt(await call('session_list')));
   check('片付けると、一覧から消える', !list.some((s) => s.id === s1.id));
 
-  // ---- ブラウザ
-  const o = JSON.parse(txt(await call('browser_open', { url: 'http://127.0.0.1:18123/', business: 'beta' })));
+  // ---- ブラウザ（Rust 版：使えるのは、Hub が確かめた呼び出し元の事業のタブだけ。共通の合言葉からは使えない）
+  // 疑似の claude が受け取ったセッションごとの合言葉で、その事業の AI として呼ぶ。合言葉の無い版（V8）は、共通の合言葉のまま
+  const agentClient = async (business, name) => {
+    const s = JSON.parse(txt(await call('session_create', { business, name })));
+    const f = path.join(fakeBin, `tok-${s.id}.txt`);
+    for (let i = 0; i < 60 && !fs.existsSync(f); i++) await sleep(250);
+    if (!fs.existsSync(f)) return { id: s.id, call: null };
+    const tok = fs.readFileSync(f, 'utf8').trim();
+    if (tok === token) {   // V8：共通の合言葉が渡る（呼び出し元を確かめられない版）。共通の合言葉のまま試す
+      await call('session_stop', { id: s.id });
+      await call('session_archive', { id: s.id });
+      return { id: s.id, call: null };
+    }
+    const c = new Client({ name: 'e2e-' + business, version: '1.0.0' });
+    await c.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${tok}` } } }));
+    return { id: s.id, client: c, call: async (n, a = {}) => c.callTool({ name: n, arguments: a }) };
+  };
+  const agB = await agentClient('beta', 'e2e ブラウザの AI（B）');
+  const scoped = !!agB.call;
+  const bcall = scoped ? agB.call : call;
+  if (scoped) {
+    let cr = await call('browser_open', { url: 'http://127.0.0.1:18123/', business: 'beta' });
+    check('共通の合言葉からは、ブラウザの道具を使えない', cr.isError === true && /共通の合言葉/.test(txt(cr)), txt(cr));
+    cr = await bcall('browser_open', { url: 'http://127.0.0.1:18123/', business: 'alpha' });
+    check('ほかの事業のブラウザは開けない', cr.isError === true && /ほかの事業/.test(txt(cr)), txt(cr));
+  } else {
+    console.log('SKIP ブラウザの道具の事業の限り（セッションごとの合言葉が無い版）');
+  }
+  const o = JSON.parse(txt(await bcall('browser_open', { url: 'http://127.0.0.1:18123/', business: 'beta' })));
   await sleep(1500);
-  const tabs = JSON.parse(txt(await call('browser_tabs')));
+  const tabs = JSON.parse(txt(await bcall('browser_tabs')));
   check('ブラウザのタブが開き、タイトルが取れる', tabs.length === 1 && tabs[0].title === '試験ページ', JSON.stringify(tabs[0]));
-  const snap = txt(await call('browser_snapshot'));
+  const snap = txt(await bcall('browser_snapshot'));
   check('スナップショットに、要素の番号と本文が出る', /\[1\] input/.test(snap) && /\[2\] button.*実行/.test(snap) && /Hub 試験/.test(snap), snap.slice(0, 300));
-  await call('browser_type', { ref: 1, text: 'こんにちは' });
-  await call('browser_click', { ref: 2 });
+  await bcall('browser_type', { ref: 1, text: 'こんにちは' });
+  await bcall('browser_click', { ref: 2 });
   await sleep(500);
-  const ev = txt(await call('browser_eval', { code: "document.getElementById('out').textContent" }));
+  const ev = txt(await bcall('browser_eval', { code: "document.getElementById('out').textContent" }));
   check('入力とクリックが効く（ページの表示が変わる）', ev.includes('押された:こんにちは'), ev);
-  const shot = await call('browser_screenshot', {});
+  const shot = await bcall('browser_screenshot', {});
   const img = shot.content.find((c) => c.type === 'image');
   check('ブラウザの画面を撮れる（PNG）', img && img.data.length > 2000, img ? img.data.length : 'なし：' + txt(shot));
   if (img) fs.writeFileSync(path.join(OUT, 'e2e-browser.png'), Buffer.from(img.data, 'base64'));
   // ---- ログインの流れ：ブラウザの名乗り・ポップアップ（window.opener で結果が返る）
-  await call('browser_navigate', { url: 'http://127.0.0.1:18123/auth' });
+  await bcall('browser_navigate', { url: 'http://127.0.0.1:18123/auth' });
   await sleep(1200);
-  const ua = txt(await call('browser_eval', { code: 'navigator.userAgent' }));
+  const ua = txt(await bcall('browser_eval', { code: 'navigator.userAgent' }));
   check('ブラウザの名乗りに「Electron」が入らない（Google・X のログイン拒否の対策）', !/Electron|buildersloop/i.test(ua) && /Chrome\//.test(ua), ua);
-  const snap2 = txt(await call('browser_snapshot'));
+  const snap2 = txt(await bcall('browser_snapshot'));
   const loginRef = Number((snap2.match(/\[(\d+)\] button.*ポップアップでログイン/) || [])[1]);
-  await call('browser_click', { ref: loginRef });
+  await bcall('browser_click', { ref: loginRef });
   let authText = '';
-  for (let i = 0; i < 20 && !authText.includes('LOGIN-OK'); i++) { await sleep(300); authText = txt(await call('browser_eval', { code: "document.getElementById('auth').textContent" })); }
+  for (let i = 0; i < 20 && !authText.includes('LOGIN-OK'); i++) { await sleep(300); authText = txt(await bcall('browser_eval', { code: "document.getElementById('auth').textContent" })); }
   check('ポップアップの認証の結果が、元のページへ返る（window.opener）', authText.includes('LOGIN-OK'), authText);
   check('ポップアップ側のブラウザの名乗りにも「Electron」が入らない', authText.includes('LOGIN-OK:false'), authText);
   // ポップアップ（子ウィンドウ）の中でも、タブと同じ守りが効く：権限の要求は断る・http／https 以外へ移れない・さらに開く窓はタブ（か元のタブ）で開く
-  await call('browser_navigate', { url: 'http://127.0.0.1:18123/popguard' });
+  await bcall('browser_navigate', { url: 'http://127.0.0.1:18123/popguard' });
   await sleep(800);
-  const gref = Number((txt(await call('browser_snapshot')).match(/\[(\d+)\] button.*子を開く/) || [])[1]);
-  const gTab = (JSON.parse(txt(await call('browser_tabs'))).find((t) => t.active) || {}).id;   // 子が開くタブが前面に来ても、元のタブを読む
-  await call('browser_click', { ref: gref, tab: gTab });
+  const gref = Number((txt(await bcall('browser_snapshot')).match(/\[(\d+)\] button.*子を開く/) || [])[1]);
+  const gTab = (JSON.parse(txt(await bcall('browser_tabs'))).find((t) => t.active) || {}).id;   // 子が開くタブが前面に来ても、元のタブを読む
+  await bcall('browser_click', { ref: gref, tab: gTab });
   let gText = '';
-  for (let i = 0; i < 30 && !gText.includes('PROTO:'); i++) { await sleep(300); gText = txt(await call('browser_eval', { code: "document.getElementById('out').textContent", tab: gTab })); }
+  for (let i = 0; i < 30 && !gText.includes('PROTO:'); i++) { await sleep(300); gText = txt(await bcall('browser_eval', { code: "document.getElementById('out').textContent", tab: gTab })); }
   check('ポップアップの中の権限の要求も、断られる', /PERM:denied/.test(gText), gText);
   check('ポップアップの中から、http／https 以外へは移れない', /PROTO:http:/.test(gText), gText);
   // 2 つ目の子：さらに開く窓（V8 は元のタブを移し、V9 は新しいタブで開く。どちらも、窓は増えない）
-  const gref2 = Number((txt(await call('browser_snapshot', { tab: gTab })).match(/\[(\d+)\] button.*子から窓を開く/) || [])[1]);
-  await call('browser_click', { ref: gref2, tab: gTab });
+  const gref2 = Number((txt(await bcall('browser_snapshot', { tab: gTab })).match(/\[(\d+)\] button.*子から窓を開く/) || [])[1]);
+  await bcall('browser_click', { ref: gref2, tab: gTab });
   let popTabs = '';
-  for (let i = 0; i < 15 && !popTabs.includes('from=popup'); i++) { await sleep(300); popTabs = txt(await call('browser_tabs')); }
+  for (let i = 0; i < 15 && !popTabs.includes('from=popup'); i++) { await sleep(300); popTabs = txt(await bcall('browser_tabs')); }
   check('ポップアップの中から開く窓は、窓にせず、タブで開く', popTabs.includes('from=popup'), popTabs.slice(0, 200));
-  await call('browser_navigate', { url: 'http://127.0.0.1:18123/perm' });
+  await bcall('browser_navigate', { url: 'http://127.0.0.1:18123/perm' });
   let perm = '';
-  for (let i = 0; i < 20 && !(/N:\w/.test(perm) && /G:\w/.test(perm)); i++) { await sleep(300); perm = txt(await call('browser_eval', { code: "document.getElementById('n').textContent + ' ' + document.getElementById('g').textContent" })); }
+  for (let i = 0; i < 20 && !(/N:\w/.test(perm) && /G:\w/.test(perm)); i++) { await sleep(300); perm = txt(await bcall('browser_eval', { code: "document.getElementById('n').textContent + ' ' + document.getElementById('g').textContent" })); }
   check('ページからの権限の要求（通知・位置情報）は、既定で断られる', /N:denied/.test(perm) && /G:1\b/.test(perm), perm);
   for (const bad of ['file:///C:/Windows/win.ini', 'javascript:alert(1)']) {
-    const rr = await call('browser_navigate', { url: bad });
+    const rr = await bcall('browser_navigate', { url: bad });
     check(`危険な URL は拒否（${bad.split(':')[0]}）`, rr.isError === true, txt(rr));
   }
-  await call('browser_mode', { mode: 'mini' });
+  if (scoped) {
+    // ほかの事業のタブ：一覧に出ない・指定しても使えない・閉じられない。tab を省いても、自分の事業のタブを使う
+    const agA = await agentClient('alpha', 'e2e ブラウザの AI（A）');
+    const oa = JSON.parse(txt(await agA.call('browser_open', { url: 'http://127.0.0.1:18123/next' })));   // いま選ばれているのは、事業A のタブ
+    await sleep(1000);
+    const tb = JSON.parse(txt(await bcall('browser_tabs')));
+    check('browser_tabs は、自分の事業のタブだけ', tb.length > 0 && tb.every((t) => t.businessId === 'beta') && !tb.some((t) => t.id === oa.tab), JSON.stringify(tb.map((t) => t.businessId)));
+    const ta = JSON.parse(txt(await agA.call('browser_tabs')));
+    check('ほかの事業の AI には、その事業のタブだけが見える', ta.length === 1 && ta[0].id === oa.tab && ta[0].businessId === 'alpha', JSON.stringify(ta));
+    let xr = await bcall('browser_eval', { code: 'location.pathname', tab: oa.tab });
+    check('ほかの事業のタブは、指定しても使えない', xr.isError === true && /そのタブはありません/.test(txt(xr)), txt(xr));
+    xr = await bcall('browser_close_tab', { tab: oa.tab });
+    check('ほかの事業のタブは、閉じられない', xr.isError === true, txt(xr));
+    xr = await bcall('browser_eval', { code: 'location.pathname' });
+    check('tab を省くと、選んでいるのがほかの事業のタブでも、自分の事業のタブを使う', !xr.isError && !/next/.test(txt(xr)), txt(xr));
+    xr = await agA.call('browser_eval', { code: 'location.pathname' });
+    check('自分の事業のタブは使える（事業A）', !xr.isError && /next/.test(txt(xr)), txt(xr));
+    xr = await agA.call('browser_close_tab', { tab: oa.tab });
+    check('自分の事業のタブは閉じられる', !xr.isError, txt(xr));
+    await agA.client.close();
+    await call('session_stop', { id: agA.id });
+    await call('session_archive', { id: agA.id });
+  }
+  await bcall('browser_mode', { mode: 'mini' });
   await sleep(500);
   const ui = await call('ui_screenshot', {});
   const uimg = ui.content.find((c) => c.type === 'image');
   check('アプリ全体の画面を撮れる', uimg && uimg.data.length > 5000, uimg ? uimg.data.length : 'なし');
   if (uimg) fs.writeFileSync(path.join(OUT, 'e2e-ui.png'), Buffer.from(uimg.data, 'base64'));
+  if (scoped) {
+    await agB.client.close();
+    await call('session_stop', { id: agB.id });
+    await call('session_archive', { id: agB.id });
+  }
 
   // ---- キー入力：権限の確認が出ていないときは Enter を送れる／出ているときは拒否
   const s3 = JSON.parse(txt(await call('session_create', { business: 'gamma', name: 'e2e キー' })));

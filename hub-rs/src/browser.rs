@@ -53,6 +53,45 @@ struct Tab {
     view: WebView,
 }
 
+/// タブの数の上限（ページが窓を開き続けても、タブが増え続けないように。人の「＋」も同じ）
+pub const MAX_TABS: usize = 30;
+fn tab_room(open: usize) -> Result<()> {
+    if open >= MAX_TABS {
+        bail!("タブは {MAX_TABS} までです。使わないタブを閉じてから開いてください");
+    }
+    Ok(())
+}
+
+/// MCP の道具が使うタブを選ぶ（WebView なしで試せる形）。使えるのは、business（Hub が確かめた呼び出し元の事業）のタブだけ。
+///  - want（tab の指定）があれば、その事業のタブのときだけ（ほかの事業のタブ・無いタブは、同じ文で断る）
+///  - 省いたら、選んでいるタブがその事業のものならそれ、違えば、その事業でいちばん新しく開いたタブ
+pub fn pick_tab(tabs: &[TabInfo], business: &str, want: Option<&str>) -> Result<String> {
+    if let Some(w) = want.filter(|x| !x.is_empty()) {
+        return tabs
+            .iter()
+            .find(|t| t.id == w && t.business_id == business)
+            .map(|t| t.id.clone())
+            .ok_or_else(|| anyhow!("そのタブはありません（使えるのは、この事業のタブだけ。browser_tabs で確かめる）"));
+    }
+    if let Some(t) = tabs.iter().find(|t| t.active && t.business_id == business) {
+        return Ok(t.id.clone());
+    }
+    tabs.iter()
+        .rev()
+        .find(|t| t.business_id == business)
+        .map(|t| t.id.clone())
+        .ok_or_else(|| anyhow!("この事業のタブが開いていません（browser_open で開く）"))
+}
+
+/// ポップアップの窓の題：「ログイン － ホスト名」（名乗りの部分 user@ は除き、国際化ドメインは xn-- の形で出す）
+fn popup_title(url: &str) -> String {
+    match url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| (h.chars().take(80).collect::<String>(), u.port()))) {
+        Some((h, Some(p))) => format!("ログイン － {h}:{p}"),
+        Some((h, None)) => format!("ログイン － {h}"),
+        None => "ログイン".into(),
+    }
+}
+
 thread_local! {
     /// 画面の糸だけが触る：タブの webview と、プロファイルの文脈
     static TABS: RefCell<Vec<Tab>> = const { RefCell::new(Vec::new()) };
@@ -72,7 +111,7 @@ mod popup_window {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, SetWindowTextW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
@@ -122,7 +161,7 @@ mod popup_window {
         ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
     }
     /// 窓を作る（owner：Hub の窓。visible：試験のときは出さない）
-    pub fn create(owner: isize, w: i32, h: i32, visible: bool) -> Option<HWND> {
+    pub fn create(owner: isize, w: i32, h: i32, visible: bool, title: &str) -> Option<HWND> {
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
             let class = wide(CLASS);
@@ -140,13 +179,19 @@ mod popup_window {
             };
             RegisterClassW(&wc); // 2 回目からは失敗するが、登録済みなのでよい
             let style = WS_OVERLAPPEDWINDOW | if visible { WS_VISIBLE } else { 0 };
-            let title = wide("ログイン");
+            let title = wide(title);
             let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, w, h, owner as HWND, std::ptr::null_mut(), hinst, std::ptr::null());
             if hwnd.is_null() {
                 None
             } else {
                 Some(hwnd)
             }
+        }
+    }
+    pub fn set_title(hwnd: isize, title: &str) {
+        let t = wide(title);
+        unsafe {
+            SetWindowTextW(hwnd as HWND, t.as_ptr());
         }
     }
     pub fn is_alive(hwnd: HWND) -> bool {
@@ -162,11 +207,12 @@ mod popup_window {
 /// タブとポップアップに共通の守り（wry の外の、WebView2 の知らせ）：
 ///  - 外部のアプリを開く（mailto: 以外のアプリの呼び出し・iframe の中のものも）→ 断る
 ///  - 画面の共有（getDisplayMedia）を始める → 断る（権限の要求とは別の知らせで来るため）
-/// 古い WebView2 で、その知らせが無いときは、付けない（WebView2 の既定の確認が出る）
+/// 古い WebView2 で、その知らせが無いときは、付けない（WebView2 の既定の確認が出る）。両方を付けられたら true
 #[cfg(windows)]
-fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
+fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> bool {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_18, ICoreWebView2_27};
     use windows_core::Interface;
+    let mut all = true;
     unsafe {
         let mut token = 0i64;
         if let Ok(w) = core.cast::<ICoreWebView2_18>() {
@@ -179,6 +225,8 @@ fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
                 })),
                 &mut token,
             );
+        } else {
+            all = false;
         }
         if let Ok(w) = core.cast::<ICoreWebView2_27>() {
             let _ = w.add_ScreenCaptureStarting(
@@ -190,7 +238,18 @@ fn harden(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
                 })),
                 &mut token,
             );
+        } else {
+            all = false;
         }
+    }
+    all
+}
+
+/// harden を付けられなかったことを、画面に 1 回だけ知らせる（黙って弱い守りで動かさない）
+static HARDEN_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn warn_not_hardened(emit: &Emit) {
+    if !HARDEN_WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        (emit)("ui:notice", json!(["WebView2 が古いため、アプリ内ブラウザの守りの一部（外部のアプリの呼び出し・画面の共有を断る）を付けられませんでした。それらは WebView2 の確認が出ます。Windows の更新で WebView2 を新しくしてください。"]));
     }
 }
 
@@ -203,7 +262,7 @@ fn deny_download(emit: &Emit, url: &str) -> bool {
 
 /// ポップアップの webview を作る（タブと同じ守りを付ける）。作れなければ None（そのときは、開かない）
 #[cfg(windows)]
-fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment, profile: String, business: String, features: &wry::NewWindowFeatures) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
+fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment, profile: String, business: String, url: &str, features: &wry::NewWindowFeatures) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
     use wry::WebViewBuilderExtWindows;
     struct BuildingGuard;
     impl BuildingGuard {
@@ -224,15 +283,24 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
     let _building = BuildingGuard::new();
     let (w, h) = features.size.map(|s| (s.width.clamp(300.0, 1600.0) as i32, s.height.clamp(300.0, 1200.0) as i32)).unwrap_or((540, 760));
     let emit = me.emit.clone();
+    let emit_w = me.emit.clone();
     let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
-    let hwnd = popup_window::create(owner, w, h, visible)?;
+    let hwnd = popup_window::create(owner, w, h, visible, &popup_title(url))?;
+    let title_key = hwnd as isize;
     let (cw, ch) = popup_window::client_size(hwnd);
     let built = WebViewBuilder::new()
         .with_environment(env)
         .with_profile_name(profile)
         .with_bounds(Rect { position: dpi::PhysicalPosition::new(0, 0).into(), size: dpi::PhysicalSize::new(cw, ch).into() })
-        // タブと同じ守り：移動は http／https だけ・権限の要求は断る・ダウンロードは断る・さらに開く窓はタブにする（窓は開かない）
-        .with_navigation_handler(|u| is_allowed_url(&u) || u == "about:blank")
+        // タブと同じ守り：移動は http／https だけ・権限の要求は断る・ダウンロードは断る・さらに開く窓はタブにする（窓は開かない）。
+        // 窓の題には、いまのサイトのホスト名を出す（どのサイトの窓かを、人が見分けられるように）
+        .with_navigation_handler(move |u| {
+            let ok = is_allowed_url(&u) || u == "about:blank";
+            if ok {
+                popup_window::set_title(title_key, &popup_title(&u));
+            }
+            ok
+        })
         .with_permission_handler(|_kind| PermissionResponse::Deny)
         .with_download_started_handler(move |u, _p| deny_download(&emit, &u))
         .with_new_window_req_handler(move |u, _f| {
@@ -258,7 +326,9 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
         return None;
     }
     let core = view.webview();
-    harden(&core);
+    if !harden(&core) {
+        warn_not_hardened(&emit_w);
+    }
     // ページが window.close() を呼んだら、窓を閉じる
     unsafe {
         let key = hwnd as isize;
@@ -375,6 +445,14 @@ impl Browser {
             t
         }).collect()
     }
+    /// その事業のタブだけの一覧（MCP の browser_tabs）
+    pub fn info_of(&self, business: &str) -> Vec<TabInfo> {
+        self.info().into_iter().filter(|t| t.business_id == business).collect()
+    }
+    /// MCP の道具が使うタブ（その事業のものだけ。pick_tab）
+    pub fn tab_for(&self, business: &str, want: Option<&str>) -> Result<String> {
+        pick_tab(&self.info(), business, want)
+    }
     fn changed(&self) {
         (self.emit)("browser:tabs", json!([self.info()]));
     }
@@ -457,6 +535,8 @@ impl Browser {
             // 事業ごとのプロファイル（ログイン・Cookie を分ける）。名前は英数字・_・- だけ
             let profile: String = format!("biz-{biz}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
             let info = me.info.clone();
+            // 数の確かめと追加は、どちらも画面の糸で行う（同時に開いても、上限を超えない）
+            tab_room(info.lock().len())?;
             let emit = me.emit.clone();
             let (i1, i2, i3) = (id2.clone(), id2.clone(), id2.clone());
             let (info1, info2) = (info.clone(), info.clone());
@@ -487,7 +567,7 @@ impl Browser {
                         if popup && ok {
                             // ログインのポップアップ：Hub が作る子ウィンドウ（同じ環境・同じプロファイル・タブと同じ守り）
                             let prof: String = format!("biz-{b}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-                            return match create_popup(m3.clone(), hwnd, features.opener.environment.clone(), prof, b, &features) {
+                            return match create_popup(m3.clone(), hwnd, features.opener.environment.clone(), prof, b, &u, &features) {
                                 Some(webview) => NewWindowResponse::Create { webview },
                                 None => NewWindowResponse::Deny,
                             };
@@ -531,10 +611,11 @@ impl Browser {
                 }
             })
             .map_err(|e| anyhow!("ブラウザを開けません：{e}"))?;
-            harden(&view.webview());
+            if !harden(&view.webview()) {
+                warn_not_hardened(&emit);
+            }
             TABS.with(|t| t.borrow_mut().push(Tab { id: id2.clone(), view }));
             info.lock().push(TabInfo { id: id2.clone(), business_id: biz, title: "(読み込み中)".into(), url: url2, active: true, loading: true, can_go_back: false, can_go_forward: false });
-            let _ = emit;
             Ok(())
         })??;
         *self.active.lock() = Some(id.clone());
@@ -757,5 +838,51 @@ mod tests {
         assert_eq!(key_info("Space").unwrap()["key"], " ");
         assert_eq!(key_info("a").unwrap()["code"], "KeyA");
         assert!(key_info("F13").is_err());
+    }
+
+    fn tab(id: &str, biz: &str, active: bool) -> TabInfo {
+        TabInfo { id: id.into(), business_id: biz.into(), title: String::new(), url: String::new(), active, loading: false, can_go_back: false, can_go_forward: false }
+    }
+
+    #[test]
+    fn mcp_tabs_stay_in_callers_business() {
+        // 選んでいるのは事業 alpha のタブ（人が画面で選んだ・ほかの事業の AI が開いた）
+        let tabs = vec![tab("a1", "alpha", false), tab("b1", "beta", false), tab("b2", "beta", false), tab("a2", "alpha", true)];
+        // 指定：その事業のタブだけ
+        assert_eq!(pick_tab(&tabs, "beta", Some("b1")).unwrap(), "b1");
+        let other = pick_tab(&tabs, "beta", Some("a1")).unwrap_err().to_string();
+        let missing = pick_tab(&tabs, "beta", Some("nope")).unwrap_err().to_string();
+        assert_eq!(other, missing, "ほかの事業のタブと無いタブを、同じ文で断る");
+        // 省いた：選んでいるタブがほかの事業なら、その事業でいちばん新しいタブ（ほかの事業のタブは使わない）
+        assert_eq!(pick_tab(&tabs, "beta", None).unwrap(), "b2");
+        assert_eq!(pick_tab(&tabs, "beta", Some("")).unwrap(), "b2");
+        // 選んでいるタブがその事業のものなら、それ
+        assert_eq!(pick_tab(&tabs, "alpha", None).unwrap(), "a2");
+        // その事業のタブが無い
+        assert!(pick_tab(&tabs, "gamma", None).is_err());
+        assert!(pick_tab(&tabs, "gamma", Some("a1")).is_err());
+        assert!(pick_tab(&[], "beta", None).is_err());
+    }
+
+    #[test]
+    fn tab_limit() {
+        assert!(tab_room(0).is_ok());
+        assert!(tab_room(MAX_TABS - 1).is_ok());
+        assert!(tab_room(MAX_TABS).is_err());
+        assert!(tab_room(MAX_TABS + 5).is_err());
+    }
+
+    #[test]
+    fn popup_titles() {
+        assert_eq!(popup_title("https://accounts.example.com/o/oauth2?x=1"), "ログイン － accounts.example.com");
+        // 名乗りの部分（user@）は出さず、本当の行き先を出す
+        assert_eq!(popup_title("https://accounts.example.com@evil.example/"), "ログイン － evil.example");
+        assert_eq!(popup_title("http://127.0.0.1:18123/auth"), "ログイン － 127.0.0.1:18123");
+        // 国際化ドメインは xn-- の形（見た目の似た文字で、別のサイトに見せかけられないように）
+        let idn = popup_title("https://例え.jp/");
+        assert!(idn.starts_with("ログイン － xn--") && idn.ends_with(".jp"), "{idn}");
+        assert_eq!(popup_title("about:blank"), "ログイン");
+        assert_eq!(popup_title(""), "ログイン");
+        assert!(popup_title(&format!("https://{}.example/", "a".repeat(200))).chars().count() < 100);
     }
 }
