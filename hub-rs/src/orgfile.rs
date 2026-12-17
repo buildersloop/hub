@@ -293,7 +293,7 @@ impl State {
             State::Changed => "Hub は、自動では直しません。中身を見て、「Hub の中身に戻す」か「外す」を押してください",
             State::Missing => "Hub が書いたファイルが、無くなっています。「Hub の中身に戻す」か「外す」を押してください",
             State::Tracked => "git に入っています。外に出ないように、git から外してください（git rm --cached）",
-            State::Moved => "作業フォルダが変わりました。前のフォルダに残っています。「Hub の中身に戻す」で、いまのフォルダに移します",
+            State::Moved => "作業フォルダが変わりました。前のフォルダに残っています。「Hub の中身に戻す」で、いまのフォルダに移します（前のフォルダに、Hub が書いていないものがあれば、移しません）",
             State::Unsure => "git に入っていないことを、いまは確かめられません",
             State::Error => "リンクになっているか、読めません",
         }
@@ -572,11 +572,18 @@ impl Hub {
             self.assert_safe_folder(&b.cwd)?;
             self.org_file_only_ours(&b.cwd, "")?;
         }
+        // 作業フォルダを変えた事業：前の場所の 2 つを外せるときだけ移す。外せないときは、新しい場所にも書かず、記録は前の場所のまま（⚠・止め・見回りを続ける）
+        let moved = rec.as_ref().filter(|_| !again);
+        if let Some(r) = moved {
+            self.org_file_removable(r).map_err(|e| anyhow!("前の作業フォルダのものを外せないので、移していません（いまの作業フォルダにも、書いていません）：{e}"))?;
+        }
         self.org_file_write(&b, rec.as_ref(), &rules)?;
-        // 作業フォルダを変えた事業：前の場所のものは、Hub が書いたままなら外す
-        if let Some(r) = rec.filter(|r| Hub::key(&r.dir) != Hub::key(&b.cwd)) {
-            if let Err(e) = self.org_file_delete(&b.id, &r) {
-                self.notice(&format!("前の作業フォルダの、組織のルールのファイルを外せませんでした：{e}"));
+        if let Some(r) = moved {
+            if let Err(e) = self.org_file_delete(&b.id, r) {
+                // 確かめたあとに外せなくなった：見張りを、前の場所に戻す（もう一度押せば、続きから移す）
+                self.store.data.lock().org_rule_files.insert(b.id.clone(), r.clone());
+                self.store.save();
+                bail!("いまの作業フォルダには書きましたが、前の作業フォルダのものを外せませんでした：{e}");
             }
         }
         self.audit("人", "org-rules", &format!("「{}」の作業フォルダに、組織のルールのファイルを置きました", clean_label(&b.name, 60)));
@@ -646,21 +653,28 @@ impl Hub {
         self.audit("人", "org-rules", &format!("事業（{id}）の作業フォルダから、組織のルールのファイルを外しました"));
         Ok(self.org_files())
     }
-    fn org_file_delete(&self, id: &str, rec: &OrgRuleFile) -> Result<()> {
-        let _g = self.org_file_lock.lock();
+    /// 置いた場所の 2 つのファイルを、外せるか（作業フォルダの検査・リンク・ほかのもの・読めるか）。外せるなら、Hub のフォルダ・場所の鍵・2 つの中身。フォルダごと無いときは None
+    #[allow(clippy::type_complexity)]
+    fn org_file_removable(&self, rec: &OrgRuleFile) -> Result<Option<(PathBuf, String, Option<Vec<u8>>, bool)>> {
         if !Path::new(&rec.dir).is_dir() {
-            return Ok(()); // フォルダごと無い
+            return Ok(None);
         }
         self.assert_safe_folder(&rec.dir)?;
         let (dir, key) = (rules_dir(Path::new(&rec.dir), false)?, dir_key(&rec.dir));
         self.org_file_only_ours(&rec.dir, "")?;
-        if let Some(t) = read_bytes(&dir, &key, FILE)? {
+        let (file, ignore) = (read_bytes(&dir, &key, FILE)?, read_bytes(&dir, &key, IGNORE)?.is_some());
+        Ok(Some((dir, key, file, ignore)))
+    }
+    fn org_file_delete(&self, id: &str, rec: &OrgRuleFile) -> Result<()> {
+        let _g = self.org_file_lock.lock();
+        let Some((dir, key, file, ignore)) = self.org_file_removable(rec)? else { return Ok(()) };
+        if let Some(t) = file {
             if !is_hash_of(&t, &rec.hash) {
                 self.org_file_backup(id, &t)?;
             }
             remove_verified_file(&dir.join(FILE), &key, FILE).map_err(here)?;
         }
-        if read_bytes(&dir, &key, IGNORE)?.is_some() {
+        if ignore {
             remove_verified_file(&dir.join(IGNORE), &key, IGNORE).map_err(here)?;
         }
         let _ = std::fs::remove_dir(&dir);
@@ -1435,8 +1449,35 @@ mod tests {
         std::fs::create_dir_all(&new).unwrap();
         hub.store.data.lock().businesses.iter_mut().find(|b| b.id == "alpha").unwrap().cwd = new.to_string_lossy().to_string();
         assert_eq!(state(&hub, "alpha"), "moved");
+        // 前の場所に、Hub が書いていないもの・外せないものがある：移す前に断り、新しい場所にも書かない。見張り（⚠・起こす前の止め・見回り）は、前の場所のまま
+        let old_dir = own(&old).parent().unwrap().to_path_buf();
+        let id = hub.store.data.lock().sessions.iter().find(|s| s.business_id == "alpha").map(|s| s.id.clone()).unwrap_or_else(|| "x".into());
+        let dirs = |hub: &Arc<Hub>| hub.store.data.lock().org_rule_files["alpha"].dir.clone();
+        for other in ["zz-extra.md", "sub"] {
+            let p = old_dir.join(other);
+            if other == "sub" {
+                std::fs::create_dir(&p).unwrap();
+            } else {
+                std::fs::write(&p, "別のルール").unwrap();
+            }
+            let e = hub.org_file_place("alpha", By::Human).unwrap_err().to_string();
+            assert!(e.contains("移していません") && e.contains(other) && e.contains(&*old_dir.to_string_lossy()), "{e}");
+            assert!(own(&old).exists() && p.exists() && !new.join(".claude").exists(), "新しい場所にも書かない・前の場所のものは消さない");
+            assert_eq!(dirs(&hub), old.to_string_lossy(), "記録は、前の場所のまま");
+            assert!(hub.org_file_gate(&id, "前の場所", &old.to_string_lossy(), false).is_err(), "前の場所で起こすのは、止めたまま");
+            hub.org_files_seen.lock().told.clear();
+            hub.org_files_patrol();
+            assert_eq!(hub.org_files_seen.lock().told.get("alpha").copied(), Some(State::Changed.key()), "見回りも続ける");
+            if other == "sub" {
+                std::fs::remove_dir(&p).unwrap();
+            } else {
+                std::fs::remove_file(&p).unwrap();
+            }
+        }
+        // 人が片付けたあとは、移せる（前の場所の 2 つは外す）
         hub.org_file_place("alpha", By::Human).unwrap();
-        assert!(own(&new).exists() && !own(&old).exists());
+        assert!(own(&new).exists() && !own(&old).exists() && !old_dir.exists());
+        assert_eq!(dirs(&hub), new.to_string_lossy());
         assert_eq!(state(&hub, "alpha"), "ok");
         hub.org_file_remove("alpha", By::Human).unwrap();
         // .claude がファイル・作業フォルダにできない場所：書かない
