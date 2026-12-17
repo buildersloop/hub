@@ -147,7 +147,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             Value::Null
         }
         "session:key" => json!(hub.send_key(&s(a, 0)?, &s(a, 1)?, 1, By::Human)?),
-        "pty:write" => json!(hub.write_ordered(&s(a, 0)?, opt_s(a, 1))),
+        // 画面の打鍵は hub_write（main.rs）を通る。ここから来たものは、会話での承認には使わない
+        "pty:write" => json!(hub.write_ordered(&s(a, 0)?, opt_s(a, 1), crate::chatapprove::Mark::Other)),
         "pty:resize" => {
             hub.ptys.resize(&s(a, 0)?, u16_of(a, 1), u16_of(a, 2));
             Value::Null
@@ -358,6 +359,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "company:acknowledge" => hub.company_acknowledge(&s(a, 0)?, &opt_s(a, 1))?,
         // 承認の記録の無い [x] を「見た」（上の ⚠ の数から外すだけ。承認ではない。不変条件 16・20）
         "company:looked" => hub.company_mark_looked(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2))?,
+        // 取り消し（まだ使われていない承認。不変条件 16）
+        "company:revoke" => hub.company_revoke(&s(a, 0)?, &opt_s(a, 1))?,
         "company:addTask" => {
             let o = obj(a, 1);
             hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?

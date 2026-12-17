@@ -6,6 +6,7 @@ mod activity;
 mod admin;
 mod browser;
 mod changelog;
+mod chatapprove;
 mod chatlog;
 mod claude_status;
 mod company;
@@ -49,7 +50,10 @@ struct AppState {
 
 /// 画面からの操作の入口（チャンネル名と引数）。JS 版と同じく { ok, value } か { ok:false, error } を返す。
 #[tauri::command]
-async fn hub_invoke(state: tauri::State<'_, AppState>, ch: String, args: Vec<Value>) -> Result<Value, String> {
+async fn hub_invoke(webview: tauri::WebviewWindow, state: tauri::State<'_, AppState>, ch: String, args: Vec<Value>) -> Result<Value, String> {
+    if !from_main(webview.label()) {
+        return Err("Hub の画面からだけ使えます".into());
+    }
     let hub = state.hub.clone();
     let info = UiInfo { version: state.info.version.clone(), notices: state.info.notices.clone() };
     let r = tauri::async_runtime::spawn_blocking(move || ipc::dispatch(&hub, &info, &ch, &args)).await.map_err(|e| e.to_string())?;
@@ -61,8 +65,13 @@ async fn hub_invoke(state: tauri::State<'_, AppState>, ch: String, args: Vec<Val
 
 /// 人の打鍵の入口。画面の糸（届いた順）で受け取り、セッションごとの列に入れるだけ（すぐ戻る）。打鍵の順番が入れ替わらないように、別の入口にしている。
 #[tauri::command]
-fn hub_write(state: tauri::State<'_, AppState>, id: String, data: String) -> bool {
-    state.hub.write_ordered(&id, data)
+fn hub_write(webview: tauri::WebviewWindow, state: tauri::State<'_, AppState>, id: String, data: String, mark: Option<String>) -> bool {
+    from_main(webview.label()) && state.hub.write_ordered(&id, data, chatapprove::Mark::parse(mark.as_deref()))
+}
+
+/// 操作と打鍵の入口は、Hub の画面（main）からだけ受ける（アプリ内ブラウザのページなどからは受けない。capabilities/main.json と二重に守る）
+fn from_main(label: &str) -> bool {
+    label == "main"
 }
 
 /// この版のデータの置き場の名前（%APPDATA% の下。V10 なら buildersloop-hub-v10）
@@ -283,6 +292,18 @@ fn fxhash(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // T21：操作と打鍵の入口は、Hub の画面（main）からだけ
+    #[test]
+    fn only_the_main_screen_can_call_the_hub() {
+        assert!(from_main("main"));
+        for l in ["", "main2", "Main", "popup", "browser", "tab-1"] {
+            assert!(!from_main(l), "{l}");
+        }
+        let cap: Value = serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        assert_eq!(cap["windows"], json!(["main"]));
+        assert!(cap.get("remote").is_none(), "外のページに、入口を開けない");
+    }
 
     #[test]
     fn version_data_dir_port_and_inherit_source() {

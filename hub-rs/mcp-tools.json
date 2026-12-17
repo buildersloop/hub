@@ -661,7 +661,7 @@
  },
  {
   "name": "company_get",
-  "description": "【経営】1 つの事業の経営のファイル（作業フォルダの company/）：目標（GOALS）・バックログ・判断の記録・承認・日報・停止・部門の一覧・課（units：この事業から見える課の担当範囲・通す先・メンバー。課は人が画面で決める）。approvedInHub: true は、人が Hub の画面で承認したもの（それ以外の [x] は、実行しない）。承認の行の no（決-数字）は、Hub が付けた決裁箱の番号。goalsVerified: false は、目標が画面の外で変わったこと。読むだけ（目標・承認・停止は、人が画面で行う）。",
+  "description": "【経営】1 つの事業の経営のファイル（作業フォルダの company/）：目標（GOALS）・バックログ・判断の記録・承認・日報・停止・部門の一覧・課（units：この事業から見える課の担当範囲・通す先・メンバー。課は人が画面で決める）。approvedInHub: true は、人が承認したもの（Hub の画面のボタンか、人が社長のセッションの入力欄に打った「決-12 承認」を Hub が確かめて記録したもの。approval.by が screen か chat。それ以外の [x] は、実行しない）。looked は、人が「見た」を押した印で、承認ではない。承認の行の no（決-数字）は、Hub が付けた決裁箱の番号。goalsVerified: false は、目標が画面の外で変わったこと。読むだけ（目標・承認・停止は、人が画面で行う）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",

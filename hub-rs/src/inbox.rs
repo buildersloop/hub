@@ -81,6 +81,8 @@ static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z][a-z0-9+.\-]
 static SLASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z0-9_.\-]+)/([a-z0-9_.\-]+)").unwrap());
 /// スキームの無いドメイン（example.com）。末尾がファイルの拡張子のものは除く（後ろに / が続けば、ドメインとみなす）
 static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}\-]*(?:\.[\p{L}\p{N}\-]+)*\.(xn--[a-z0-9\-]+|[a-z]{2,24})(/|[^a-z0-9_\-]|$)").unwrap());
+/// メールのアドレス（後ろがファイルの拡張子と同じ国のドメイン〔.sh など〕でも、@ の前後に文字があれば、ドメインとみなす）
+static MAIL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}._%+\-]@[\p{L}\p{N}][\p{L}\p{N}\-]*(?:\.[\p{L}\p{N}\-]+)*\.(?:xn--[a-z0-9\-]+|[a-z]{2,24})(?:[^a-z0-9_\-]|$)").unwrap());
 static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[^0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9.]|$)").unwrap());
 const FILE_EXT: &[&str] = &[
     "bat", "cfg", "cmd", "conf", "cjs", "css", "csv", "dll", "docx", "exe", "gif", "htm", "html", "ico", "ini", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "lnk", "lock", "log", "md", "mjs", "mp", "pdf", "png", "pptx", "ps",
@@ -126,7 +128,7 @@ fn nfkc(s: &str) -> String {
     s.to_string()
 }
 /// 比べるための形：全角の英数字・記号 → 半角、半角カナ → 全角（濁点も合わせる）、互換の文字 → ふつうの文字、英字は小文字
-fn narrow(s: &str) -> String {
+pub(crate) fn narrow(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let c = if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
@@ -175,7 +177,7 @@ pub fn named_words(text: &str) -> Vec<String> {
     if URL_RE.is_match(&t) {
         out.push("URL".into());
     } else {
-        if DOMAIN_RE.captures_iter(&t).any(|c| !FILE_EXT.contains(&&c[1]) || &c[2] == "/") || IPV4_RE.is_match(&t) {
+        if DOMAIN_RE.captures_iter(&t).any(|c| !FILE_EXT.contains(&&c[1]) || &c[2] == "/") || MAIL_RE.is_match(&t) || IPV4_RE.is_match(&t) {
             out.push("ドメイン".into());
         }
         if SLASH_RE.captures_iter(&t).any(|c| [&c[1], &c[2]].iter().all(|p| p.chars().any(|x| x.is_ascii_alphabetic()))) {
@@ -209,7 +211,7 @@ pub(crate) fn to_in_text(text: &str, to: &str) -> bool {
 }
 
 /// 「決-12」の形があるか（全角・半角・空白の有無・横棒の種類は、同じとみなす）
-fn has_number_form(s: &str) -> bool {
+pub(crate) fn has_number_form(s: &str) -> bool {
     NUMBER_RE.is_match(&no_space(&narrow(s)))
 }
 
@@ -531,23 +533,23 @@ fn note_text(s: &str, max: usize) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::company::parse_approvals;
     use crate::meetings::tests::org_hub;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    const PLAIN: &str = "2026-12-10 一覧の並びを新しい順にする — 見やすい";
-    const MONEY: &str = "2026-12-11 監査を頼む（お金がかかる）。頼む先は 山田監査事務所 — 安心のため";
-    const OLD: &str = "2026-12-01 色をそろえた — 見やすい";
-    const OLD_REL: &str = "2026-12-02 リリースした — 配布のため";
+    pub(crate) const PLAIN: &str = "2026-12-10 一覧の並びを新しい順にする — 見やすい";
+    pub(crate) const MONEY: &str = "2026-12-11 監査を頼む（お金がかかる）。頼む先は 山田監査事務所 — 安心のため";
+    pub(crate) const OLD: &str = "2026-12-01 色をそろえた — 見やすい";
+    pub(crate) const OLD_REL: &str = "2026-12-02 リリースした — 配布のため";
 
-    fn file(hub: &Hub, biz: &str) -> PathBuf {
+    pub(crate) fn file(hub: &Hub, biz: &str) -> PathBuf {
         let cwd = hub.store.data.lock().businesses.iter().find(|b| b.id == biz).unwrap().cwd.clone();
         Path::new(&cwd).join("company").join("APPROVALS.md")
     }
-    fn write(hub: &Hub, biz: &str, pending: &[&str], waiting: &[&str], done: &[&str]) {
+    pub(crate) fn write(hub: &Hub, biz: &str, pending: &[&str], waiting: &[&str], done: &[&str]) {
         let sec = |h: &str, b: &str, l: &[&str]| format!("## {h}\n{}\n", l.iter().map(|x| format!("- [{b}] {x}\n")).collect::<String>());
         let f = file(hub, biz);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -556,10 +558,10 @@ mod tests {
     fn rows(hub: &Hub, biz: &str, ui: bool) -> Vec<Value> {
         hub.company_get(biz, 0, ui).unwrap()["approvals"].as_array().unwrap().clone()
     }
-    fn row(hub: &Hub, biz: &str, part: &str) -> Value {
+    pub(crate) fn row(hub: &Hub, biz: &str, part: &str) -> Value {
         rows(hub, biz, false).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap_or_else(|| panic!("{part} の行が無い"))
     }
-    fn setup(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
+    pub(crate) fn setup(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
         let (hub, d, ids) = org_hub(prefix);
         for b in ["alpha", "hqb"] {
             hub.company_install(b).unwrap();
@@ -614,6 +616,9 @@ mod tests {
             ("Posting する", "post"),
             ("一覧に載せます", "載せ"),
             ("相手に送ります", "送り"),
+            // メールのアドレス（後ろが拡張子と同じ国のドメインでも）
+            ("info@example.sh に送る用意", "ドメイン"),
+            ("ｉｎｆｏ＠ｅｘａｍｐｌｅ．ｒｓ", "ドメイン"),
             // お金の額
             ("毎月 3,000 円", "金額"),
             ("５万円まで", "金額"),
@@ -750,7 +755,7 @@ mod tests {
         assert_eq!((&r["shelf"], &r["approvedInHub"]), (&json!("done"), &json!(true)));
         let _ = std::fs::remove_dir_all(&d);
     }
-    fn key_of(hub: &Hub, part: &str) -> String {
+    pub(crate) fn key_of(hub: &Hub, part: &str) -> String {
         rows(hub, "alpha", true).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap()["key"].as_str().unwrap().to_string()
     }
     fn place_of(hub: &Hub, part: &str) -> String {

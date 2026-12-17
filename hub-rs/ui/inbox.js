@@ -113,6 +113,17 @@ function apShelves(list, done, showBiz) {
   }).filter(Boolean);
 }
 
+// あなたが承認して、まだ実行済みに移っていないもの（取り消しは、ここから）
+function apDone(list) {
+  const key = 's:all:ok';
+  const sum = el('summary', {}, el('span', { className: 'apsname', textContent: '承認したもの（実行待ち）' }), el('span', { className: 'ibn zero', textContent: `${list.length} 件` }));
+  const d = el('details', { className: 'apshelf', open: !!apOpen[key] }, sum, el('div', { className: 'codim aphelp', textContent: 'あなたが承認して、まだ実行済みに移っていないものです。実行される前なら、取り消せます（14 日たつと、承認は効かなくなります）。' }),
+    ...list.map((r) => approvedRow(r.b.id, r.b.name, r.x, true)));
+  d.dataset.shelf = 'ok';
+  sum.addEventListener('click', () => { apOpen[key] = !d.open; });
+  return d;
+}
+
 // 決裁箱：「🏛 全体」の上に置く箱
 async function coInbox(ov) {
   const live = ov.businesses;
@@ -127,10 +138,12 @@ async function coInbox(ov) {
   const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => ({ b, x })));
   const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => ({ b, x, unv: true })));
   const bad = live.filter((b) => b.error);
+  const okd = live.flatMap((b) => (b.approvedItems || []).map((x) => ({ b, x })));
   secs.approvals = { count: pend.length, warn: unv.filter((r) => apWarn(r.x)).length, kids: [
     ...(bad.length ? [el('div', { className: 'cobox warn', textContent: `読めない事業があります：${bad.map((b) => b.name).join('、')}（その事業の承認待ちは、ここに出ていません）` })] : []),
     ...(pend.length ? [] : [ibNone()]),
-    ...apShelves([...pend, ...unv], live.reduce((n, b) => n + (Number(b.doneCount) || 0), 0), true)] };
+    ...apShelves([...pend, ...unv], live.reduce((n, b) => n + (Number(b.doneCount) || 0), 0), true),
+    ...(okd.length ? [apDone(okd)] : [])] };
   // 2. 計画の承認待ち（全事業）
   secs.plans = pl.ok ? { count: pl.value.length, kids: pl.value.length ? pl.value.map((p) => planBox(p, true)) : [ibNone()] } : { count: null, kids: [ibErr('計画の承認待ち', pl.error)] };
   // 3. 組織の変更案（orgprop.js）

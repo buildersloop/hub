@@ -13,7 +13,8 @@
     invoke: (ch, ...a) => {
       if (!OK.test(ch)) throw new Error('不許可のチャンネル：' + ch);
       // 打鍵は、届いた順に書く専用の入口へ（並行に処理されて、順番が入れ替わらないように）
-      if (ch === 'pty:write') return T.core.invoke('hub_write', { id: String(a[0]), data: String(a[1] == null ? '' : a[1]) }).then((v) => ({ ok: true, value: v }));
+      // mark：打鍵の印（貼り付け・IME の確定など。会話での承認に使う）
+      if (ch === 'pty:write') return T.core.invoke('hub_write', { id: String(a[0]), data: String(a[1] == null ? '' : a[1]), mark: a[2] == null ? null : String(a[2]) }).then((v) => ({ ok: true, value: v }));
       return T.core.invoke('hub_invoke', { ch, args: a });
     },
     on: (ch, fn) => {

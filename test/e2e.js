@@ -9,6 +9,7 @@ const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/cli
 
 const ROOT = path.join(__dirname, '..');
 const PORT = 17891;
+const CDP_PORT = 17892;   // Rust 版の画面に、本物の打鍵を送るための口（この試験で起動した Hub だけ）
 const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-'));
 const OUT = process.env.E2E_OUT || ud;
 let pass = 0, fail = 0;
@@ -87,10 +88,43 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
 // 全社の事業の指定（V9 以降。前の版は、知らない設定として読み飛ばす）
 { const f = path.join(ud, 'hub.json'); const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.settings.hqBusiness = 'orghq'; fs.writeFileSync(f, JSON.stringify(j)); }
 
+// Rust 版の画面（WebView2）に、本物の打鍵・IME の確定を送る（CDP）。つながらなければ null
+async function screen() {
+  let page = null;
+  for (let i = 0; i < 20 && !page; i++) {
+    try { page = (await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json()).find((t) => t.type === 'page' && /tauri\.localhost/.test(t.url)); } catch { /* まだ */ }
+    if (!page) await sleep(500);
+  }
+  if (!page) return null;
+  const ws = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  let id = 0; const wait = new Map();
+  ws.onmessage = (m) => { const v = JSON.parse(m.data); if (v.id && wait.has(v.id)) { wait.get(v.id)(v); wait.delete(v.id); } };
+  const cdp = (method, params = {}) => new Promise((res, rej) => { wait.set(++id, (v) => v.error ? rej(new Error(method + '：' + v.error.message)) : res(v.result)); ws.send(JSON.stringify({ id, method, params })); });
+  const ev = async (e) => { const r = await cdp('Runtime.evaluate', { expression: e, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails).slice(0, 400)); return r.result.value; };
+  const KEY = { ' ': ['Space', 32], '-': ['Minus', 189] };
+  const key = async (c) => {
+    const [code, vk] = KEY[c] || ['Digit' + c, c.charCodeAt(0)];
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: c, code, windowsVirtualKeyCode: vk, text: c, unmodifiedText: c });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: c, code, windowsVirtualKeyCode: vk });
+    await sleep(30);
+  };
+  return {
+    ev,
+    keys: async (s) => { for (const c of s) await key(c); },
+    enter: async () => { await sleep(150); await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }); await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }); await sleep(150); },
+    // IME：変換の途中 → 確定
+    ime: async (s) => { await cdp('Input.imeSetComposition', { text: s, selectionStart: s.length, selectionEnd: s.length }); await sleep(60); await cdp('Input.insertText', { text: s }); await sleep(150); },
+    // 変換を通らない、まとまった文字（音声入力など）
+    text: async (s) => { await cdp('Input.insertText', { text: s }); await sleep(150); },
+    close: () => ws.close(),
+  };
+}
+
 (async () => {
   const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する
   const electron = exe || require('electron');
-  const proc = spawn(electron, exe ? [] : [ROOT], { env: { ...process.env, PATH: fakeBin + path.delimiter + process.env.PATH, BL_HUB_TEST: '1', BL_HUB_USERDATA: ud, BL_HUB_PORT: String(PORT) }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(electron, exe ? [] : [ROOT], { env: { ...process.env, PATH: fakeBin + path.delimiter + process.env.PATH, BL_HUB_TEST: '1', BL_HUB_USERDATA: ud, BL_HUB_PORT: String(PORT), ...(exe ? { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` } : {}) }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   proc.stdout.on('data', (d) => log += d);
   proc.stderr.on('data', (d) => log += d);
@@ -452,7 +486,59 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     if (agN.call) { await agN.client.close(); await call('session_stop', { id: agN.id }); await call('session_archive', { id: agN.id }); }
     const r2 = await rowsOf();
     check('決裁箱：読み直しても番号は同じで、印・承認の記録・ファイルは変わらない', JSON.stringify(r2) === JSON.stringify(r1) && r2.every((x) => x.approvedInHub === false) && fs.readFileSync(ap, 'utf8') === apText, JSON.stringify(r2).slice(0, 200));
-    check('決裁箱：承認・却下・記録・取り消しの道具は無い', !tools.some((n) => /approve|reject|acknowledge|revoke|decide|apply|ledger|looked|seen/.test(n)), tools.join(',').slice(0, 120));
+    check('決裁箱：承認・却下・記録・取り消しの道具は無い', !tools.some((n) => /approve|reject|acknowledge|revoke|decide|apply|ledger|looked|seen|chat/.test(n)), tools.join(',').slice(0, 120));
+    // ---- 会話での承認：社長の入力欄に、人が画面でキーを打った 1 行だけが効く（本物の画面に、打鍵と IME の確定を送る）
+    if (exe) {
+      const ui = await screen();
+      check('会話での承認：試験の画面につながる', !!ui);
+      if (ui) {
+        const st = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8'));
+        const row = async (no) => (await rowsOf()).find((x) => x.no === no) || {};
+        const until = async (f, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await sleep(200); } return false; };
+        await ui.ev(`window.hub.invoke('session:start', ${JSON.stringify(ORG.pres)})`);
+        check('会話での承認：社長のセッションが起動する', await untilReady(ORG.pres));
+        await ui.ev(`(async () => { window.__n = []; window.hub.on('ui:notice', (m) => window.__n.push(typeof m === 'string' ? m : JSON.stringify(m))); await window.hub.invoke('session:openPane', ${JSON.stringify(ORG.pres)}); })()`);
+        const focus = () => ui.ev(`(() => { const t = terms.get(${JSON.stringify(ORG.pres)}); if (!t) return false; t.term.focus(); return document.activeElement === t.term.textarea; })()`);
+        check('会話での承認：社長の入力欄を選べる', await until(focus));
+        const a = nos[0], b = nos[1];
+        const num = a.slice(1);   // 「-12」
+        // AI の文（連絡）では、承認されない
+        const sr = await call('session_send', { id: ORG.pres, text: `${a} 承認` });
+        await sleep(2500);
+        check('会話での承認：AI から送った同じ文では、承認されない', (await row(a)).approvedInHub === false, txt(sr));
+        // 前後に文のある行
+        await focus(); await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認していいの？'); await ui.enter(); await sleep(1200);
+        check('会話での承認：問いの行では、承認されない', (await row(a)).approvedInHub === false);
+        // まとめて入った文字（貼り付け・IME でない塊）
+        await ui.text(`${a} 承認`); await ui.enter(); await sleep(1200);
+        check('会話での承認：まとめて入った文字では、承認されない', (await row(a)).approvedInHub === false);
+        // 人の打鍵と IME の確定
+        await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認'); await ui.enter();
+        const okd = await until(async () => (await row(a)).approvedInHub === true);
+        await until(() => (st().companyLedger || []).length > 0);   // 保存は、少し遅れて行われる
+        const led = (st().companyLedger || []).slice(-1)[0] || {};
+        check('会話での承認：人が打った「決-番号 承認」で承認され、打った文が記録に残る', okd && led.action === 'approved' && led.via === 'chat' && led.words === `${a} 承認` && led.session === ORG.pres && (st().companyLedger || []).length === 1, JSON.stringify([led, await ui.ev('window.__n')]));
+        // 名指しの行は、「どこへ」が付いていなければ、会話では承認できない
+        await ui.ime('決'); await ui.keys(b.slice(1) + ' '); await ui.ime('承認'); await ui.enter(); await sleep(1500);
+        check('会話での承認：「どこへ」の付いていない名指しの行は、承認されない', (await row(b)).approvedInHub === false && (st().companyLedger || []).length === 1);
+        // 取り消し
+        await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('取り消し'); await ui.enter();
+        check('会話での承認：使われる前なら、取り消せる', okd && await until(async () => { const x = await row(a); return x.approvedInHub === false && x.section === 'pending' && x.checked === false; })
+          // 承認待ちの最後に戻る（ほかの行は変わらない）。記録は、取り消しが最後
+          && fs.readFileSync(ap, 'utf8').split('\n').sort().join('\n') === apText.split('\n').sort().join('\n')
+          && await until(() => (st().companyLedger || []).map((e) => e.action).join(',') === 'approved,rejected,revoked'), fs.readFileSync(ap, 'utf8').replace(/\n/g, '⏎').slice(0, 300));
+        await ui.ev(`window.hub.invoke('session:stop', ${JSON.stringify(ORG.pres)})`);
+        ui.close();
+      }
+      // アプリ内ブラウザのページからは、Hub の操作と打鍵の入口を使えない
+      const ag = await agentClient('alpha', 'e2e 入口を探す AI');
+      if (ag.call) {
+        await ag.call('browser_open', { url: 'http://127.0.0.1:18123/' }); await sleep(1200);
+        const er = txt(await ag.call('browser_eval', { code: `(async () => { const k = [typeof window.__TAURI_INTERNALS__, typeof window.__TAURI__, typeof window.hub]; let f = 'no'; try { const r = await fetch('http://ipc.localhost/hub_write', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Tauri-Callback': '1', 'Tauri-Error': '2' }, body: JSON.stringify({ id: ${JSON.stringify(ORG.pres)}, data: 'x', mark: null }) }); f = String(r.ok); } catch (e) { f = 'err'; } return k.join(',') + '|' + f; })()` }));
+        check('アプリ内ブラウザのページからは、Hub の操作と打鍵の入口を使えない', /undefined,undefined,undefined\|(err|false)/.test(er), er);
+        await ag.client.close(); await call('session_stop', { id: ag.id }); await call('session_archive', { id: ag.id });
+      } else check('アプリ内ブラウザのページからは、Hub の操作と打鍵の入口を使えない', false, ag.why);
+    }
     fs.rmSync(path.join(WORK, 'company'), { recursive: true, force: true });
   } else {
     console.log('SKIP 決裁箱の番号と印（道具が無い版）');

@@ -485,6 +485,8 @@ function makePane(s) {
     try { const bin = atob(b64); const txt = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))); if (txt) copyText(txt); } catch { /* 壊れた値は無視 */ }
     return true;
   });
+  // 打鍵の印：会話での承認（決-12 承認）は、人が自分で打った 1 行だけを使う。貼り付け・IME の確定・修飾キーつきの Enter を、Hub が見分けられるようにする（chatapprove.rs）
+  const marks = typedMarks(body);
   // 右クリック：選んだ文字があればコピー、なければ貼り付け（Windows の端末と同じ）。
   // ただし、端末の中のプログラムがマウスを使っているとき（Claude Code の画面全体の表示）は、貼り付けない（そのプログラムが、右クリックを受け取る）。
   // シェルへの複数行の貼り付けは、そのまま実行されるので、確かめる。
@@ -496,7 +498,7 @@ function makePane(s) {
       const r = await window.hub.invoke('ui:paste');
       if (!r.ok || !r.value) return;
       if (s.kind !== 'claude' && /[\r\n]/.test(r.value) && !confirm('改行を含む文を貼り付けます。シェルでは、そのまま実行されます。よいですか？\n\n' + cutHead(r.value, 300))) return;
-      term.paste(r.value);
+      marks.paste(); term.paste(r.value);
     } catch { /* 貼り付けできなくても、何もしない */ }
   });
   // Ctrl+V の貼り付けも、シェルに改行を含む文を貼るときは確かめる（xterm より先に受け取る）
@@ -511,7 +513,7 @@ function makePane(s) {
   body.addEventListener('keydown', touch, true);
   // （Rust 版）カーソルの位置・端末の種類の問い合わせには、Hub が答える。xterm の自動の答えは送らない（二重の答え・描き直しのときの古い答えを防ぐ）
   // 描き直しのあいだは、xterm の自動の答えを送らない（古い問い合わせへの答えになるため）
-  term.onData((d) => { if (t.replaying) return; if (/^\x1b\[\d+;\d+R$/.test(d) || /^\x1b\[[?>][\d;]*c$/.test(d)) return; window.hub.invoke('pty:write', s.id, d); });
+  term.onData((d) => { if (t.replaying) return; if (/^\x1b\[\d+;\d+R$/.test(d) || /^\x1b\[[?>][\d;]*c$/.test(d)) return; window.hub.invoke('pty:write', s.id, d, marks.take(d)); });
   term.onResize(({ cols, rows }) => window.hub.invoke('pty:resize', s.id, cols, rows));
   const ro = new ResizeObserver(() => { try { fit.fit(); } catch { /* 非表示中 */ } });
   ro.observe(body);
@@ -1118,6 +1120,29 @@ function bizCompanyBadge(b) {
     title: `経営：${cb.plans ? `計画の承認待ち ${cb.plans} 件・` : ''}承認待ち ${cb.pending} 件${cb.unverified ? `・画面の承認の記録が無い [x] ${cb.unverified} 件` : ''}${cb.stopped ? '・停止中' : ''}（押すと「🏛 経営」）`,
     onclick: (e) => { e.stopPropagation(); openCompany(b.id); } })];
 }
+// 打鍵の印（body：端末の入れ物。xterm より先に、捕まえる段階で見る）。take(d)：onData の文字に付ける印
+//  paste：貼り付け（Ctrl+V・メニュー・右クリック）／ime：IME で確定した文字（確定の文字と同じときだけ）／other：修飾キーつきの Enter など。印の無い 2 文字以上の塊は、Hub が会話での承認に使わない
+function typedMarks(body) {
+  let src = '', comp = '', ime = '', timer = 0, imeTimer = 0;
+  // 同じ出来事の中で届く文字にだけ付ける（遅れて外す：付きすぎても、その行を使わないだけ）
+  const set = (v) => { src = v; clearTimeout(timer); timer = setTimeout(() => { src = ''; }, 0); };
+  body.addEventListener('paste', () => set('paste'), true);
+  body.addEventListener('drop', () => set('paste'), true);
+  body.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey)) set('other'); }, true);
+  // IME の確定：WebView2（Chromium）は compositionend にだけ人の操作の印（isTrusted）を付けないので、その前の compositionupdate（印が付く）の文字と同じときだけ使う。
+  // xterm は、確定の文字を、compositionend のあと（0 ミリ秒後）に送る。送られた文字が、確定の文字とちょうど同じときだけ、印を付ける（続けて打った文字が混ざれば、付かない）
+  body.addEventListener('compositionstart', () => { comp = ''; }, true);
+  body.addEventListener('compositionupdate', (e) => { if (e.isTrusted) comp = e.data || ''; }, true);
+  body.addEventListener('compositionend', (e) => { ime = e.data && e.data === comp ? comp : ''; comp = ''; clearTimeout(imeTimer); imeTimer = setTimeout(() => { ime = ''; }, 50); }, true);
+  return {
+    paste: () => set('paste'),
+    take: (d) => {
+      if (src) return src;
+      if (ime && d === ime) { ime = ''; return 'ime'; }
+      return null;
+    },
+  };
+}
 const coH = (t) => el('h4', { className: 'coh', textContent: t });
 const coSection = (title, open, ...kids) => el('details', { className: 'cosec', open: !!open }, el('summary', { textContent: title }), ...kids.filter((k) => k !== ''));
 const hasMark = (t) => String(t || '').includes(INV_MARK);
@@ -1138,6 +1163,16 @@ function approvalRow(bid, bname, x, showBiz) {
     el('div', { className: 'coacts' },
       el('button', { className: 'on', textContent: '承認', disabled: !!x.invisible, onclick: () => { if (confirm(`次を承認します。社長は、これを実行してよくなります。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:approve', [bid, x.key], '承認しました（Hub に記録しました）'); } }),
       el('button', { textContent: '却下', onclick: () => { if (confirm(`次を却下します（APPROVALS.md から、この行を消します）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:reject', [bid, x.key], '却下しました'); } })));
+}
+// あなたが承認した行（実行待ち・実行済み）：どこで承認したか（画面・会話の 1 行）と、取り消し（まだ使われていない承認だけ）
+function approvedRow(bid, bname, x, showBiz) {
+  const a = x.approval || {};
+  const how = a.by === 'chat' ? `会話で承認：「${a.words}」` : '画面で承認';
+  return el('div', { className: 'coitem ok' },
+    el('div', { className: 'cotext' }, ...apText(x, bname, showBiz),
+      el('div', { className: 'codim', textContent: `✔ ${x.section === 'done' ? '実行済み' : '実行待ち'}　${how}${a.at ? `　${fmtAt(a.at)}` : ''}${a.to ? `　どこへ：${a.to}` : ''}` })),
+    x.section === 'done' ? '' : el('div', { className: 'coacts' },
+      el('button', { textContent: '取り消す', title: 'まだ実行されていない承認を取り消し、承認待ちに戻します', onclick: () => { if (confirm(`次の承認を取り消します。行は、承認待ちに戻ります（社長がもう動き始めていることがあります。急ぐときは、⏸ 停止も使ってください）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:revoke', [bid, x.key], '承認を取り消しました'); } })));
 }
 const UNV_WHY = '[x] になっていますが、使える承認の記録がありません（手で [x] にした・以前からある・承認なしで実行済みにした・同じ承認を 2 回以上使った・使わないまま期限（14 日）が過ぎた・AI が書き換えた、のどれかです）。社長は、記録の無いものを実行しません。';
 function unverifiedRow(bid, bname, x, showBiz) {
@@ -1823,8 +1858,8 @@ async function coBiz(id) {
   out.push(coSection(`承認待ち（${pend.length}）${warn ? `　⚠ 見ておくもの ${warn} 件` : ''}`, true,
     ...(pend.length ? [] : [el('div', { className: 'codim', textContent: '承認待ちは、ありません。' })]),
     ...apShelves([...pend.map((x) => ({ b: c, x })), ...unv.map((x) => ({ b: c, x, unv: true }))], c.doneCount, false),
-    ...(ok.length ? [el('div', { className: 'cosub', textContent: '画面で承認したもの（新しい 10 件）' })] : []),
-    ...ok.slice(-10).reverse().map((x) => el('div', { className: 'coitem ok' }, el('div', { className: 'cotext' }, `✔ ${x.section === 'done' ? '実行済み' : '実行待ち'}　`, el('span', { className: 'codim', textContent: x.date ? x.date + '　' : '' }), el('span', { textContent: x.text }))))));
+    ...(ok.length ? [el('div', { className: 'cosub', textContent: 'あなたが承認したもの（新しい 10 件）' })] : []),
+    ...ok.slice(-10).reverse().map((x) => approvedRow(c.id, c.name, x, false))));
   // 目標（書きかけは、画面を描き直しても残す。書きかけのあとにファイルが変わったら、保存させない）
   const dr = coDraft[c.id];
   const goals = el('textarea', { className: 'cogoals', value: dr ? dr.text : c.goals, spellcheck: false });
