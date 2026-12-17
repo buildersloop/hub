@@ -942,7 +942,15 @@ mod tests {
             assert!(said(&hub, &pres, &t).unwrap_err().to_string().contains(why), "{t}");
         }
         assert_eq!(ledger(&hub), 0, "1 つでも合わなければ、どれも承認しない");
-        assert_eq!(row(&hub, "alpha", "監査")["toForm"], json!("先:山田監査事務所"), "決裁箱には、そのまま打てる形で出す");
+        assert_eq!(row(&hub, "alpha", "監査")["toForm"], json!("先:山田監査事務所"), "「入」のときは、打つ形を添える");
+        // 効かないあいだ（「切」・全体の停止中）は、打つ形を出さない
+        hub.company_set_global_stop(true, false);
+        assert!(row(&hub, "alpha", "監査").get("toForm").is_none());
+        hub.company_set_global_stop(false, false);
+        hub.chat_set(false, By::Human).unwrap();
+        let r = row(&hub, "alpha", "監査");
+        assert!(r.get("toForm").is_none() && r["to"] == json!("山田監査事務所"));
+        hub.chat_set(true, By::Human).unwrap();
         assert!(row(&hub, "alpha", "新しい順").get("toForm").is_none());
         said(&hub, &pres, &format!("{n} 承認 先：山田 監査事務所")).unwrap();
         let r = row(&hub, "alpha", "監査");

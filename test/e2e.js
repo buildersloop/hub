@@ -560,7 +560,7 @@ async function screen() {
           // 承認待ちの最後に戻る（ほかの行は変わらない）。記録は、取り消しが最後
           && fs.readFileSync(ap, 'utf8').split('\n').sort().join('\n') === apText.split('\n').sort().join('\n')
           && await until(() => (st().companyLedger || []).map((e) => e.action).join(',') === 'approved,rejected,revoked'), fs.readFileSync(ap, 'utf8').replace(/\n/g, '⏎').slice(0, 300));
-        // 名指しの行の「どこへ」：社長が付けた名前は、決裁箱に「先:」つきで出て、その形のまま打ったときだけ効く
+        // 名指しの行の「どこへ」：「入」のあいだは、決裁箱に打つ形（「先:」つき）が添えられ、その形のまま打ったときだけ効く
         const pc = new Client({ name: 'e2e-pres', version: '1.0.0' });
         await pc.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${fs.readFileSync(path.join(fakeBin, `tok-${ORG.pres}.txt`), 'utf8').trim()}` } } }));
         const note = (to) => pc.callTool({ name: 'inbox_note', arguments: { items: [{ no: b, to }] } });

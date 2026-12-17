@@ -268,7 +268,7 @@ pub(crate) fn is_machine_to(to: &str) -> bool {
     }
     no_reply_word(t) && MACHINE_REPO_RE.captures(t).is_some_and(|c| letters(&c[1]) && letters(&c[2]))
 }
-/// 会話で打つときの「どこへ」の形：機械の形はそのまま、ほかの名前は「先:」を付ける（決裁箱にも、この形で出す）
+/// 会話で打つときの「どこへ」の形：機械の形はそのまま、ほかの名前は「先:」を付ける（会話での承認が「入」のあいだは、決裁箱にこの形を添える）
 pub(crate) fn to_form(to: &str) -> String {
     if is_machine_to(to) { to.to_string() } else { format!("先:{to}") }
 }
@@ -425,11 +425,11 @@ impl Hub {
                 o.insert(k.into(), json!(line(v, max)));
             }
         }
-        // 会話で打つときの形（「決-21 承認 先:〜」の「先:〜」）。名指しの行にだけ
-        if !t.named.is_empty() && is_destination(&t.to) {
-            o.insert("toForm".into(), json!(line(&to_form(&t.to), TO_MAX * 2)));
-        }
         o
+    }
+    /// 会話で打つときの「どこへ」の形（「決-21 承認 先:〜」の「先:〜」）。名指しの行にだけ
+    pub(crate) fn inbox_to_form(t: &Tag) -> Option<String> {
+        (!t.named.is_empty() && is_destination(&t.to)).then(|| data_line(&to_form(&t.to), TO_MAX * 2))
     }
 
     /// MCP の inbox_note：決裁箱の行に、社長が、棚・1 行の要約・推し・どこへ を付ける（データだけ。承認・却下・記録は変わらない）
@@ -817,7 +817,7 @@ pub(crate) mod tests {
 
     /// 機械の形に見える、英語の返事（つないだもの・点で切ったもの）
     pub(crate) const REPLY_FORMS: &[&str] = &[
-        "go/no-go", "go/no_go", "not-now/ok", "ok/not-yet", "on-hold.next", "ok/on-hold", "ok/wait-and-see", "ok/hold-off", "ok/w-a-i-t", "ok/no-way", "GO/NO-GO", "ｇｏ／ｎｏ－ｇｏ", "yes/no", "wait/hold", "no.way", "stop.now", "tbd/tba",
+        "go/no-go", "go/no_go", "not-now/ok", "ok/not-yet", "on-hold.next", "hold-on.now", "ok/on-hold", "ok/wait-and-see", "ok/hold-off", "ok/w-a-i-t", "ok/no-way", "GO/NO-GO", "ｇｏ／ｎｏ－ｇｏ", "yes/no", "wait/hold", "no.way", "stop.now", "tbd/tba",
     ];
 
     /// 会話で打つ「どこへ」：機械の形はそのまま、ほかの名前は「先:」を付けたときだけ
@@ -836,6 +836,10 @@ pub(crate) mod tests {
         ] {
             assert!(!is_machine_to(x), "{x}");
             assert!(typed_destination(x).is_none(), "{x}");
+        }
+        // 点・斜線をはさんだ英語は、本物のドメイン・owner/repo と形では分けられないので、機械の形のまま（使われるのは、社長が本文から選び、決裁箱に出ているものと同じ文字を打ったときだけ）
+        for m in ["next.week", "ask.me", "call.me", "this/week", "plan/b", "asap/ok"] {
+            assert!(is_machine_to(m) && is_destination(m), "{m}");
         }
         // 「-」「_」でつないだ語も、1 語ずつ見る：止める・問う語が入る owner/repo・ドメインは「先:」が要る（スキームか @ のあるものは、返事とまぎれないのでそのまま）
         for x in REPLY_FORMS.iter().copied().chain(["acme/no-code", "acme/how_to", "how-to.example.com", "example.com/wait-list"]) {
