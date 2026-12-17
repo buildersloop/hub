@@ -83,6 +83,50 @@ pub fn pick_tab(tabs: &[TabInfo], business: &str, want: Option<&str>) -> Result<
         .ok_or_else(|| anyhow!("この事業のタブが開いていません（browser_open で開く）"))
 }
 
+/// 長い文字列の、後ろを残す（頭を「…」にする）
+fn tail_of(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    format!("…{}", s.chars().skip(n - max).collect::<String>())
+}
+/// 登録した名前（公開の接尾辞の一覧〔部品 psl〕の接尾辞と、その 1 つ前まで。login.example.co.jp → example.co.jp）。一覧の接尾辞そのものは、そのまま
+fn site_name(host: &str) -> &str {
+    psl::domain_str(host).unwrap_or(host)
+}
+/// http／https のページの「登録した名前＋ポート」と、ホスト名（登録した名前と同じ・IP のときは無し）。blob: のページは、それを作ったサイト。ほかは None
+fn site_of(url: &str) -> Option<(String, Option<String>)> {
+    let mut u = url::Url::parse(url).ok()?;
+    if u.scheme() == "blob" {
+        u = url::Url::parse(&u.origin().ascii_serialization()).ok()?; // 出どころの無いもの（null）は、ここで None
+    }
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(match u.host()? {
+        // url の決まりで、小文字・xn-- の形になっている（見た目の似た文字で、別のサイトに見せかけられないように、戻さない）
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.');
+            let site = site_name(d);
+            (format!("{site}{port}"), (site != d).then(|| d.to_string()))
+        }
+        ip => (format!("{ip}{port}"), None),
+    })
+}
+/// ログインのポップアップの窓の題。url：その窓に、いま出ているページ（移り終わったものだけ。Source）。
+/// 題の欄は、長いと後ろから切られるので、登録した名前を前に（切らずに）出し、ホスト名は後ろを残す。ページの題（document.title）は使わない（ページが好きに書けるため）
+/// 空のページ（about:blank・まだ何も出ていないとき）には、サイトの名前を出さない（中身は、開いたタブの中のほかのサイトの枠も書けるため、開いた元の名前も出さない）
+fn popup_title(url: &str) -> String {
+    match site_of(url) {
+        Some((site, None)) => format!("ログイン － {site}"),
+        Some((site, Some(host))) => format!("ログイン － {site}（{}）", tail_of(&host, 60)),
+        None if url.is_empty() || url == "about:blank" => "ログイン － 空のページ（出どころは分かりません）".into(),
+        None => "ログイン － 出どころの分からないページ".into(),
+    }
+}
+
 thread_local! {
     /// 画面の糸だけが触る：タブの webview と、プロファイルの文脈
     static TABS: RefCell<Vec<Tab>> = const { RefCell::new(Vec::new()) };
@@ -102,7 +146,7 @@ mod popup_window {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, SetWindowTextW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
@@ -152,7 +196,7 @@ mod popup_window {
         ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
     }
     /// 窓を作る（owner：Hub の窓。visible：試験のときは出さない）
-    pub fn create(owner: isize, w: i32, h: i32, visible: bool) -> Option<HWND> {
+    pub fn create(owner: isize, title: &str, w: i32, h: i32, visible: bool) -> Option<HWND> {
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
             let class = wide(CLASS);
@@ -170,7 +214,7 @@ mod popup_window {
             };
             RegisterClassW(&wc); // 2 回目からは失敗するが、登録済みなのでよい
             let style = WS_OVERLAPPEDWINDOW | if visible { WS_VISIBLE } else { 0 };
-            let title = wide("ログイン");
+            let title = wide(title);
             let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, w, h, owner as HWND, std::ptr::null_mut(), hinst, std::ptr::null());
             if hwnd.is_null() {
                 None
@@ -179,12 +223,30 @@ mod popup_window {
             }
         }
     }
+    pub fn set_title(hwnd: isize, title: &str) {
+        let t = wide(title);
+        unsafe {
+            SetWindowTextW(hwnd as HWND, t.as_ptr());
+        }
+    }
     pub fn is_alive(hwnd: HWND) -> bool {
         unsafe { IsWindow(hwnd) != 0 }
     }
     pub fn close(hwnd: isize) {
         unsafe {
             PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+/// その webview に、いま出ているページの URL（移っている途中のもの・断ったものは入らない）
+#[cfg(windows)]
+fn source_of(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) -> String {
+    let mut p = windows_core::PWSTR::null();
+    unsafe {
+        match core.Source(&mut p) {
+            Ok(()) => webview2_com::take_pwstr(p),
+            Err(_) => String::new(),
         }
     }
 }
@@ -270,7 +332,8 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
     let emit = me.emit.clone();
     let emit_w = me.emit.clone();
     let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
-    let hwnd = popup_window::create(owner, w, h, visible)?;
+    // 窓の題には、いまのサイトの名前を出す（どのサイトの窓かを、人が見分けられるように）。はじめは空のページ
+    let hwnd = popup_window::create(owner, &popup_title(""), w, h, visible)?;
     let (cw, ch) = popup_window::client_size(hwnd);
     let built = WebViewBuilder::new()
         .with_environment(env)
@@ -306,10 +369,20 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
     if !harden(&core) {
         warn_not_hardened(&emit_w);
     }
-    // ページが window.close() を呼んだら、窓を閉じる
     unsafe {
         let key = hwnd as isize;
         let mut token = 0i64;
+        // ページが移り終わったら、題を直す（移り始めではなく、移ったあとの URL で。断った移動・中身の無い答えでは変わらない）
+        let _ = core.add_SourceChanged(
+            &webview2_com::SourceChangedEventHandler::create(Box::new(move |wv, _| {
+                if let Some(wv) = wv {
+                    popup_window::set_title(key, &popup_title(&source_of(&wv)));
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        // ページが window.close() を呼んだら、窓を閉じる
         let _ = core.add_WindowCloseRequested(
             &webview2_com::WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
                 popup_window::close(key);
@@ -467,10 +540,12 @@ impl Browser {
         *self.visible.lock() = v;
         self.layout();
     }
-    pub fn set_mode(self: &Arc<Self>, m: &str) {
-        *self.mode.lock() = m.to_string();
+    /// 表示（右・小・隠す）を変える。変わったら true
+    pub fn set_mode(self: &Arc<Self>, m: &str) -> bool {
+        let old = std::mem::replace(&mut *self.mode.lock(), m.to_string());
         self.layout();
         (self.emit)("browser:mode", json!([m]));
+        old != m
     }
 
     /// 戻る・進むができるかを読み直して、知らせる（ページの読み込みの知らせのあと、画面の糸で）
@@ -847,5 +922,49 @@ mod tests {
         assert!(tab_room(MAX_TABS - 1).is_ok());
         assert!(tab_room(MAX_TABS).is_err());
         assert!(tab_room(MAX_TABS + 5).is_err());
+    }
+
+    #[test]
+    fn popup_titles_show_the_registered_name_first() {
+        let t = popup_title;
+        for (u, want) in [
+            ("https://example.com/login", "ログイン － example.com"),
+            ("https://accounts.example.com/o/oauth2?x=1", "ログイン － example.com（accounts.example.com）"),
+            ("https://login.example.co.jp/", "ログイン － example.co.jp（login.example.co.jp）"),
+            ("https://example.co.jp./", "ログイン － example.co.jp"),
+            // だれでも名前を取れる置き場（一覧に入っているもの）は、その利用者の名前まで
+            ("https://someone.github.io/", "ログイン － someone.github.io"),
+            // 名乗りの部分（user@）は出さず、本当の行き先を出す
+            ("https://accounts.example.com@evil.example/", "ログイン － evil.example"),
+            ("http://127.0.0.1:18123/auth", "ログイン － 127.0.0.1:18123"),
+            ("http://localhost:8080/", "ログイン － localhost:8080"),
+            ("http://[::1]:8080/", "ログイン － [::1]:8080"),
+            // blob: のページは、それを作ったサイト
+            ("blob:https://login.other.example/0b1c-22", "ログイン － other.example（login.other.example）"),
+            ("blob:http://127.0.0.1:18123/0b1c-22", "ログイン － 127.0.0.1:18123"),
+            // サイトの分からないもの
+            ("blob:null/0b1c-22", "ログイン － 出どころの分からないページ"),
+            ("data:text/html,example.com", "ログイン － 出どころの分からないページ"),
+            ("about:srcdoc", "ログイン － 出どころの分からないページ"),
+            ("こわれた URL", "ログイン － 出どころの分からないページ"),
+            // 空のページには、サイトの名前を出さない
+            ("about:blank", "ログイン － 空のページ（出どころは分かりません）"),
+            ("", "ログイン － 空のページ（出どころは分かりません）"),
+        ] {
+            assert_eq!(t(u), want, "{u}");
+        }
+        // 国際化ドメインは xn-- の形
+        let idn = t("https://例え.jp/");
+        assert!(idn.starts_with("ログイン － xn--") && idn.ends_with(".jp"), "{idn}");
+        // 登録した名前は、長くても切らない
+        let long = format!("{}.example", "a".repeat(63));
+        assert_eq!(t(&format!("https://{long}/")), format!("ログイン － {long}"));
+        assert!(t(&format!("https://login.{long}/")).starts_with(&format!("ログイン － {long}（…")));
+        // 長いサブドメインでも、登録した名前が前に出て、ホスト名は後ろが残る
+        for sub in ["a".repeat(63), format!("{0}.{0}.{0}", "a".repeat(50)), "login".into()] {
+            let t = t(&format!("https://accounts.example.com.{sub}.evil.example/"));
+            assert!(t.starts_with("ログイン － evil.example（"), "{t}");
+            assert!(t.ends_with(".evil.example）") && t.chars().count() < 100, "{t}");
+        }
     }
 }
