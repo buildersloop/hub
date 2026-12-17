@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use crate::company::{one_line, revoke_line, ApprovalItem, Say};
 use crate::guard::mark_invisible;
 use crate::hub::{By, Hub};
-use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_form, to_in_text, typed_destination};
+use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_in_text, typed_destination};
 use crate::org::OrgRole;
 use crate::store::{ChatApprove, Session};
 use crate::util::now_ms;
