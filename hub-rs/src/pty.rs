@@ -162,8 +162,12 @@ pub fn is_session_env(k: &str) -> bool {
 pub fn is_hub_secret_env(k: &str) -> bool {
     k.to_ascii_uppercase().starts_with("BLH_")
 }
+/// 子に渡す環境（Hub の画面の起動の設定〔WEBVIEW2_…〕も渡さない。子が起こすアプリの画面に、Hub の試験の設定が移らないように）
 pub fn clean_env() -> Vec<(String, String)> {
-    std::env::vars().filter(|(k, _)| !is_session_env(k) && !is_hub_secret_env(k)).collect()
+    std::env::vars().filter(|(k, _)| keep_for_child(k)).collect()
+}
+fn keep_for_child(k: &str) -> bool {
+    !is_session_env(k) && !is_hub_secret_env(k) && !crate::screenenv::is_screen_env(k)
 }
 /// 子のプロセスの起動は、作業フォルダの中身に左右されないようにする（コマンドは PATH から探す。PATH の相対の項目は外す）
 pub fn child_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -915,6 +919,10 @@ mod tests {
         }
         for k in ["CLAUDE_CONFIG_DIR", "claude_config_dir", "PATH", "CLAUDE_CODE_USE_BEDROCK"] {
             assert!(!is_session_env(k), "{k}");
+            assert!(keep_for_child(k), "{k}");
+        }
+        for k in ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "webview2_user_data_folder", "CLAUDECODE", "BLH_TOKEN"] {
+            assert!(!keep_for_child(k), "{k}");
         }
         let env = child_env(vec![("nodefaultcurrentdirectoryinexepath".into(), "0".into())]);
         let hits: Vec<_> = env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath")).collect();

@@ -28,7 +28,11 @@ V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/ma
 1. リポジトリの直下で `npm install`（画面の xterm を `node_modules` から写すため）。
 2. `cd hub-rs` → `cargo test`（単体）→ `cargo build --release`。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
    - **配る exe は、`--features test-hooks` を付けずに作る**（付けると、試験用のしかけ〔画面で JavaScript を動かす〕が入る。付けた版は、計測などの手元の試験だけに使う）。
-3. 通しの試験：`E2E_EXE=<exe のパス> node test/e2e.js`（V8 と同じ試験を、Rust の exe に流す）。
+   - 画面（WebView2）の起動の設定の環境変数（`WEBVIEW2_…`）を使うのも、試験用の版だけ。配る exe は、起動のときに外す。
+3. 通しの試験は、2 つの exe に流す。
+   - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
+   - **配る exe**（同じ試験から、画面に打鍵を送るものを除く。画面の起動の設定を環境から受け取らないことも確かめる）：`E2E_EXE=<配る exe> E2E_SHIP=1 node test/e2e.js`
+   - 試験用の版を、配るフォルダに写さない。
 4. 版ごとのフォルダ（例：`<出力先>\V9\`）に exe を写す。起動中の exe は上書きできない。
 
 ## 入れ替えのしくみ

@@ -9,7 +9,7 @@ const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/cli
 
 const ROOT = path.join(__dirname, '..');
 const PORT = 17891;
-const CDP_PORT = 17892;   // Rust 版の画面に、本物の打鍵を送るための口（この試験で起動した Hub だけ）
+const CDP_PORT = 17892;   // Rust 版の画面に、本物の打鍵を送るための口（この試験で起動した Hub だけ。--features test-hooks で作った exe でだけ開く）
 const ud = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-'));
 const OUT = process.env.E2E_OUT || ud;
 let pass = 0, fail = 0;
@@ -122,7 +122,8 @@ async function screen() {
 }
 
 (async () => {
-  const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する
+  const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する（画面に打鍵を送る試験のため、--features test-hooks で作ったもの）
+  const ship = process.env.E2E_SHIP === '1';     // 配る exe（test-hooks なし）を試験する：画面の起動の設定を環境から受け取らないことを確かめ、画面に打鍵を送る試験は飛ばす
   const electron = exe || require('electron');
   const proc = spawn(electron, exe ? [] : [ROOT], { env: { ...process.env, PATH: fakeBin + path.delimiter + process.env.PATH, BL_HUB_TEST: '1', BL_HUB_USERDATA: ud, BL_HUB_PORT: String(PORT), ...(exe ? { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` } : {}) }, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
@@ -151,6 +152,16 @@ async function screen() {
 
   const tools = (await client.listTools()).tools.map((t) => t.name);
   check('ツールが揃っている', ['hub_overview', 'session_create', 'session_send', 'session_read', 'browser_open', 'browser_snapshot', 'browser_click', 'ui_screenshot'].every((n) => tools.includes(n)), tools.length + ' 個');
+
+  // ---- 画面（WebView2）の起動の設定：配る版は、環境から受け取らない（使うのは、試験用に作った版だけ）
+  const rustNow = exe && tools.includes('inbox_note');   // Rust 版の、この仕組みがある版（V8 の exe・前の版の exe では飛ばす）
+  if (rustNow) {
+    let open = false;
+    for (let i = 0; i < 10 && !open; i++) { try { open = (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).ok; } catch { await sleep(300); } }
+    const told = /環境変数（[^）]*WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS[^）]*）/.test(log);
+    if (ship) check('配る版：画面の起動の設定を、環境から受け取らず、知らせが出る', !open && told, `口：${open}／知らせ：${told}`);
+    else check('試験用の版：画面の試験の口が開く（開かないときは、--features test-hooks で作った exe か確かめる。配る exe は E2E_SHIP=1）', open && !told, `口：${open}／知らせ：${told}`);
+  }
 
   const ov = JSON.parse(txt(await call('hub_overview')));
   check('事業が一覧できる（事業B・事業C を含む）', ov.businesses.some((b) => b.id === 'beta') && ov.businesses.some((b) => b.id === 'gamma'), ov.businesses.map((b) => b.id).join(','));
@@ -182,6 +193,12 @@ async function screen() {
   let early2 = '';
   for (let i = 0; i < 30 && !/EARLY-OK/.test(early2); i++) { await sleep(500); early2 = txt(await call('session_read', { id: s1.id })); }
   check('預かった文章が、準備ができてから渡される', /EARLY-OK/.test(early2), early2.slice(-120));
+  if (rustNow) {
+    await call('session_send', { id: s1.id, text: 'Write-Output ("WV" + "=[" + $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS + "]")' });
+    let wv = '';
+    for (let i = 0; i < 30 && !/WV=\[/.test(wv); i++) { await sleep(300); wv = txt(await call('session_read', { id: s1.id })); }
+    check('画面の起動の設定は、子のセッションに渡らない', /WV=\[\]/.test(wv), wv.slice(-160));
+  }
   await sleep(1500);
   await call('session_send', { id: s1.id, text: 'echo HUBTEST-$((6*7))' });
   await sleep(1800);
@@ -489,8 +506,9 @@ async function screen() {
     check('決裁箱：承認・却下・記録・取り消しの道具は無い', !tools.some((n) => /approve|reject|acknowledge|revoke|decide|apply|ledger|looked|seen|chat/.test(n)), tools.join(',').slice(0, 120));
     // ---- 会話での承認：社長の入力欄に、人が画面でキーを打った 1 行だけが効く（本物の画面に、打鍵と IME の確定を送る）
     if (exe) {
-      const ui = await screen();
-      check('会話での承認：試験の画面につながる', !!ui);
+      const ui = ship ? null : await screen();
+      if (ship) console.log('SKIP 会話での承認（配る exe には、画面に打鍵を送る口が無い。試験用の版で確かめる）');
+      else check('会話での承認：試験の画面につながる', !!ui);
       if (ui) {
         const st = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8'));
         const row = async (no) => (await rowsOf()).find((x) => x.no === no) || {};
