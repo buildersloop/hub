@@ -661,7 +661,7 @@
  },
  {
   "name": "company_get",
-  "description": "【経営】1 つの事業の経営のファイル（作業フォルダの company/）：目標（GOALS）・バックログ・判断の記録・承認・日報・停止・部門の一覧・課（units：この事業から見える課の担当範囲・通す先・メンバー。課は人が画面で決める）。approvedInHub: true は、人が Hub の画面で承認したもの（それ以外の [x] は、実行しない）。goalsVerified: false は、目標が画面の外で変わったこと。読むだけ（目標・承認・停止は、人が画面で行う）。",
+  "description": "【経営】1 つの事業の経営のファイル（作業フォルダの company/）：目標（GOALS）・バックログ・判断の記録・承認・日報・停止・部門の一覧・課（units：この事業から見える課の担当範囲・通す先・メンバー。課は人が画面で決める）。approvedInHub: true は、人が Hub の画面で承認したもの（それ以外の [x] は、実行しない）。承認の行の no（決-数字）は、Hub が付けた決裁箱の番号。goalsVerified: false は、目標が画面の外で変わったこと。読むだけ（目標・承認・停止は、人が画面で行う）。",
   "inputSchema": {
    "$schema": "http://json-schema.org/draft-07/schema#",
    "type": "object",
@@ -679,6 +679,75 @@
    },
    "required": [
     "business"
+   ]
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "inbox_note",
+  "description": "【経営】決裁箱の行に、読みやすい 1 行を付ける（社長だけ）。番号（company_get の approvals の no。決-数字）ごとに、棚・要約・推し・どこへ を付ける。オーナーは、決裁箱で、これを見て決める。**付けるだけで、承認ではない**（承認・却下・記録は、オーナーが Hub の画面で行う）。承認待ちの行・名指しの行（お金・公開・削除など。Hub が印を付ける）は、press か decide にしか置けない。1 つでも断ったら、何も書かない。Hub が起動したセッションからだけ受ける（名乗り・未確認は断る）。確認の画面に使われる語・制御文字・見えない文字・「決-数字」の形は断る。",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "items": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 50,
+     "description": "番号ごとの印（50 件まで。省いた項目は、いまのまま）",
+     "items": {
+      "type": "object",
+      "properties": {
+       "no": {
+        "type": [
+         "integer",
+         "string"
+        ],
+        "description": "番号（例：\"決-12\" または 12）"
+       },
+       "shelf": {
+        "type": "string",
+        "enum": [
+         "press",
+         "decide",
+         "later",
+         "done"
+        ],
+        "description": "棚：press＝押すだけ（推しのとおりでよい）・decide＝決める（案が 2 つ以上ある）・later＝あとで（急がない）・done＝済んだ（記録だけ）"
+       },
+       "summary": {
+        "type": "string",
+        "maxLength": 60,
+        "description": "平易な 1 行の要約（60 字まで。「社長の要約（AI の文）」と出る。空にすると消える）"
+       },
+       "pick": {
+        "type": "string",
+        "maxLength": 40,
+        "description": "推し（40 字まで）"
+       },
+       "to": {
+        "type": "string",
+        "maxLength": 120,
+        "description": "どこへ（公開先・支払い先など。その行の本文に、同じ文字で書いてあるものだけ）"
+       },
+       "named": {
+        "type": "boolean",
+        "enum": [
+         true
+        ],
+        "description": "名指しの印を足す（外せない。お金・公開・削除などの語があれば、Hub が付ける）"
+       }
+      },
+      "required": [
+       "no"
+      ]
+     }
+    }
+   },
+   "required": [
+    "items"
    ]
   },
   "execution": {

@@ -311,6 +311,18 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .ibdiff { margin-top:6px; }
 .ibdiffpre { white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; background:#141414; border:1px solid #333; border-radius:4px; padding:6px; max-height:360px; overflow:auto; font:11px Consolas,"Yu Gothic UI",monospace; margin:4px 0; }
 .ibdiffpre .dadd { background:#1f3a2c; color:#8fe3b0; } .ibdiffpre .ddel { background:#3a2020; color:#f0a0a0; } .ibdiffpre .dsame { color:#888; }
+/* 承認の一覧：棚ごとにたためる。1 行は、番号・要約・日付。下に、推し・どこへ・名指しの印。本文はたためる */
+.apshelf { margin:2px 0 4px 18px; } .cosec > .apshelf { margin-left:0; }
+.apshelf > summary { cursor:pointer; display:flex; align-items:center; gap:8px; padding:4px 2px; list-style:none; flex-wrap:wrap; }
+.apshelf > summary::-webkit-details-marker { display:none; }
+.apshelf > summary::before { content:'▸'; color:var(--dim); width:10px; flex:none; } .apshelf[open] > summary::before { content:'▾'; }
+.apsname { font-weight:700; } .aphelp { margin:0 0 4px 18px; }
+.aphead { display:flex; align-items:baseline; gap:6px; flex-wrap:wrap; }
+.apno { flex:none; font:700 12px Consolas,"Yu Gothic UI",monospace; color:var(--acc); user-select:text; }
+.apmain { flex:1 1 240px; min-width:0; word-break:break-word; overflow-wrap:anywhere; } .apmain.apsum { font-weight:700; }
+.apdate { flex:none; }
+.apsub { display:flex; gap:4px 12px; flex-wrap:wrap; font-size:12px; overflow-wrap:anywhere; } .appick { color:#8fe3b0; } .apto { color:#9cdcfe; } .apflag { color:#f0d58a; }
+.apbody { font-size:12px; } .apbody > summary { cursor:pointer; color:var(--dim); } .apbody > div { white-space:pre-wrap; word-break:break-word; overflow-wrap:anywhere; padding:2px 0 2px 12px; }
 /* 差分を出せない大きい案：案の全文（読むための文なので、薄くしない） */
 .ibdiffpre.ibfull .dsame { color:#d4d4d4; }
 /* 事業の設定（V10.1・#78：「🏛 経営」の「事業」のタブ） */

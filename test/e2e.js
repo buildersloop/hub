@@ -431,6 +431,33 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     console.log('SKIP V10 ③ の日報・数字・経営会議（道具が無い版）');
   }
 
+  // ---- 決裁箱の番号と印：番号と名指しの印は Hub が付ける。印を付けられるのは、確かめた社長だけ（名乗り・未確認は断る）。承認の道具は無い
+  if (tools.includes('inbox_note')) {
+    const ap = path.join(WORK, 'company', 'APPROVALS.md');
+    fs.mkdirSync(path.dirname(ap), { recursive: true });
+    const apText = '# APPROVALS.md\n\n## 承認待ち\n- [ ] 2026-12-17 一覧の並びを新しい順にする — 見やすい\n- [ ] 2026-12-17 監査を頼む（お金がかかる） — 安心のため\n\n## 承認済み（実行待ち）\n\n## 実行済み\n- [x] 2026-12-01 色をそろえた\n';
+    fs.writeFileSync(ap, apText);
+    const rowsOf = async () => JSON.parse(txt(await call('company_get', { business: 'orgapp' }))).approvals;
+    const r1 = await rowsOf();
+    const nos = r1.map((x) => x.no);
+    check('決裁箱：承認の行に、Hub が番号（決-数字）を付ける', r1.length === 3 && nos.every((n) => /^決-[0-9]+$/.test(n)) && new Set(nos).size === 3, nos.join(' '));
+    check('決裁箱：お金の行に名指しの印が付き、社長が付けていない行は「決める」、実行済みの行は「済んだ」', r1[0].named.length === 0 && r1[1].named.includes('お金') && r1.map((x) => x.shelf).join(',') === 'decide,decide,done', JSON.stringify(r1.map((x) => [x.shelf, x.named])));
+    let nr = await call('inbox_note', { items: [{ no: nos[0], shelf: 'press', summary: 'e2e' }] });
+    check('決裁箱：名乗り・未確認の inbox_note は断られる', nr.isError === true && /名乗り・未確認/.test(txt(nr)), txt(nr));
+    nr = await call('inbox_note', { from: ORG.pres, items: [{ no: nos[0], shelf: 'done' }] });
+    check('決裁箱：from で社長を名乗っても、inbox_note は断られる', nr.isError === true, txt(nr));
+    const agN = await agentClient('alpha', 'e2e 役なしの AI');
+    nr = agN.call ? await agN.call('inbox_note', { items: [{ no: nos[0], shelf: 'press', summary: 'e2e' }] }) : { isError: false, content: [] };
+    check('決裁箱：確かめた呼び出し元でも、社長でなければ断られる', nr.isError === true && /社長だけ/.test(txt(nr)), txt(nr) || agN.why);
+    if (agN.call) { await agN.client.close(); await call('session_stop', { id: agN.id }); await call('session_archive', { id: agN.id }); }
+    const r2 = await rowsOf();
+    check('決裁箱：読み直しても番号は同じで、印・承認の記録・ファイルは変わらない', JSON.stringify(r2) === JSON.stringify(r1) && r2.every((x) => x.approvedInHub === false) && fs.readFileSync(ap, 'utf8') === apText, JSON.stringify(r2).slice(0, 200));
+    check('決裁箱：承認・却下・記録・取り消しの道具は無い', !tools.some((n) => /approve|reject|acknowledge|revoke|decide|apply|ledger/.test(n)), tools.join(',').slice(0, 120));
+    fs.rmSync(path.join(WORK, 'company'), { recursive: true, force: true });
+  } else {
+    console.log('SKIP 決裁箱の番号と印（道具が無い版）');
+  }
+
   // ---- 共同作業：宣言と競合・ボード
   const c1 = JSON.parse(txt(await call('work_claim', { owner: 'セッションA', areas: ['G:\\p\\src\\app.js'], summary: 'app.js を直す' })));
   check('最初の宣言は、重なりなし', c1.warnings.length === 0, JSON.stringify(c1.warnings));

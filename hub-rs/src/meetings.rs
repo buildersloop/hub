@@ -232,13 +232,13 @@ fn index_item(m: &Meeting) -> IndexItem {
 }
 
 /// 役の割り出し（日報・会議）：確かめた呼び出し元の、いまの役
-struct Caller {
-    id: String,
-    name: String,
-    role: OrgRole,
+pub(crate) struct Caller {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) role: OrgRole,
     label: String,
     unit_name: String,
-    business: String,
+    pub(crate) business: String,
 }
 
 /// 役ごとの、日報・会議の決まり（自己紹介の「あなたの役」の後ろに足す。Hub が書いた文。確認の画面の語は入れない）
@@ -516,7 +516,7 @@ impl Hub {
     }
 
     /// 確かめた呼び出し元と、いまの役（名乗り・未確認は断る）
-    fn org_caller(&self, caller: Option<&str>, what: &str) -> Result<Caller> {
+    pub(crate) fn org_caller(&self, caller: Option<&str>, what: &str) -> Result<Caller> {
         let Some(me) = caller else {
             bail!("{what}は、Hub が起動したセッション（セッションごとの合言葉）からだけ受けます。名乗り・未確認の呼び出し（共通の合言葉）は受けません");
         };
@@ -1143,7 +1143,7 @@ pub fn ipc(hub: &Arc<Hub>, ch: &str, a: &[Value]) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guard::permission_words_in;
     use crate::hub::CreateArgs;
@@ -1151,7 +1151,7 @@ mod tests {
     use crate::store::Unit;
 
     /// 全社の事業（hqb）に、社長・秘書・開発部長。事業 alpha に、開発の課（課長・課員）と、役なし
-    fn org_hub(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
+    pub(crate) fn org_hub(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
         let (hub, d) = mk_hub(prefix);
         let mk = |biz: &str, name: &str| {
             hub.create_session(CreateArgs { business_id: biz.into(), name: Some(name.into()), kind: Some("claude".into()), start: Some(false), ..Default::default() }, By::Human).unwrap()["id"].as_str().unwrap().to_string()
