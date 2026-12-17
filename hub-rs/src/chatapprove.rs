@@ -980,7 +980,7 @@ mod tests {
     #[test]
     fn words_after_approval_never_count_whatever_the_president_sets() {
         let (hub, d, [pres, ..]) = setup("chf");
-        let words: Vec<&str> = ["保留", "待って", "って何", "って何？", "やめて", "？", "何？", "NG", "wait", "w a i t", "no", "本当？", "本当に公開するの", "保 留 中", "中止して", "ＳＴＯＰ", "不要です", "明日まで", "承認しない", "検討中"].into_iter().chain(crate::inbox::tests::QA_WORDS.iter().copied()).collect();
+        let words: Vec<&str> = ["保留", "待って", "って何", "って何？", "やめて", "？", "何？", "NG", "wait", "w a i t", "no", "本当？", "本当に公開するの", "保 留 中", "中止して", "ＳＴＯＰ", "不要です", "明日まで", "承認しない", "検討中"].into_iter().chain(crate::inbox::tests::QA_WORDS.iter().copied()).chain(crate::inbox::tests::REPLY_FORMS.iter().copied()).collect();
         let body = words.join("／");
         let (p, m) = (format!("2026-12-13 並べ方の案／{body}／山田監査事務所 に見せる"), format!("2026-12-14 監査にお金を払う／{body}／山田監査事務所"));
         write(&hub, "alpha", &[&p, &m], &[], &[]);

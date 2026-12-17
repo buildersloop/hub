@@ -223,6 +223,8 @@ const NOT_TO_JA: &[&str] = &[
 const NOT_TO_EN: &[&str] = &[
     "no", "not", "ng", "nope", "never", "none", "wait", "waiting", "hold", "stop", "cancel", "later", "pending", "pause", "postpone", "defer", "reject", "rejected", "deny", "denied", "decline", "abort", "undo", "revoke",
     "dont", "nogo", "maybe", "tbd", "tba", "nah", "nay", "skip", "veto", "halt", "freeze", "tomorrow", "soon", "pass", "rethink", "reconsider", "unsure", "hmm", "why", "what", "how", "when", "who", "which", "approve", "approved",
+    // 「-」「_」「.」でつないだ形（つなぎを除いて比べる）
+    "onhold", "holdon", "holdoff", "notnow", "notyet", "notok", "notsure", "notgood", "noway", "nothanks", "waitandsee",
 ];
 
 /// 機械の形（全体）。1：スキームかアドレスの名前・2：ホスト・3：/ から後ろ
@@ -242,27 +244,29 @@ pub(crate) fn is_destination(to: &str) -> bool {
     let a: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
     let hira = |c: char| ('\u{3041}'..='\u{309F}').contains(&c);
     let (Some(first), Some(last)) = (a.chars().next(), a.chars().last()) else { return false };
-    if a.chars().count() < TO_MIN || hira(first) || (hira(last) && !a.ends_with("さん") && !a.ends_with("さま")) || NOT_TO_JA.iter().any(|w| a.contains(w)) {
+    if NOT_TO_EN.contains(&a.as_str()) || a.chars().count() < TO_MIN || hira(first) || (hira(last) && !a.ends_with("さん") && !a.ends_with("さま")) || NOT_TO_JA.iter().any(|w| a.contains(w)) {
         return false;
     }
-    // 英語は、語ごとに見る（空白を除いた形も）。ドメイン・アドレス・owner/repo の中の「-」「_」は、語の区切りとみなさない（no-reply@example.com）
+    // 英語は、語ごとに見る（空白を除いた形も）。ドメイン・アドレス・owner/repo の中の「-」「_」は、語の区切りとみなさない（no-reply@example.com）が、つなぎを除いた形（no-go → nogo）は見る
     [n.trim().to_string(), no_space(&n)].iter().all(|s| {
         let address = !s.contains(char::is_whitespace) && s.contains(['.', '/', '@']);
-        s.split(|c: char| !c.is_alphanumeric() && !(address && "-_".contains(c))).all(|w| !NOT_TO_EN.contains(&w))
+        s.split(|c: char| !c.is_alphanumeric() && !(address && "-_".contains(c))).all(|w| !NOT_TO_EN.contains(&w) && !NOT_TO_EN.contains(&w.replace(['-', '_'], "").as_str()))
     })
 }
 
-/// 機械の形の宛先か：全体が、URL・ドメイン・メールのアドレス・owner/repo のどれか（ふつうの返事とまぎれない形）。ほかの名前は、会話では「先:」を付けて打つ
+/// 機械の形の宛先か：全体が、URL・ドメイン・メールのアドレス・owner/repo のどれか（ふつうの返事とまぎれない形）。ほかの名前は、会話では「先:」を付けて打つ。
+/// スキームも @ も無いものは、「-」「_」で分けた語に、止める・問う語があれば、機械の形とみなさない（go/no-go。名前が本当にそうなら「先:」を付ける）
 pub(crate) fn is_machine_to(to: &str) -> bool {
     let n = narrow(to);
     let t = n.trim().trim_end_matches(['。', '.', '、', ',']);
     let ext = |d: &str| d.rsplit('.').next().is_some_and(|e| FILE_EXT.contains(&e));
     let letters = |s: &str| s.chars().any(|c| c.is_ascii_alphabetic());
+    let no_reply_word = |s: &str| s.split(|c: char| !c.is_alphanumeric()).all(|w| !NOT_TO_EN.contains(&w)) && is_destination(s);
     if let Some(c) = MACHINE_HOST_RE.captures(t) {
         // スキームも @ も / も無い「README.md」は、ファイルの名前とみなす
-        return c.get(1).is_some() || c.get(3).is_some() || !ext(&c[2]);
+        return c.get(1).is_some() || (no_reply_word(t) && (c.get(3).is_some() || !ext(&c[2])));
     }
-    MACHINE_REPO_RE.captures(t).is_some_and(|c| letters(&c[1]) && letters(&c[2]))
+    no_reply_word(t) && MACHINE_REPO_RE.captures(t).is_some_and(|c| letters(&c[1]) && letters(&c[2]))
 }
 /// 会話で打つときの「どこへ」の形：機械の形はそのまま、ほかの名前は「先:」を付ける（決裁箱にも、この形で出す）
 pub(crate) fn to_form(to: &str) -> String {
@@ -811,6 +815,11 @@ pub(crate) mod tests {
         "nay", "skip", "veto", "halt", "freeze", "tomorrow", "soon", "pass", "rethink", "reconsider", "unsure", "hmm",
     ];
 
+    /// 機械の形に見える、英語の返事（つないだもの・点で切ったもの）
+    pub(crate) const REPLY_FORMS: &[&str] = &[
+        "go/no-go", "go/no_go", "not-now/ok", "ok/not-yet", "on-hold.next", "ok/on-hold", "ok/wait-and-see", "ok/hold-off", "ok/w-a-i-t", "ok/no-way", "GO/NO-GO", "ｇｏ／ｎｏ－ｇｏ", "yes/no", "wait/hold", "no.way", "stop.now", "tbd/tba",
+    ];
+
     /// 会話で打つ「どこへ」：機械の形はそのまま、ほかの名前は「先:」を付けたときだけ
     #[test]
     fn names_need_the_mark_and_machine_forms_do_not() {
@@ -828,6 +837,15 @@ pub(crate) mod tests {
             assert!(!is_machine_to(x), "{x}");
             assert!(typed_destination(x).is_none(), "{x}");
         }
+        // 「-」「_」でつないだ語も、1 語ずつ見る：止める・問う語が入る owner/repo・ドメインは「先:」が要る（スキームか @ のあるものは、返事とまぎれないのでそのまま）
+        for x in REPLY_FORMS.iter().copied().chain(["acme/no-code", "acme/how_to", "how-to.example.com", "example.com/wait-list"]) {
+            assert!(!is_machine_to(x) && typed_destination(x).is_none(), "{x}");
+            assert_eq!(to_form(x), format!("先:{x}"));
+        }
+        for m in ["https://how-to.example.com/no-code", "no-reply@example.com", "next-step/on-call"] {
+            assert_eq!(typed_destination(m).as_deref(), Some(m), "{m}");
+        }
+        assert_eq!(typed_destination("先:acme/no-code").as_deref(), Some("acme/no-code"));
         assert_eq!(to_form("山田監査事務所"), "先:山田監査事務所");
         for t in ["先:山田監査事務所", "先：山田監査事務所", " 先 ： 山田監査事務所 ", "先: 山田監査事務所"] {
             assert_eq!(typed_destination(t).as_deref(), Some("山田監査事務所"), "{t}");
@@ -848,7 +866,7 @@ pub(crate) mod tests {
             assert!(is_destination(ok), "{ok}");
         }
         // 機械の形に見える返事
-        for w in ["n/a", "yes/no", "not/now", "wait/hold", "no.way", "stop.now", "tbd/tba"] {
+        for w in REPLY_FORMS.iter().copied().chain(["n/a", "not/now", "w.a.it", "st.op", "no-go", "wait-and-see", "on-hold"]) {
             assert!(!is_destination(w), "{w}");
         }
         // 断る語の一覧に足りないものがあっても、機械の形でなければ「先:」が要る
