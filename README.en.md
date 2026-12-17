@@ -6,7 +6,7 @@ English ｜ [日本語](README.md)
 
 Hub puts per-project Claude Code sessions (the real `claude` CLI) side by side in one window, together with an in-app browser whose logins are isolated per project, and an MCP server that lets the agents coordinate with each other. You can start a whole team of sessions — "dev", "review", "security", "ops" — with one click and let them talk to each other while you stay in control of every approval.
 
-> Current version: **V8** (see [CHANGELOG.md](CHANGELOG.md)). License: [MIT](LICENSE).
+> Current version: **V10** (V10.1, the Rust version; see [CHANGELOG.md](CHANGELOG.md)). Security fixes go into the latest version only ([SECURITY.md](SECURITY.md)). License: [MIT](LICENSE).
 > The user interface is in Japanese for now. Contributions for English UI are welcome.
 
 ## Features
@@ -50,7 +50,14 @@ cd hub
 npm install
 npm start
 ```
-1. You start with one sample project ("はじめての事業") whose working folder is `~\BuildersLoopHub\general`. Open "🗂 事業の管理" (project manager) and set its name and working folder.
+`npm start` runs V8, the older Electron version. To get the current version (V10), build the exe from `hub-rs` and start it. You also need [Rust](https://www.rust-lang.org/) (stable, MSVC) and the WebView2 runtime (included in Windows 10 and 11):
+```
+npm install            # provides the UI parts (xterm)
+cd hub-rs
+cargo build --release  # target\release\buildersloop-hub-v10.exe
+```
+First steps:
+1. You start with one sample project ("はじめての事業") whose working folder is `~\BuildersLoopHub\general`. Open "🗂 事業の設定" (project settings) and set its name and working folder.
 2. Optionally write rules for all sessions in "📜 組織のルール" (organization rules).
 3. Start Claude Code with "＋ 新規セッション" (new session). Hub's MCP server is passed to the session automatically.
 4. You can also ask "⚙ セットアップ担当" (setup agent) to configure things for you.
