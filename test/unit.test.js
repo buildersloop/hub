@@ -1546,8 +1546,8 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
   const inboxUi = () => {
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
-    const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apCell, coBadge });', ctx);
+    const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apCell, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
@@ -1583,6 +1583,31 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.ok(by.decide.head.includes('決める1 件') && by.decide.head.includes('⚠ 見ておくもの 2 件'), by.decide.head);
     assert.ok(by.done.head.includes('4 件') && !by.done.head.includes('⚠'), by.done.head);
   });
+  await checkAsync('会話での承認：端末の打鍵に、貼り付け・IME の確定・修飾キーつきの Enter の印を付ける', async () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+    const fn = /\nfunction typedMarks\(body\) \{[\s\S]*?\n\}\n/.exec(src)[0];
+    const on = {};
+    const body = { addEventListener: (k, f, capture) => { assert.strictEqual(capture, true, 'xterm より先に見る'); on[k] = f; } };
+    const marks = new Function(`${fn}; return typedMarks;`)()(body);
+    const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+    assert.strictEqual(marks.take('決'), null, 'ふつうの打鍵');
+    on.paste({}); assert.strictEqual(marks.take('決-12 承認'), 'paste'); await tick(5); assert.strictEqual(marks.take('x'), null);
+    marks.paste(); assert.strictEqual(marks.take('x'), 'paste'); await tick(5);
+    for (const k of ['shiftKey', 'ctrlKey', 'altKey']) { on.keydown({ key: 'Enter', [k]: true }); assert.strictEqual(marks.take('\r'), 'other', k); await tick(5); }
+    on.keydown({ key: 'Enter' }); assert.strictEqual(marks.take('\r'), null, 'ふつうの Enter');
+    // 本物の IME の順（WebView2 で確かめた形）：compositionend にだけ、isTrusted が付かない
+    const ime = (...data) => { on.compositionstart({ isTrusted: true, data: '' }); for (const d of data) on.compositionupdate({ isTrusted: true, data: d }); on.compositionend({ isTrusted: false, data: data[data.length - 1] }); };
+    ime('しょうにん', '承認'); assert.strictEqual(marks.take('承認'), 'ime'); assert.strictEqual(marks.take('承認'), null, '1 回だけ');
+    ime('承認'); on.compositionstart({ isTrusted: true, data: '' }); assert.strictEqual(marks.take('承認'), 'ime', '続けて次の変換を始めても、前の確定に付く');
+    ime('承認'); assert.strictEqual(marks.take('承認 決-15'), null, '確定の文字と違えば、印を付けない');
+    on.compositionstart({}); on.compositionupdate({ isTrusted: false, data: '却下' }); on.compositionend({ isTrusted: false, data: '却下' }); assert.strictEqual(marks.take('却下'), null, '画面の中の作りものの出来事は使わない');
+    on.compositionstart({}); on.compositionupdate({ isTrusted: true, data: '決' }); on.compositionend({ isTrusted: false, data: '却下' }); assert.strictEqual(marks.take('却下'), null, '変換中の文字と違う確定は使わない');
+    on.compositionend({ isTrusted: false, data: '' }); assert.strictEqual(marks.take('承認'), null);
+    ime('承認'); await tick(80); assert.strictEqual(marks.take('承認'), null, '時間がたったら使わない');
+    // 印は、Hub まで渡る
+    assert.ok(src.includes("window.hub.invoke('pty:write', s.id, d, marks.take(d))"));
+    assert.ok(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'shim.js'), 'utf8').includes('mark: a[2] == null ? null : String(a[2])'));
+  });
   check('決裁箱：要約・どこへは AI の文と示し、要約の下に本文の頭をいつも出す', () => {
     const ui = inboxUi();
     const text = 'あ'.repeat(100);
@@ -1590,6 +1615,21 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const t = all({ no: '決-1', text, summary: '短い要約', named: [] });
     assert.ok(t.includes('社長の要約（AI の文）') && t.includes('：' + 'あ'.repeat(80) + '…'), t);
     assert.ok(all({ no: '決-1', text, to: '山田監査事務所', named: [] }).includes('AI の文'), 'どこへだけのときも');
+  });
+  check('会話での承認の「入・切」：文が無ければ「入」を押せず、確かめには組織のルールの文を出す', () => {
+    const ui = inboxUi();
+    const c = { on: false, ready: false, rule: '経営の承認は、試験の文だけ。', warn: '' };
+    assert.strictEqual(ui.chatSwitch(undefined, false).length, 0, '前の版のデータでは、何も出さない');
+    const btn = (x, stop) => { const r = ui.chatSwitch(x, stop); const f = (n) => (n.tag === 'button' ? n : (n.kids || []).map(f).find(Boolean)); return [f(r[0]), r.map((n) => JSON.stringify(n)).join('|')]; };
+    let [b, t] = btn(c);
+    assert.ok(b.disabled === true && t.includes('：切') && t.includes(c.rule), t);
+    [b, t] = btn({ ...c, ready: true, warn: '切に戻しました' });
+    assert.ok(b.disabled === false && b.textContent.includes('「入」にする') && t.includes('⚠ 切に戻しました'), t);
+    const ask = ui.chatAsk(c);
+    assert.ok(ask.includes(c.rule) && ask.includes('入にしても、いまある承認は変わりません'));
+    [b, t] = btn({ ...c, ready: true, on: true });
+    assert.ok(b.textContent.includes('「切」にする') && t.includes('：入"'), t);
+    assert.ok(btn({ ...c, ready: true, on: true }, true)[1].includes('全体の停止中は効きません'));
   });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

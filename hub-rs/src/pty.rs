@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+use crate::chatapprove::{self, Line, LineBook, Mark};
 use crate::guard::{after_last_clear, looks_like_permission_prompt, strip_ansi};
 use crate::store::Session;
 use crate::util::{now_ms, tail_utf16, transcript_path};
@@ -28,6 +29,8 @@ pub enum PtyEvent {
     /// gen：起動ごとの番号（止めてから再開すると変わる。通しのバイト数は 0 から数え直す）
     Data { id: String, text: String, end: u64, gen: u64 },
     Exit { id: String, code: i64, ms: i64, gen: u64 },
+    /// 人が画面で打って Enter で送った 1 行（承認のつもりの形のときだけ。会話での承認。chatapprove.rs）
+    HumanLine { id: String, line: Line, gen: u64 },
 }
 
 #[cfg(windows)]
@@ -90,6 +93,8 @@ mod job {
 
 pub struct PtyRec {
     writer: Mutex<Box<dyn Write + Send>>,
+    /// 人がいま打っている 1 行の帳面（会話での承認。chatapprove.rs）。実際に書いた順に付けるため、writer の鍵を持ったまま変える
+    line: Mutex<LineBook>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     /// 端末の出力の控え（最大 BUF_MAX。画面を開き直したときに描き直す・確認の画面の検出）と、通しのバイト数
@@ -109,7 +114,7 @@ pub struct PtyRec {
     /// 起動ごとの番号
     gen: u64,
     /// 打鍵を、届いた順に書く列（セッションごとに 1 本の糸）
-    input: Mutex<Option<std::sync::mpsc::Sender<String>>>,
+    input: Mutex<Option<std::sync::mpsc::Sender<(String, Mark)>>>,
     #[cfg(windows)]
     job: Option<job::Job>,
 }
@@ -139,9 +144,12 @@ pub struct PtyManager {
     map: RwLock<HashMap<String, Arc<PtyRec>>>,
     tx: Sender<PtyEvent>,
     next_gen: std::sync::atomic::AtomicU64,
+    /// Claude Code 自身が「答えを待っている」と知らせているか（会話での承認の、Enter の直前に聞く。Hub が入れる）
+    asking: Arc<AskingHook>,
     #[cfg(test)]
     pub(crate) mock: Mutex<Option<MockPty>>,
 }
+type AskingHook = std::sync::OnceLock<Box<dyn Fn(&str) -> bool + Send + Sync>>;
 
 // 親の Claude Code のセッションが持つ環境変数を、子に渡さない（渡すと、子の会話の記録が保存されない）。設定用の変数（CLAUDE_CONFIG_DIR 等）は残す。
 pub fn is_session_env(k: &str) -> bool {
@@ -382,9 +390,14 @@ impl PtyManager {
             map: RwLock::new(HashMap::new()),
             tx,
             next_gen: std::sync::atomic::AtomicU64::new(1),
+            asking: Arc::default(),
             #[cfg(test)]
             mock: Mutex::new(None),
         }
+    }
+
+    pub fn set_asking_hook(&self, f: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let _ = self.asking.set(Box::new(f));
     }
 
     #[cfg(test)]
@@ -505,6 +518,7 @@ impl PtyManager {
         let gen = self.next_gen.fetch_add(1, Ordering::SeqCst);
         let rec = Arc::new(PtyRec {
             writer: Mutex::new(writer),
+            line: Mutex::default(),
             master: Mutex::new(Some(pair.master)),
             killer: Mutex::new(child.clone_killer()),
             buf: Mutex::new((String::new(), 0)),
@@ -549,7 +563,7 @@ impl PtyManager {
                     let (row, col) = sc.screen().cursor_position();
                     terminal_replies(&mut tail, &chunk[..n], row, col)
                 };
-                // 端末への問い合わせ（カーソルの位置・端末の種類）には、Hub が答える（画面に区画が無くても、止まらないように）
+                // 端末への問い合わせ（カーソルの位置・端末の種類）には、Hub が答える（画面に区画が無くても、止まらないように）。入力欄は変わらないので、人の 1 行の帳面には付けない
                 if !replies.is_empty() {
                     let mut w = r2.writer.lock();
                     let _ = w.write_all(replies.as_bytes()).and_then(|_| w.flush());
@@ -608,31 +622,52 @@ impl PtyManager {
             return false;
         }
         let mut w = r.writer.lock();
+        // Hub・AI の入力：人の打ちかけの行に混ざったことを、書いた順で帳面に付ける（不変条件 20）
+        r.line.lock().other(data);
         w.write_all(data.as_bytes()).and_then(|_| w.flush()).is_ok()
     }
 
+    /// 人の打鍵を書く。書き手の鍵の中で、帳面にも付ける。Enter で終わった 1 行を返す
+    fn write_human(r: &PtyRec, data: &str, mark: Mark, asking: bool) -> Option<Line> {
+        let mut w = r.writer.lock();
+        // 会話での承認は、Claude Code のセッションだけ。確認の画面は、打鍵のたびに見る（控えは使わない。承認の形になりえない行の文字だけは省く）
+        let line = if r.claude {
+            let look = r.line.lock().needs_look(data, mark);
+            let prompt = look && (asking || looks_like_permission_prompt(&Self::read_text_rec(r, 2500)) || looks_like_permission_prompt(&Self::screen_text_rec(r)));
+            r.line.lock().human(data, mark, prompt, now_ms())
+        } else {
+            None
+        };
+        w.write_all(data.as_bytes()).and_then(|_| w.flush()).ok().and(line)
+    }
+
     /// 人の打鍵を、届いた順に書く（セッションごとの 1 本の糸。書けずに止まっても、ほかのセッションの打鍵を止めない）
-    pub fn write_ordered(&self, id: &str, data: String) -> bool {
+    /// mark：画面が付けた打鍵の印（貼り付け・IME の確定など。会話での承認に使う）
+    pub fn write_ordered(&self, id: &str, data: String, mark: Mark) -> bool {
         let Some(r) = self.get(id) else { return false };
         if r.exited.load(Ordering::SeqCst) {
             return false;
         }
         let mut q = r.input.lock();
         if q.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let (tx, rx) = std::sync::mpsc::channel::<(String, Mark)>();
             let r2 = r.clone();
+            let (id, events, hook) = (id.to_string(), self.tx.clone(), self.asking.clone());
             let _ = std::thread::Builder::new().name("pty-input".into()).spawn(move || {
-                for d in rx {
+                for (d, mark) in rx {
                     if r2.exited.load(Ordering::SeqCst) {
                         break;
                     }
-                    let mut w = r2.writer.lock();
-                    let _ = w.write_all(d.as_bytes()).and_then(|_| w.flush());
+                    // 承認のつもりの行を送る Enter のときだけ、Claude Code 自身の状態も見る（書き手の鍵を取る前に）
+                    let asking = r2.claude && d == "\r" && r2.line.lock().looks_meant() && hook.get().is_some_and(|f| f(&id));
+                    if let Some(line) = Self::write_human(&r2, &d, mark, asking).filter(|l| chatapprove::looks_meant(&l.text)) {
+                        let _ = events.send(PtyEvent::HumanLine { id: id.clone(), line, gen: r2.gen });
+                    }
                 }
             });
             *q = Some(tx);
         }
-        q.as_ref().map(|tx| tx.send(data).is_ok()).unwrap_or(false)
+        q.as_ref().map(|tx| tx.send((data, mark)).is_ok()).unwrap_or(false)
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) {
@@ -1015,6 +1050,7 @@ mod tests {
         parser.process(initial.as_bytes());
         Arc::new(PtyRec {
             writer: Mutex::new(Box::new(std::io::sink())),
+            line: Mutex::default(),
             master: Mutex::new(None),
             killer: Mutex::new(Box::new(DummyKiller)),
             buf: Mutex::new((initial.to_string(), initial.len() as u64)),
@@ -1031,6 +1067,78 @@ mod tests {
             #[cfg(windows)]
             job: None,
         })
+    }
+
+    fn human_lines(initial: &str, claude: bool, asking: bool) -> (PtyManager, impl Fn() -> Option<Line>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = PtyManager::new(tx);
+        let mut rec = make_test_rec(1, initial);
+        Arc::get_mut(&mut rec).unwrap().claude = claude;
+        m.map.write().insert("s1".into(), rec);
+        m.set_asking_hook(move |_| asking);
+        let next = move || match rx.recv_timeout(std::time::Duration::from_millis(400)) {
+            Ok(PtyEvent::HumanLine { id, line, gen }) => {
+                assert_eq!((id.as_str(), gen), ("s1", 1));
+                Some(line)
+            }
+            _ => None,
+        };
+        (m, next)
+    }
+    fn type_keys(m: &PtyManager, s: &str) {
+        for c in s.chars() {
+            assert!(m.write_ordered("s1", c.to_string(), Mark::Key));
+        }
+    }
+
+    // T1・T12・T13・T15：人の打鍵だけで打った 1 行だけが届く。AI・Hub の入力（write）からは届かず、混ざった行には印が付く
+    #[test]
+    fn only_typed_lines_reach_the_hub() {
+        let (m, next) = human_lines("> ", true, false);
+        // AI・Hub の文（session_send・開会の指示・預かりの渡し）
+        m.write("s1", "決-12 承認");
+        m.write("s1", "\r");
+        assert_eq!(next(), None);
+        // 入力欄に入った AI の文（OS の入力で入った文も、Hub には見えない）に、人が Enter だけを押した
+        m.write("s1", "決-12 承認");
+        type_keys(&m, "\r");
+        assert_eq!(next(), None);
+        // 人が打った行
+        type_keys(&m, "決-12 承認\r");
+        let l = next().unwrap();
+        assert_eq!((l.text.as_str(), l.bad), ("決-12 承認", None));
+        // ふつうの会話は、Hub に渡さない
+        type_keys(&m, "きょうの予定は？\r\r");
+        assert_eq!(next(), None);
+        // 打っているあいだに、AI の文が混ざった
+        type_keys(&m, "決-12 承");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        m.write("s1", "連絡");
+        type_keys(&m, "認\r");
+        assert_eq!(next().unwrap().bad, Some(chatapprove::Bad::Mixed));
+        // 貼り付け・まとまった文字
+        m.write_ordered("s1", "決-12 承認".into(), Mark::Paste);
+        type_keys(&m, "\r");
+        assert_eq!(next().unwrap().bad, Some(chatapprove::Bad::Paste));
+        m.write_ordered("s1", "決-12 承認".into(), Mark::Key);
+        type_keys(&m, "\r");
+        assert_eq!(next().unwrap().bad, Some(chatapprove::Bad::Chunk));
+    }
+
+    // T18：確認の画面が見えている・Claude Code が答えを待っている あいだの行は使わない。シェルの行は調べない
+    #[test]
+    fn lines_typed_at_a_prompt_are_marked_and_shells_are_ignored() {
+        let prompt = "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n";
+        assert!(looks_like_permission_prompt(prompt));
+        let (m, next) = human_lines(prompt, true, false);
+        type_keys(&m, "決-12 承認\r");
+        assert_eq!(next(), None, "確認の画面への Enter は、行を送らない");
+        let (m, next) = human_lines("> ", true, true);
+        type_keys(&m, "決-12 承認\r\r");
+        assert_ne!(next().map(|l| l.bad), Some(None));
+        let (m, next) = human_lines("> ", false, false);
+        type_keys(&m, "決-12 承認\r");
+        assert_eq!(next(), None);
     }
 
     #[test]

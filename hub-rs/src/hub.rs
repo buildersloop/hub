@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversation, read_pending_plan, ActivityReader, PendingPlan};
+use crate::chatapprove::{Line, Mark};
 use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
 use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, unit_label, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
@@ -214,6 +215,11 @@ pub struct Hub {
     touched: Mutex<HashSet<String>>,
     /// 経営：画面の上の数（バッジ）のキャッシュ（10 秒）
     pub(crate) company_badge_cache: Mutex<Option<(i64, Value)>>,
+    /// 承認・却下・承認として記録・取り消しは、1 つずつ行う（画面のボタンと、会話の 1 行が重ならないように）
+    pub(crate) company_decide_lock: Mutex<()>,
+    /// 会話での承認を「入」にした時刻（0 なら「切」）と、起動のときに「切」に戻したわけ（chatapprove.rs）
+    pub(crate) chat_on: std::sync::atomic::AtomicI64,
+    pub(crate) chat_warn: Mutex<String>,
     /// 計画（plan mode）の承認待ちのキャッシュ（ファイルの時刻と大きさで覚えておく）
     plan_cache: Mutex<HashMap<String, PlanCacheEntry>>,
     /// AI の枠（#62）：起動の途中の Claude Code（番号・セッション ID・事業 ID）。枠を数えてから、プロセスが動き出すまでのあいだも数える
@@ -311,6 +317,9 @@ impl Hub {
             chatlog,
             touched: Mutex::new(HashSet::new()),
             company_badge_cache: Mutex::new(None),
+            company_decide_lock: Mutex::new(()),
+            chat_on: std::sync::atomic::AtomicI64::new(0),
+            chat_warn: Mutex::new(String::new()),
             plan_cache: Mutex::new(HashMap::new()),
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
@@ -325,11 +334,26 @@ impl Hub {
             test_send_opts: Mutex::new(None),
         });
         hub.sync_attached();
+        hub.chat_load();
         (hub, rx)
     }
 
     /// 端末の知らせ（出力・終了）を受け取る糸。出力は、画面に開いているセッションの分だけ送る。
     pub fn run_events(self: &Arc<Self>, rx: Receiver<PtyEvent>) {
+        // 会話での承認：Enter の直前に、Claude Code 自身の状態も見る（状態のファイルを読むだけ。待たせない）
+        let weak = Arc::downgrade(self);
+        self.ptys.set_asking_hook(move |id| weak.upgrade().is_some_and(|h| h.is_asking_now(id)));
+        // 人の 1 行は、届いた順に 1 つずつ調べる（ファイルを読み書きするので、出力の知らせの糸とは分ける）
+        let (line_tx, line_rx) = std::sync::mpsc::channel::<(String, Line)>();
+        let hub = self.clone();
+        std::thread::Builder::new()
+            .name("chat-approve".into())
+            .spawn(move || {
+                for (id, line) in line_rx {
+                    hub.chat_line(&id, &line);
+                }
+            })
+            .expect("糸を作れません");
         let hub = self.clone();
         std::thread::Builder::new()
             .name("pty-events".into())
@@ -345,6 +369,11 @@ impl Hub {
                         PtyEvent::Exit { id, code, ms, gen } => {
                             if gen == hub.ptys.gen_of(&id) {
                                 hub.on_exit(&id, code, ms, gen);
+                            }
+                        }
+                        PtyEvent::HumanLine { id, line, gen } => {
+                            if gen == hub.ptys.gen_of(&id) {
+                                let _ = line_tx.send((id, line));
                             }
                         }
                     }
@@ -1222,6 +1251,12 @@ impl Hub {
         self.status.waiting(id, &pids)
     }
 
+    /// Claude Code が、いま「人の答えを待っている」か：状態のファイルだけを、その場で読む（会話での承認の、Enter の直前に使う。ほかのコマンドは起こさない）
+    fn is_asking_now(&self, id: &str) -> bool {
+        let pids = self.ptys.pid(id).map(crate::memory::process_tree).unwrap_or_default();
+        self.status.read_status_files().is_some_and(|m| ClaudeStatus::waiting_in(&m, id, &pids))
+    }
+
     /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」（安全な側）
     /// 安全の検査に使うので、控え（キャッシュ）を使わず、毎回見る（不変条件 13）
     pub fn prompt_visible(&self, id: &str) -> bool {
@@ -1601,7 +1636,8 @@ impl Hub {
 
     /// 人（画面）の打鍵：届いた順に、セッションごとの列で書く（並行に処理しても、順番が入れ替わらない）。
     /// 人が文字を打ったら（端末の自動の応答・マウスの報告は除く）、そのセッションは「準備済み」とみなす。
-    pub fn write_ordered(self: &Arc<Self>, id: &str, data: String) -> bool {
+    /// mark：画面が付けた打鍵の印（会話での承認に使う。chatapprove.rs）
+    pub fn write_ordered(self: &Arc<Self>, id: &str, data: String, mark: Mark) -> bool {
         if has_typed_input(&data) {
             self.last_input.lock().insert(id.to_string(), now_ms());
             let is_claude = self.ptys.is_claude(id); // 打鍵のたびに、データの鍵を取らない
@@ -1610,7 +1646,7 @@ impl Hub {
             }
         }
         self.touched.lock().insert(id.to_string());
-        self.ptys.write_ordered(id, data)
+        self.ptys.write_ordered(id, data, mark)
     }
     /// 打鍵のたびに保存しない：最後に操作した時刻は、ときどき、まとめて書く
     pub fn flush_touched(&self) {
@@ -1915,7 +1951,7 @@ impl Hub {
     }
     /// 最初の指示に入れる部門の決まり（自己紹介を渡せないとき。セッションがまだ無い）：決まりの本文だけ
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
-        self.rules_head(dept, business_id, false).map(|(h, d)| format!("{h}{}", d.rules)).unwrap_or_default()
+        self.rules_head(dept, business_id, false).map(|(h, d)| format!("{h}{}", self.chat_rules(&d.rules))).unwrap_or_default()
     }
     /// names=false（最初の指示に入れる形）では、事業の名前（AI も business_upsert で変えられる）を入れず、事業 id だけを書く
     fn rules_head(&self, dept: &str, business_id: &str, names: bool) -> Option<(String, &'static crate::company::DeptDef)> {
@@ -1935,7 +1971,7 @@ impl Hub {
         // 前の版の社長（lead）は、どの事業にいても、前の版の社長の文（役なし・新しい仕事を始めない）を渡す
         let dept = if s.dept == "lead" && s.kind == "claude" { "lead" } else { self.dept_of(s) };
         let Some((head, d)) = self.rules_head(dept, &s.business_id, names) else { return String::new() };
-        format!("{head}{}{}{}", d.rules, self.org_role_block(s, names), self.org_ledger_block(s))
+        format!("{head}{}{}{}", self.chat_rules(&d.rules), self.org_role_block(s, names), self.org_ledger_block(s))
     }
 
     pub fn identity_text(&self, s: &Session) -> String {
@@ -2679,6 +2715,7 @@ impl Hub {
         self.store.data.lock().settings.org_rules = v.clone();
         self.store.save();
         self.audit("人", "org-rules", "組織のルールを変更しました");
+        self.chat_after_rules();
         Ok(v)
     }
 

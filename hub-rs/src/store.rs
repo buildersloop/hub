@@ -148,7 +148,7 @@ impl LaunchConfig {
 }
 
 /// 承認の記録の 1 行（hub.json の companyLedger）
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanyLedgerEntry {
     pub business: String,
@@ -156,6 +156,18 @@ pub struct CompanyLedgerEntry {
     pub action: String,
     #[serde(default, deserialize_with = "lenient_ms")]
     pub at: i64,
+    /// どこで決めたか（"chat"：社長のセッションの入力欄に、持ち主が打った 1 行。空：画面のボタン）と、その 1 行・セッション
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub words: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    /// 承認したときの、名指しの印と「どこへ」（会話では、持ち主が打ったまま）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to: String,
 }
 
 /// 決裁箱の番号と、社長が付けた印（hub.json の decisionRows。inbox.rs）。番号は Hub が付け、行の文の指紋（hash）と結ぶ。承認の記録（companyLedger）とは別
@@ -182,6 +194,9 @@ pub struct DecisionRow {
     pub pick: String,
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub to: String,
+    /// 「どこへ」を最後に変えた時刻（人が打ち始めたあとに変わったものは、会話での承認に使わない）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub to_at: i64,
     /// 名指しの印（社長が足した・社長の文にあった）。外れない
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient")]
     pub named: bool,
@@ -195,6 +210,21 @@ pub struct DecisionRow {
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub looked_in: String,
 }
+/// 会話での承認の「入」（hub.json の settings.chatApprove）。人が画面で入れたときだけ書く。起動のとき、別の記録と照らして、合わなければ「切」（chatapprove.rs）
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatApprove {
+    pub on: bool,
+    /// 入にした時刻と、そのときの組織のルールの指紋
+    pub at: i64,
+    pub rules: String,
+}
+impl ChatApprove {
+    fn is_off(&self) -> bool {
+        !self.on
+    }
+}
+
 /// 番号の無いもの・番号が重なるもの・同じ行を指すものは、捨てる（先にあるほうを残す）
 fn lenient_decision_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DecisionRow>, D::Error> {
     let list: Vec<DecisionRow> = lenient_vec(d)?;
@@ -253,7 +283,9 @@ fn lenient_company_ledger<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Company
             let business = obj.get("business")?.as_str()?.to_string();
             let key = obj.get("key")?.as_str()?.to_string();
             let action = obj.get("action")?.as_str()?.to_string();
-            Some(CompanyLedgerEntry { business, key, action, at: parse_ms_val(obj.get("at")) })
+            let text = |k: &str| obj.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let named = obj.get("named").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            Some(CompanyLedgerEntry { business, key, action, at: parse_ms_val(obj.get("at")), via: text("via"), words: text("words"), session: text("session"), named, to: text("to") })
         })
         .collect())
 }
@@ -500,6 +532,9 @@ pub struct Settings {
     /// V10：工程の決まり（開発の仕事は、いつもセキュリティを通すか）。人が画面で決める（IPC の org:setStall）
     #[serde(default, skip_serializing_if = "OrgFlow::is_empty", deserialize_with = "lenient")]
     pub org_flow: OrgFlow,
+    /// 会話での承認の「入」（無ければ「切」）
+    #[serde(default, skip_serializing_if = "ChatApprove::is_off", deserialize_with = "lenient")]
+    pub chat_approve: ChatApprove,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -1254,6 +1289,8 @@ pub fn apply_first_run(data: &mut Data, ver_n: u32, inherited_from: &str) -> Vec
     data.settings.token = random_hex(24);
     data.settings.mcp_override = true;
     data.settings.inherited_from = Some(inherited_from.to_string());
+    // 会話での承認は、版ごとに「切」から始める（入れるのは、人が画面で）
+    data.settings.chat_approve = ChatApprove::default();
     let mut reset = Vec::new();
     if !inherited_from.is_empty() {
         if let Some(Value::Object(secrets)) = data.extra.get("mcpSecrets") {

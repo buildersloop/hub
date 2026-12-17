@@ -957,6 +957,16 @@ mod tests {
             "company_acknowledge",
             "company_mark_looked",
             "company:looked",
+            // 会話での承認・取り消しも、人の入口だけ
+            "company_revoke",
+            "company:revoke",
+            "company:chatApprove",
+            "chat_set",
+            "chat_approve",
+            "chat_line",
+            "chat_decide",
+            "chatapprove",
+            "write_ordered",
             "company_add_task",
             "company_set_stop",
             "company_set_global_stop",
@@ -1024,7 +1034,7 @@ mod tests {
         assert_eq!(v10m, vec!["daily_report", "meeting_list", "meeting_record", "org_metrics", "org_proposals", "org_propose", "org_reports"]);
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
-            for bad in ["apply", "reject", "approve", "acknowledge", "revoke", "decide", "ledger", "looked", "seen"] {
+            for bad in ["apply", "reject", "approve", "acknowledge", "revoke", "decide", "ledger", "looked", "seen", "chat"] {
                 assert!(!n.contains(bad), "反映・却下・承認・記録・取り消しの道具を足さない：{n}");
             }
         }

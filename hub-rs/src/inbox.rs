@@ -22,7 +22,7 @@ pub const SUMMARY_MAX: usize = 60;
 pub const PICK_MAX: usize = 40;
 pub const TO_MAX: usize = 120;
 /// 「どこへ」の最短（1 文字だと、宛先を特定しない）
-const TO_MIN: usize = 2;
+const TO_MIN: usize = 3;
 /// inbox_note の 1 回で付けられる数
 pub const NOTES_PER_CALL: usize = 50;
 /// 1 つの事業で、番号を付ける行の数（承認待ちを先に。これを超えた行には番号が付かないが、行そのものは出す）
@@ -51,6 +51,8 @@ pub struct Tag {
     pub summary: String,
     pub pick: String,
     pub to: String,
+    /// 「どこへ」を最後に変えた時刻
+    pub to_at: i64,
     /// 名指しの印の理由（Hub が見つけた語・社長の印）。空なら、名指しではない
     pub named: Vec<String>,
 }
@@ -81,6 +83,8 @@ static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z][a-z0-9+.\-]
 static SLASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z0-9_.\-]+)/([a-z0-9_.\-]+)").unwrap());
 /// スキームの無いドメイン（example.com）。末尾がファイルの拡張子のものは除く（後ろに / が続けば、ドメインとみなす）
 static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}\-]*(?:\.[\p{L}\p{N}\-]+)*\.(xn--[a-z0-9\-]+|[a-z]{2,24})(/|[^a-z0-9_\-]|$)").unwrap());
+/// メールのアドレス（後ろがファイルの拡張子と同じ国のドメイン〔.sh など〕でも、@ の前後に文字があれば、ドメインとみなす）
+static MAIL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}._%+\-]@[\p{L}\p{N}][\p{L}\p{N}\-]*(?:\.[\p{L}\p{N}\-]+)*\.(?:xn--[a-z0-9\-]+|[a-z]{2,24})(?:[^a-z0-9_\-]|$)").unwrap());
 static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[^0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9.]|$)").unwrap());
 const FILE_EXT: &[&str] = &[
     "bat", "cfg", "cmd", "conf", "cjs", "css", "csv", "dll", "docx", "exe", "gif", "htm", "html", "ico", "ini", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "lnk", "lock", "log", "md", "mjs", "mp", "pdf", "png", "pptx", "ps",
@@ -126,7 +130,7 @@ fn nfkc(s: &str) -> String {
     s.to_string()
 }
 /// 比べるための形：全角の英数字・記号 → 半角、半角カナ → 全角（濁点も合わせる）、互換の文字 → ふつうの文字、英字は小文字
-fn narrow(s: &str) -> String {
+pub(crate) fn narrow(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let c = if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
@@ -175,7 +179,7 @@ pub fn named_words(text: &str) -> Vec<String> {
     if URL_RE.is_match(&t) {
         out.push("URL".into());
     } else {
-        if DOMAIN_RE.captures_iter(&t).any(|c| !FILE_EXT.contains(&&c[1]) || &c[2] == "/") || IPV4_RE.is_match(&t) {
+        if DOMAIN_RE.captures_iter(&t).any(|c| !FILE_EXT.contains(&&c[1]) || &c[2] == "/") || MAIL_RE.is_match(&t) || IPV4_RE.is_match(&t) {
             out.push("ドメイン".into());
         }
         if SLASH_RE.captures_iter(&t).any(|c| [&c[1], &c[2]].iter().all(|p| p.chars().any(|x| x.is_ascii_alphabetic()))) {
@@ -208,8 +212,42 @@ pub(crate) fn to_in_text(text: &str, to: &str) -> bool {
     })
 }
 
+/// 「どこへ」に使えない語（止める・待つ・打ち消す・問う・答えの語）。字の間の空白・記号は除いて比べる
+const NOT_TO_JA: &[&str] = &[
+    "待", "保留", "後で", "あとで", "後ほど", "のちほど", "後日", "後回", "明日", "明後日", "来週", "来月", "今度", "今日は", "今は", "いまは", "まだ", "マダ", "やめ", "ヤメ", "辞め", "止", "不要", "不可", "不明", "不安",
+    "不採用", "不許可", "不同意", "不賛成", "無し", "なし", "ナシ", "ない", "無い", "ません", "だめ", "ダメ", "駄目", "いや", "イヤ", "嫌", "否", "違", "ちがう", "ちょっと", "却下", "取消", "取り消", "取下", "取り下",
+    "承認", "許可", "何", "なに", "ナニ", "なぜ", "ナゼ", "なんで", "どう", "どれ", "どこ", "どの", "いつ", "だれ", "誰", "理由", "延期", "延ば", "見送", "差し戻", "差戻", "戻", "やり直", "未定", "未確認", "検討", "考え",
+    "再考", "再確認", "要確認", "確認中", "確認し", "相談", "質問", "疑問", "反対", "拒否", "撤回", "白紙", "中断", "凍結", "キャンセル", "ストップ", "ウェイト", "ペンディング", "マッテ", "ですか", "ますか", "でしょう",
+    "のか", "って", "けど", "かも",
+];
+const NOT_TO_EN: &[&str] = &[
+    "no", "not", "ng", "nope", "never", "none", "wait", "waiting", "hold", "stop", "cancel", "later", "pending", "pause", "postpone", "defer", "reject", "rejected", "deny", "denied", "decline", "abort", "undo", "revoke",
+    "dont", "nogo", "maybe", "tbd", "tba", "why", "what", "how", "when", "who", "which", "approve", "approved",
+];
+
+/// 「どこへ」の形か：宛先の名前（3 字から。ドメイン・URL・owner/repo・アドレス・漢字・カタカナ・英数字）だけ。
+/// 問い・感嘆の記号、ひらがなで始まる・終わるもの（文の切れはし。「さん」「さま」で終わるのは可）、止める・問う語は使えない。
+/// 社長（AI）が付けるときと、持ち主が打った行の、両方で通す（付ける語を選んで、ふつうの返事を承認に見せられないように）
+pub(crate) fn is_destination(to: &str) -> bool {
+    let n = narrow(to).replace(['\'', '’'], "");
+    if n.contains(['?', '!', '؟', '‽', '¿', '¡']) {
+        return false;
+    }
+    let a: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
+    let hira = |c: char| ('\u{3041}'..='\u{309F}').contains(&c);
+    let (Some(first), Some(last)) = (a.chars().next(), a.chars().last()) else { return false };
+    if a.chars().count() < TO_MIN || hira(first) || (hira(last) && !a.ends_with("さん") && !a.ends_with("さま")) || NOT_TO_JA.iter().any(|w| a.contains(w)) {
+        return false;
+    }
+    // 英語は、語ごとに見る（空白を除いた形も）。ドメイン・アドレス・owner/repo の中の「-」「_」は、語の区切りとみなさない（no-reply@example.com）
+    [n.trim().to_string(), no_space(&n)].iter().all(|s| {
+        let address = !s.contains(char::is_whitespace) && s.contains(['.', '/', '@']);
+        s.split(|c: char| !c.is_alphanumeric() && !(address && "-_".contains(c))).all(|w| !NOT_TO_EN.contains(&w))
+    })
+}
+
 /// 「決-12」の形があるか（全角・半角・空白の有無・横棒の種類は、同じとみなす）
-fn has_number_form(s: &str) -> bool {
+pub(crate) fn has_number_form(s: &str) -> bool {
     NUMBER_RE.is_match(&no_space(&narrow(s)))
 }
 
@@ -306,6 +344,7 @@ impl Hub {
                 summary: it.summary.clone(),
                 pick: it.pick.clone(),
                 to: it.to.clone(),
+                to_at: it.to_at,
                 named,
             };
             list[i].tag = tag;
@@ -395,7 +434,7 @@ impl Hub {
             for n in &notes {
                 let Some(it) = d.decision_rows.iter_mut().find(|x| x.no == n.no) else { bail!("{} は、ありません", no_label(n.no)) };
                 let row = &rows[&it.business][&n.no];
-                n.apply(it);
+                n.apply(it, now);
                 it.note_by = c.id.clone();
                 it.note_at = now;
                 // 一度付いた名指しの印は、あとから文を直しても外れない
@@ -494,13 +533,19 @@ impl Note {
             bail!("{l} は、もうオーナーが見ています（印は付けられません）");
         }
         if let Some(to) = self.to.as_deref().filter(|t| !t.is_empty()) {
+            if !is_destination(to) {
+                bail!("{l}：to（どこへ）は、宛先の名前だけ（{TO_MIN} 字から。ドメイン・URL・owner/repo・アドレス・会社や人の名前。問いの記号・ひらがなで始まる文・「待って」「保留」などの語は使えない）");
+            }
             if !to_in_text(&row.text, to) {
                 bail!("{l}：to（どこへ）は、その行の本文に、同じ文字で書いてあるものだけ（{TO_MIN} 字から。ドメイン・URL・owner/repo は、途中までではなく全体を書く）");
             }
         }
         Ok(())
     }
-    fn apply(&self, it: &mut DecisionRow) {
+    fn apply(&self, it: &mut DecisionRow, now: i64) {
+        if self.to.as_ref().is_some_and(|t| *t != it.to) {
+            it.to_at = now;
+        }
         if let Some(s) = self.shelf {
             it.shelf = s.into();
         }
@@ -531,23 +576,23 @@ fn note_text(s: &str, max: usize) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::company::parse_approvals;
     use crate::meetings::tests::org_hub;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    const PLAIN: &str = "2026-12-10 一覧の並びを新しい順にする — 見やすい";
-    const MONEY: &str = "2026-12-11 監査を頼む（お金がかかる）。頼む先は 山田監査事務所 — 安心のため";
-    const OLD: &str = "2026-12-01 色をそろえた — 見やすい";
-    const OLD_REL: &str = "2026-12-02 リリースした — 配布のため";
+    pub(crate) const PLAIN: &str = "2026-12-10 一覧の並びを新しい順にする — 見やすい";
+    pub(crate) const MONEY: &str = "2026-12-11 監査を頼む（お金がかかる）。頼む先は 山田監査事務所 — 安心のため";
+    pub(crate) const OLD: &str = "2026-12-01 色をそろえた — 見やすい";
+    pub(crate) const OLD_REL: &str = "2026-12-02 リリースした — 配布のため";
 
-    fn file(hub: &Hub, biz: &str) -> PathBuf {
+    pub(crate) fn file(hub: &Hub, biz: &str) -> PathBuf {
         let cwd = hub.store.data.lock().businesses.iter().find(|b| b.id == biz).unwrap().cwd.clone();
         Path::new(&cwd).join("company").join("APPROVALS.md")
     }
-    fn write(hub: &Hub, biz: &str, pending: &[&str], waiting: &[&str], done: &[&str]) {
+    pub(crate) fn write(hub: &Hub, biz: &str, pending: &[&str], waiting: &[&str], done: &[&str]) {
         let sec = |h: &str, b: &str, l: &[&str]| format!("## {h}\n{}\n", l.iter().map(|x| format!("- [{b}] {x}\n")).collect::<String>());
         let f = file(hub, biz);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -556,10 +601,10 @@ mod tests {
     fn rows(hub: &Hub, biz: &str, ui: bool) -> Vec<Value> {
         hub.company_get(biz, 0, ui).unwrap()["approvals"].as_array().unwrap().clone()
     }
-    fn row(hub: &Hub, biz: &str, part: &str) -> Value {
+    pub(crate) fn row(hub: &Hub, biz: &str, part: &str) -> Value {
         rows(hub, biz, false).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap_or_else(|| panic!("{part} の行が無い"))
     }
-    fn setup(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
+    pub(crate) fn setup(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
         let (hub, d, ids) = org_hub(prefix);
         for b in ["alpha", "hqb"] {
             hub.company_install(b).unwrap();
@@ -614,6 +659,9 @@ mod tests {
             ("Posting する", "post"),
             ("一覧に載せます", "載せ"),
             ("相手に送ります", "送り"),
+            // メールのアドレス（後ろが拡張子と同じ国のドメインでも）
+            ("info@example.sh に送る用意", "ドメイン"),
+            ("ｉｎｆｏ＠ｅｘａｍｐｌｅ．ｒｓ", "ドメイン"),
             // お金の額
             ("毎月 3,000 円", "金額"),
             ("５万円まで", "金額"),
@@ -718,6 +766,24 @@ mod tests {
         assert!(!to_in_text("公開先は example.com/日本語", "example.com"));
     }
 
+    /// 「どこへ」は、宛先の名前の形だけ（問い・止める・打ち消す語・文の切れはしは使えない）
+    #[test]
+    fn destination_is_a_name_not_a_phrase() {
+        for ok in [
+            "山田監査事務所", "山田さん", "株式会社サンプル", "サンプル商店", "example.com", "https://docs.example.com/a", "owner-a/repo.b", "owner/repo の Release", "info@example.com", "no-reply@example.com", "acme/no-code", "Example Inc",
+            "ｅｘａｍｐｌｅ．ｃｏｍ", "notion.so", "Knowledge Base",
+        ] {
+            assert!(is_destination(ok), "{ok}");
+        }
+        for bad in [
+            "", "。", "A社", "保留", "保 留", "待って", "待ってください", "少し待つ", "って何", "って何？", "何？", "やめて", "ヤメテ", "？", "?", "example.com?", "本当！", "不要", "不要です", "中止", "一旦停止", "却下", "後で", "明日", "来週実行", "まだ早い",
+            "だめ", "ダメです", "いやだな", "否決", "違う", "検討中", "承認しない", "要確認", "キャンセル", "ｷｬﾝｾﾙ希望", "ストップ", "は山田監査事務所", "に公開", "公開する", "公開するの", "本当か", "no", "NO!", "not now", "w a i t", "wait", "please wait", "stop.", "hold on",
+            "don't", "no-go", "cancel/stop", "ｗａｉｔ", "later", "why",
+        ] {
+            assert!(!is_destination(bad), "{bad}");
+        }
+    }
+
     /// 承認待ちと、承認の記録の無い [x] は、どの節でも、いつも開いた棚（押すだけ・決める）に出す
     #[test]
     fn open_rows_stay_on_open_shelves() {
@@ -750,7 +816,7 @@ mod tests {
         assert_eq!((&r["shelf"], &r["approvedInHub"]), (&json!("done"), &json!(true)));
         let _ = std::fs::remove_dir_all(&d);
     }
-    fn key_of(hub: &Hub, part: &str) -> String {
+    pub(crate) fn key_of(hub: &Hub, part: &str) -> String {
         rows(hub, "alpha", true).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap()["key"].as_str().unwrap().to_string()
     }
     fn place_of(hub: &Hub, part: &str) -> String {
@@ -854,9 +920,9 @@ mod tests {
         }
         // 本文に無い「どこへ」・短すぎる「どこへ」・日付は付けられない
         assert!(refuse(&hub, &pres, json!({ "no": money, "to": "佐藤監査事務所" })).contains("本文"));
-        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "山" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "山" })).contains("宛先の名前"));
         assert!(refuse(&hub, &pres, json!({ "no": money, "to": "2026-12-11" })).contains("本文"));
-        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "する" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "する" })).contains("宛先の名前"));
         // 名指しの印は外せない
         assert!(refuse(&hub, &pres, json!({ "no": money, "named": false })).contains("外せません"));
         // 番号の形は書けない

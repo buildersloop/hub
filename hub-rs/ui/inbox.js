@@ -113,6 +113,39 @@ function apShelves(list, done, showBiz) {
   }).filter(Boolean);
 }
 
+// あなたが承認して、まだ実行済みに移っていないもの（取り消しは、ここから）
+function apDone(list) {
+  const key = 's:all:ok';
+  const sum = el('summary', {}, el('span', { className: 'apsname', textContent: '承認したもの（実行待ち）' }), el('span', { className: 'ibn zero', textContent: `${list.length} 件` }));
+  const d = el('details', { className: 'apshelf', open: !!apOpen[key] }, sum, el('div', { className: 'codim aphelp', textContent: 'あなたが承認して、まだ実行済みに移っていないものです。実行される前なら、取り消せます（14 日たつと、承認は効かなくなります）。' }),
+    ...list.map((r) => approvedRow(r.b.id, r.b.name, r.x, true)));
+  d.dataset.shelf = 'ok';
+  sum.addEventListener('click', () => { apOpen[key] = !d.open; });
+  return d;
+}
+
+// 会話での承認の「入・切」（はじめは「切」。切り替えられるのは、この画面だけ）
+function chatSwitch(c, stop) {
+  if (!c) return [];
+  const set = async (on) => {
+    const r = await window.hub.invoke('company:chatApprove', on);
+    if (!r.ok) { toast(r.error); return; }
+    toast(`会話での承認を「${on ? '入' : '切'}」にしました`);
+    openCompany('all');
+  };
+  const ask = chatAsk(c);
+  const btn = c.on
+    ? el('button', { textContent: '「切」にする', title: '社長の入力欄に打った「決-12 承認」を、使わないようにします', onclick: () => set(false) })
+    : el('button', { textContent: '「入」にする…', disabled: !c.ready, title: c.ready ? '社長の入力欄に自分で打った「決-12 承認」を、承認として使えるようにします' : '組織のルールに、会話での承認の文がありません', onclick: () => { if (confirm(ask)) set(true); } });
+  const row = el('div', { className: 'corow chatsw' }, el('span', { textContent: `💬 会話での承認：${c.on ? (stop ? '入（全体の停止中は効きません）' : '入') : '切'}` }), btn,
+    el('span', { className: 'codim', textContent: c.on ? '社長の入力欄に、自分で「決-12 承認」と打って Enter を押すと、承認できます。' : '承認は、この画面のボタンだけです。' }));
+  row.dataset.chat = c.on ? 'on' : 'off';
+  return [row,
+    ...(c.warn ? [el('div', { className: 'cobox warn', textContent: `⚠ ${c.warn}` })] : []),
+    ...(!c.on && !c.ready ? [el('details', {}, el('summary', { className: 'codim', textContent: '「入」にするには、組織のルールの文を差し替えます' }), el('div', { className: 'codim', textContent: '左の「📜 組織のルール」で、経営の承認の文を、次の文に替えて保存すると、押せるようになります。' }), el('div', { className: 'cobox', textContent: c.rule }), el('button', { textContent: 'この文をコピー', onclick: () => copyText(c.rule) }))] : [])];
+}
+const chatAsk = (c) => `会話での承認を「入」にしますか？\n\nいまの組織のルールに、次の文があります：\n「${c.rule}」\n\n・社長の入力欄に、自分で打った「決-12 承認」（却下・取り消し も）が、この画面のボタンと同じに効きます。\n・入にしても、いまある承認は変わりません。\n・動いている社長に渡した役の文は、次に起動（再開）したときに変わります。\n・いつでも「切」に戻せます。`;
+
 // 決裁箱：「🏛 全体」の上に置く箱
 async function coInbox(ov) {
   const live = ov.businesses;
@@ -127,10 +160,12 @@ async function coInbox(ov) {
   const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => ({ b, x })));
   const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => ({ b, x, unv: true })));
   const bad = live.filter((b) => b.error);
+  const okd = live.flatMap((b) => (b.approvedItems || []).map((x) => ({ b, x })));
   secs.approvals = { count: pend.length, warn: unv.filter((r) => apWarn(r.x)).length, kids: [
     ...(bad.length ? [el('div', { className: 'cobox warn', textContent: `読めない事業があります：${bad.map((b) => b.name).join('、')}（その事業の承認待ちは、ここに出ていません）` })] : []),
     ...(pend.length ? [] : [ibNone()]),
-    ...apShelves([...pend, ...unv], live.reduce((n, b) => n + (Number(b.doneCount) || 0), 0), true)] };
+    ...apShelves([...pend, ...unv], live.reduce((n, b) => n + (Number(b.doneCount) || 0), 0), true),
+    ...(okd.length ? [apDone(okd)] : [])] };
   // 2. 計画の承認待ち（全事業）
   secs.plans = pl.ok ? { count: pl.value.length, kids: pl.value.length ? pl.value.map((p) => planBox(p, true)) : [ibNone()] } : { count: null, kids: [ibErr('計画の承認待ち', pl.error)] };
   // 3. 組織の変更案（orgprop.js）
@@ -154,6 +189,7 @@ async function coInbox(ov) {
   box.append(el('div', { className: 'corow' }, el('b', { textContent: total ? `📥 決裁箱：あなたが決めること ${total} 件` : '📥 決裁箱：いま、あなたが決めることはありません' }),
     ...(secs.approvals.warn ? [el('b', { className: 'ibwarnbig', textContent: `⚠ 見ておくもの ${secs.approvals.warn} 件`, title: '[x] になっているのに、あなたの承認の記録が無い行です。中身を見て、「見た」か「承認として記録」を押すと、数から外れます' })] : []),
     el('span', { className: 'codim', textContent: '承認・反映・却下・印は、あなただけが押せます（AI からはできません）。' })),
+    ...chatSwitch(ov.chatApproveInfo, ov.globalStop),
     ...IB_KINDS.map(([k, label, help]) => ibSection(k, label, help, secs[k].count, secs[k].kids, secs[k].warn, secs[k].keepOpen)));
   // 「🏛 経営」のボタンの数も、いま読んだ数にそろえる（経営の画面を開くと、Hub は上の数の覚えを捨てる）
   refreshCompanyBadge();
