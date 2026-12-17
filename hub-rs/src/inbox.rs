@@ -578,7 +578,8 @@ impl Note {
             bail!("{l} は、もうオーナーが承認しています（印は付けられません）");
         }
         if row.tag.looked > 0 {
-            bail!("{l} は、もうオーナーが見ています（印は付けられません）");
+            // 「見た」は、同じ文の行どうしで分け合う（紛れ込んだ写しの行で押されたときも、ここで断る）
+            bail!("{l}（または同じ文の別の行）は、もうオーナーが見ています（印は付けられません）");
         }
         if let Some(to) = self.to.as_deref().filter(|t| !t.is_empty()) {
             if !is_destination(to) {
@@ -964,7 +965,7 @@ pub(crate) mod tests {
         assert!(r["looked"].as_i64().unwrap() > 0);
         assert_eq!(hub.store.data.lock().company_ledger, ledger);
         assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), text);
-        assert!(refuse(&hub, &pres, json!({ "no": r["no"], "shelf": "press" })).contains("見ています"));
+        assert!(refuse(&hub, &pres, json!({ "no": r["no"], "shelf": "press" })).contains("（または同じ文の別の行）は、もうオーナーが見ています"));
         // 実行待ちの行を、承認の記録の無いまま実行済みへ移すと、⚠ に戻る
         write(&hub, "alpha", &[PLAIN, MONEY], &[], &[OLD, OLD_REL, t]);
         assert_eq!(row(&hub, "alpha", "実行待ち")["shelf"], json!("press"), "社長が付けた棚（開いた棚）に戻る");

@@ -495,6 +495,10 @@ impl Hub {
             let Some(biz) = self.store.data.lock().decision_rows.iter().find(|x| x.no == *n).map(|x| x.business.clone()) else { bail!("{l} は、ありません") };
             let Some(mut same) = self.inbox_rows(&biz)?.remove(n) else { bail!("{l} の行は、いまのファイルにありません（文が変わると、番号も変わります。決裁箱で、いまの番号を見てください）") };
             if same.len() > 1 {
+                if cmd.word == Word::Revoke {
+                    // 取り消せたと思い込まないように、まだであることと、すぐ次にすることを先に書く
+                    bail!("{l} は、まだ取り消していません。決裁箱の「取り消す」を、いま押してください（同じ文の行が {} つあり、会話では決められません）", same.len());
+                }
                 bail!("{l} と同じ文の行が、{} つあります。会話では決められません。決裁箱で見てください", same.len());
             }
             let row = same.remove(0);
@@ -1097,6 +1101,10 @@ mod tests {
         assert!(approved(&hub, "二つ目"));
         same(&[a], &[b], &[], "取り消す承認がありません", "取り消し");
         assert!(approved(&hub, "二つ目"));
+        // 取り消し：同じ文の行があれば、まだ取り消していないことと、すぐ次にすることを先に書く（もう 1 つの番号は取り消せる行でも、どれも変わらない）
+        same(&[a], &[b], &[a], "まだ取り消していません。決裁箱の「取り消す」を、いま押してください", "取り消し");
+        assert!(approved(&hub, "二つ目"));
+        write(&hub, "alpha", &[a], &[b], &[]);
         // 合っていれば、まとめて効く
         said(&hub, &pres, &format!("{} 承認", no(&hub, "一つ目"))).unwrap();
         let n = ledger(&hub);
