@@ -336,6 +336,11 @@ impl ClaudeStatus {
         if at.elapsed() > self.max_age {
             return false;
         }
+        Self::idle_in(map, session_id, pids)
+    }
+
+    /// 読み取った一覧から、その会話が「何もしていない（idle）」か調べる。分からなければ false
+    pub fn idle_in(map: &HashMap<String, Entry>, session_id: &str, pids: &[u32]) -> bool {
         if let Some(e) = map.get(session_id) {
             return e.status == "idle";
         }

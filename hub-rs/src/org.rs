@@ -361,7 +361,7 @@ impl Hub {
         let mut asking: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         Self::org_chart_people_mut(&mut out, &mut |v: &mut Value, core: bool| {
             let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) else { return };
-            if v.get("state").and_then(|x| x.as_str()) == Some("running") && *asking.entry(id.clone()).or_insert_with(|| self.ptys.prompt_visible_cached(&id)) {
+            if v.get("state").and_then(|x| x.as_str()) == Some("running") && *asking.entry(id.clone()).or_insert_with(|| self.prompt_shown(&id)) {
                 v["state"] = json!("asking");
             }
             // 次の起動のモデルは、組織図の人（社長・秘書・部門長・課長・課員）にだけ添える
