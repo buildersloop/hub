@@ -125,7 +125,7 @@ async function screen() {
 (async () => {
   // いちばん初め：決まったポートが使われていないか確かめる（使われていれば、アプリを起動せずに終わる）
   const busy = await busyPorts([PORT, CDP_PORT, 18123]);
-  if (busy.length) { console.log(`使われているポート：${busy.join('、')}。ほかの通しの試験が終わってから、もう一度流してください`); process.exit(2); }
+  if (busy.length) { console.log(`使われているポート：${busy.join('、')}。ほかの通しの試験が終わってから、もう一度流してください（終わらないときは、Windows が予約している番号かもしれません。netsh interface ipv4 show excludedportrange protocol=tcp で見られます）`); process.exit(3); }   // 3：あとで流し直せばよい（異常終了の 2 と分ける）
   page.listen(18123, '127.0.0.1');
   const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する（画面に打鍵を送る試験のため、--features test-hooks で作ったもの）
   const ship = process.env.E2E_SHIP === '1';     // 配る exe（test-hooks なし）を試験する：画面の起動の設定を環境から受け取らないことを確かめ、画面に打鍵を送る試験は飛ばす
