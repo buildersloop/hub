@@ -19,7 +19,7 @@ function ibSection(k, label, help, count, kids, warnCount, keepOpen) {
   const open = ibUser[k] === true || ((any || keepOpen) && ibUser[k] !== false);
   const sum = el('summary', {}, el('span', { className: 'ibname', textContent: label }),
     el('span', { className: 'ibn' + (count ? '' : ' zero'), textContent: count === null ? '?' : `${count} 件` }),
-    ...(warnCount ? [el('span', { className: 'ibwarn', textContent: `⚠ ${warnCount}` })] : []));
+    ...(warnCount ? [el('span', { className: 'ibwarn', textContent: `⚠ 見ておくもの ${warnCount} 件` })] : []));
   const d = el('details', { className: 'ibsec' + (any ? ' has' : ' zero'), open }, sum,
     el('div', { className: 'codim ibhelp', textContent: help }), ...kids);
   d.dataset.co = 'ib-' + k;
@@ -29,6 +29,89 @@ function ibSection(k, label, help, count, kids, warnCount, keepOpen) {
 }
 const ibNone = () => el('div', { className: 'codim', textContent: 'いまは、ありません。' });
 const ibErr = (what, e) => el('div', { className: 'cobox warn', textContent: `${what}を読めませんでした：${e}（「更新」で読み直します）` });
+
+// ---- 承認の一覧：棚ごとに並べる。番号・棚・名指しの印は Hub が付け、要約・推し・どこへは社長（AI）が付ける（inbox.rs。付いても承認ではない）
+const AP_SHELVES = [
+  ['press', '押すだけ', '推しのとおりでよければ、「承認」を押すだけのものです。'],
+  ['decide', '決める', '社長に聞いてから決めるものと、社長がまだ要約を付けていないものです。番号（決-数字）で、社長に聞けます。'],
+  ['done', '済んだ（記録だけ）', '実行が終わったものと、あなたが「見た」を押したものです。押さなくてかまいません。'],
+];
+const AP_HEAD = 80;  // 要約の下に、いつも出す本文の頭の長さ
+const apOpen = {};   // 棚（s:事業か全体:棚）と本文（b:番号）ごとに、人が開いた・たたんだ
+// ⚠ 見ておくもの：承認の記録の無い [x] で、まだ「見た」を押していないもの（棚・節に関わらず数える。「あなたが決めるもの」の数には混ぜない）
+const apWarn = (x) => !!x.checked && !x.approvedInHub && !x.looked;
+// 事業の一覧の「承認待ち」の欄
+const apCell = (b) => [b.pendingItems.length || '', b.unverifiedItems.filter(apWarn).length].map((n, i) => (i && n ? `⚠${n}` : n || '')).filter((v) => v !== '').join(' ');
+// 上の「🏛 経営」のボタンの文字：決めるものの数を先に、⚠ の数を別に出す
+function coBadge(v) {
+  const u = Number(v.unverified) || 0;
+  // 決裁箱の種類ごと（短い名前・くわしい名前・数）。0 件の種類は出さない
+  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['会議', '会議の「持ち主が決めること」', v.asks]]
+    .filter((x) => Number(x[2]) > 0);
+  const total = kinds.reduce((n, x) => n + Number(x[2]), 0);
+  const parts = [...(v.globalStop ? ['⏸ 全体停止中'] : []), ...kinds.map((x) => `${x[0]} ${x[2]}`)];
+  return {
+    text: '🏛 経営' + (total ? ` 📥${total}` : '') + (u ? ` ⚠${u}` : '') + (parts.length ? `（${parts.join('・')}）` : ''),
+    title: '経営：組織・台帳・経営会議・事業・設定と、決裁箱（あなたが決めること）'
+      + (kinds.length ? `\n📥 あなたが決めるもの ${total} 件：${kinds.map((x) => `${x[1]} ${x[2]}`).join('・')}` : '\n📥 あなたが決めるもの：いまは、ありません')
+      + (u ? `\n⚠ 見ておくもの ${u} 件：[x] になっているのに、画面の承認の記録が無い行です（決裁箱で中身を見て、「見た」か「承認として記録」を押すと、数から外れます）` : '') + (v.globalStop ? '\n⏸ 全体を停止しています' : ''),
+    attn: total > 0 || u > 0 || !!v.globalStop,
+    warn: u > 0,
+  };
+}
+// 承認の行の文：番号・要約（無ければ本文）・推し・名指しの印。要約があるときの本文は「本文を開く」で（名指しの行は、最初から開いておく）
+function apText(x, bname, showBiz) {
+  const named = x.named || [];
+  const date = el('span', { className: 'codim apdate', textContent: x.date || '' });
+  const out = [el('div', { className: 'aphead' },
+    x.no ? el('span', { className: 'apno', textContent: x.no, title: 'Hub が付けた番号です（全事業で 1 つの連番。文が変わると、新しい番号になります）' }) : '',
+    showBiz ? el('span', { className: 'cotag', textContent: bname }) : '',
+    el('span', { className: 'apmain' + (x.summary ? ' apsum' : ''), textContent: x.summary || x.text }), date)];
+  const sub = [];
+  if (x.pick) sub.push(el('span', { className: 'appick', textContent: `推し：${x.pick}` }));
+  if (x.to) sub.push(el('span', { className: 'apto', textContent: `どこへ：${x.to}（社長が本文から選んだ）`, title: '社長（AI）が、本文の中から選んだ宛先です。本文と合っているかを確かめてください' }));
+  if (named.length) sub.push(el('span', { className: 'apflag', textContent: `⚑ 名指し：${named.join('・')}`, title: 'お金・公開・削除などに関わる行です。本文を読んでから決めてください（印は Hub が付けます。AI は外せません）' }));
+  if (x.summary || x.pick || x.to) sub.push(el('span', { className: 'codim', textContent: '社長の要約（AI の文）' }));
+  if (sub.length) out.push(el('div', { className: 'apsub' }, ...sub));
+  if (x.summary) {
+    const k = 'b:' + (x.no || x.key);
+    // 要約と本文の食い違いに気づけるように、本文の頭は、たたんだままでも薄く出す
+    const t = String(x.text || ''), head = [...t].slice(0, AP_HEAD).join('');
+    const sum = el('summary', {}, el('span', { textContent: '本文' }), el('span', { className: 'apheadline', textContent: `：${head}${head.length < t.length ? '…' : ''}` }));
+    const d = el('details', { className: 'apbody', open: k in apOpen ? apOpen[k] : named.length > 0 }, sum, el('div', { textContent: x.text }));
+    sum.addEventListener('click', () => { apOpen[k] = !d.open; });
+    out.push(d);
+  }
+  return out;
+}
+// 確かめの画面に出す文（要約ではなく、本文を出す）
+const apAsk = (x) => `${x.no ? x.no + '　' : ''}${x.text}${(x.named || []).length ? `\n\n⚑ 名指し：${x.named.join('・')}${x.to ? `\nどこへ：${x.to}` : ''}` : ''}`;
+// 棚ごとの節。list：{ b: 事業, x: 行, unv: 記録の無い [x] }。done：記録のある実行済みの数
+// 見出しの件数：押すだけ・決める は、あなたが決めるものだけ。⚠（見ておくもの）は、別の数で出す
+function apShelves(list, done, showBiz) {
+  const row = (r) => (r.unv ? unverifiedRow : approvalRow)(r.b.id, r.b.name, r.x, showBiz);
+  return AP_SHELVES.map(([k, label, help]) => {
+    const rows = list.filter((r) => (r.x.shelf || 'decide') === k);
+    const past = k === 'done';
+    const extra = past ? Number(done) || 0 : 0;
+    if (!rows.length && !extra) return null;
+    const key = `s:${showBiz ? 'all' : 'biz'}:${k}`;
+    const warn = rows.filter((r) => r.unv && !r.x.looked).length;
+    const n = past ? rows.length + extra : rows.filter((r) => !r.unv).length;
+    const sum = el('summary', {}, el('span', { className: 'apsname', textContent: label }), el('span', { className: 'ibn' + (past || !n ? ' zero' : ''), textContent: `${n} 件` }),
+      ...(warn ? [el('span', { className: 'ibwarn', textContent: `⚠ 見ておくもの ${warn} 件` })] : []),
+      ...(past ? [el('span', { className: 'codim', textContent: '押さなくてよい' })] : []));
+    const d = el('details', { className: 'apshelf', open: key in apOpen ? apOpen[key] : !past }, sum,
+      el('div', { className: 'codim aphelp', textContent: help }),
+      ...rows.filter((r) => !r.unv || r.x.looked).map(row),
+      ...(warn ? [el('div', { className: 'apwarnhead', textContent: `⚠ 見ておくもの ${warn} 件：承認の記録の無い [x]` }), el('div', { className: 'codim aphelp', textContent: UNV_WHY })] : []),
+      ...rows.filter((r) => r.unv && !r.x.looked).map(row),
+      ...(extra ? [el('div', { className: 'codim aphelp', textContent: `承認の記録がある実行済みは ${extra} 件です（中身は、事業の画面にあります）。` })] : []));
+    d.dataset.shelf = k;
+    sum.addEventListener('click', () => { apOpen[key] = !d.open; });
+    return d;
+  }).filter(Boolean);
+}
 
 // 決裁箱：「🏛 全体」の上に置く箱
 async function coInbox(ov) {
@@ -40,14 +123,14 @@ async function coInbox(ov) {
     typeof orgPropInbox === 'function' ? orgPropInbox() : { count: 0, nodes: [] },
   ]);
   const secs = {};
-  // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）。画面の承認の記録が無い [x] も、ここに出す
-  const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => approvalRow(b.id, b.name, x, true)));
-  const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => unverifiedRow(b.id, b.name, x, true)));
+  // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）を、棚ごとに。画面の承認の記録が無い [x] も、棚に入れる（⚠ の数は、決めるものの数と分ける）
+  const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => ({ b, x })));
+  const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => ({ b, x, unv: true })));
   const bad = live.filter((b) => b.error);
-  secs.approvals = { count: pend.length, warn: unv.length, kids: [
+  secs.approvals = { count: pend.length, warn: unv.filter((r) => apWarn(r.x)).length, kids: [
     ...(bad.length ? [el('div', { className: 'cobox warn', textContent: `読めない事業があります：${bad.map((b) => b.name).join('、')}（その事業の承認待ちは、ここに出ていません）` })] : []),
-    ...(pend.length ? pend : [ibNone()]),
-    ...(unv.length ? [coH(`⚠ 画面の承認の記録が無い [x]（${unv.length} 件）`), ...unv] : [])] };
+    ...(pend.length ? [] : [ibNone()]),
+    ...apShelves([...pend, ...unv], live.reduce((n, b) => n + (Number(b.doneCount) || 0), 0), true)] };
   // 2. 計画の承認待ち（全事業）
   secs.plans = pl.ok ? { count: pl.value.length, kids: pl.value.length ? pl.value.map((p) => planBox(p, true)) : [ibNone()] } : { count: null, kids: [ibErr('計画の承認待ち', pl.error)] };
   // 3. 組織の変更案（orgprop.js）
@@ -66,9 +149,10 @@ async function coInbox(ov) {
   } else secs.asks = { count: null, kids: [ibErr('会議の「持ち主が決めること」', mr.error)] };
 
   const total = IB_KINDS.reduce((n, [k]) => n + (secs[k].count || 0), 0);
-  const box = el('div', { className: 'cobox ibox' + (total ? ' warn' : '') });
+  const box = el('div', { className: 'cobox ibox' + (total || secs.approvals.warn ? ' warn' : '') });
   box.dataset.co = 'inbox';
   box.append(el('div', { className: 'corow' }, el('b', { textContent: total ? `📥 決裁箱：あなたが決めること ${total} 件` : '📥 決裁箱：いま、あなたが決めることはありません' }),
+    ...(secs.approvals.warn ? [el('b', { className: 'ibwarnbig', textContent: `⚠ 見ておくもの ${secs.approvals.warn} 件`, title: '[x] になっているのに、あなたの承認の記録が無い行です。中身を見て、「見た」か「承認として記録」を押すと、数から外れます' })] : []),
     el('span', { className: 'codim', textContent: '承認・反映・却下・印は、あなただけが押せます（AI からはできません）。' })),
     ...IB_KINDS.map(([k, label, help]) => ibSection(k, label, help, secs[k].count, secs[k].kids, secs[k].warn, secs[k].keepOpen)));
   // 「🏛 経営」のボタンの数も、いま読んだ数にそろえる（経営の画面を開くと、Hub は上の数の覚えを捨てる）

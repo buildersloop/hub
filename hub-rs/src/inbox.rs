@@ -1,0 +1,896 @@
+// 決裁箱の一覧：経営の承認の行（APPROVALS.md）に付ける、番号・棚・名指しの印と、社長の印（MCP の inbox_note）、持ち主の「見た」。
+//  - 番号（決-数字）：Hub が付ける。全事業を通して 1 つの連番で、使い回さない。行の文の指紋と結ぶ（文が変われば、新しい番号）。
+//  - 棚：press（押すだけ）・decide（決める）・done（済んだ）。承認待ちの行と、承認の記録の無い [x]（どの節でも）は、いつも press か decide（開いた棚）。
+//    社長が付けられるのも、この 2 つだけ（付けていない行は「決める」）。done は、記録のある実行済みと、持ち主が「見た」を押した行。読むときも、もう一度この決まりを通す。
+//  - 「見た」：持ち主が、人の画面だけで、記録の無い [x] に付ける（上の ⚠ の数から外れる。承認ではない）。行の文と、その行がある節に結ぶ（変われば ⚠ に戻る）。
+//  - 名指しの印：お金・公開・削除などの語や、金額・URL・ドメイン・owner/repo の形があれば、Hub が付ける。社長は足せるが、外せない。
+//  - inbox_note は、AI が書けるデータ（不変条件 20）。承認の記録（companyLedger・approvedInHub）・「見た」・APPROVALS.md は、ここからは変わらない。
+use anyhow::{anyhow, bail, Result};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use crate::company::{data_line, one_line, sha, ApprovalItem};
+use crate::guard::{has_invisible, mark_invisible};
+use crate::hub::Hub;
+use crate::org::OrgRole;
+use crate::store::{Data, DecisionRow};
+use crate::util::now_ms;
+
+pub const SUMMARY_MAX: usize = 60;
+pub const PICK_MAX: usize = 40;
+pub const TO_MAX: usize = 120;
+/// 「どこへ」の最短（1 文字だと、宛先を特定しない）
+const TO_MIN: usize = 2;
+/// inbox_note の 1 回で付けられる数
+pub const NOTES_PER_CALL: usize = 50;
+/// 1 つの事業で、番号を付ける行の数（承認待ちを先に。これを超えた行には番号が付かないが、行そのものは出す）
+const NUMBERED_PER_BUSINESS: usize = 500;
+/// 1 つの事業で覚えておく番号の数（いまファイルにある行は、必ず残す）
+const KEEP_PER_BUSINESS: usize = 1000;
+const SEEN_STEP: i64 = 24 * 3600 * 1000;
+
+/// 社長が付けられる棚（ほかの棚には、Hub だけが置く）
+fn shelf_key(s: &str) -> Option<&'static str> {
+    ["press", "decide"].into_iter().find(|k| *k == s)
+}
+
+/// 承認の 1 行に付ける、決裁箱の印（番号が無い行は no=0）
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tag {
+    pub no: u64,
+    /// 番号を付けた時刻
+    pub at: i64,
+    /// press・decide・done（決裁箱に出さない行は空）
+    pub shelf: &'static str,
+    /// 持ち主が「見た」を押した時刻（0 なら、まだ）
+    pub looked: i64,
+    /// 承認の記録の無い [x] の行：同じ文の行がある節の並び（「見た」は、これにも結ぶ）
+    pub place: String,
+    pub summary: String,
+    pub pick: String,
+    pub to: String,
+    /// 名指しの印の理由（Hub が見つけた語・社長の印）。空なら、名指しではない
+    pub named: Vec<String>,
+}
+
+pub fn no_label(no: u64) -> String {
+    format!("決-{no}")
+}
+
+// ---- 名指しの印
+
+/// 日本語の語（比べるときは、ひらがなをカタカナにそろえ、字の間の記号・空白を除く）。言い切りの形だけでなく、続く形も入れる
+const NAMED_JA: &[&str] = &[
+    "お金", "おかね", "購入", "買う", "買い", "買っ", "契約", "解約", "カード", "課金", "料金", "有料", "支払", "払う", "払い", "払っ", "送金", "振込", "振り込", "決済", "請求", "公開", "共有", "掲載", "載せ", "配る",
+    "配り", "配っ", "配信", "配布", "広告", "リリース", "デプロイ", "本番", "マイグレーション", "送信", "送る", "送り", "送っ", "投稿", "メール", "アップロード", "外部", "外に出", "削除", "消す", "消し", "消さ", "消去",
+    "破棄", "上書き", "初期化", "鍵", "キー", "合言葉", "パスワード", "トークン", "秘密", "認証", "権限",
+];
+/// 「キー」を含むが、鍵ではない語
+const NOT_KEY: &[&str] = &["キーボード", "キーワード", "スキーマ", "スキー"];
+/// 英語の語（語の一部でも見つける）
+const NAMED_EN: &[&str] = &[
+    "public", "release", "deploy", "publish", "push", "upload", "mail", "delete", "remove", "purge", "payment", "purchase", "billing", "invoice", "subscription", "token", "secret", "password", "credential", "apikey",
+    "production", "merge", "launch", "migrat",
+];
+/// 短い英語（前後が英数字でないときだけ。「key」が「monkey」に当たらないように）
+static EN_WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u:\b)(post|send|sent|share|sharing|drop|wipe|key|prod|ship|buy|pay|paid|price|sell|dm)(?:s|es|ed|d|ing|ped|ping)?(?-u:\b)").unwrap());
+static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z][a-z0-9+.\-]*://|(?:^|[^a-z0-9])www\.").unwrap());
+static SLASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z0-9_.\-]+)/([a-z0-9_.\-]+)").unwrap());
+/// スキームの無いドメイン（example.com）。末尾がファイルの拡張子のものは除く（後ろに / が続けば、ドメインとみなす）
+static DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}][\p{L}\p{N}\-]*(?:\.[\p{L}\p{N}\-]+)*\.(xn--[a-z0-9\-]+|[a-z]{2,24})(/|[^a-z0-9_\-]|$)").unwrap());
+static IPV4_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|[^0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:[^0-9.]|$)").unwrap());
+const FILE_EXT: &[&str] = &[
+    "bat", "cfg", "cmd", "conf", "cjs", "css", "csv", "dll", "docx", "exe", "gif", "htm", "html", "ico", "ini", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "lnk", "lock", "log", "md", "mjs", "mp", "pdf", "png", "pptx", "ps",
+    "psd", "py", "rs", "sh", "sql", "svg", "toml", "ts", "tsx", "txt", "webp", "xlsx", "xml", "yaml", "yml",
+];
+/// お金の額（数字＋円・ドルなど、$・¥ ＋数字）
+static MONEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[¥$€£]\s*[0-9]|[0-9〇一二三四五六七八九十百千万億][0-9〇一二三四五六七八九十百千万億,.\s]*(?:円|ドル|ユーロ|ポンド|(?:usd|jpy|eur|yen|dollars?)(?-u:\b))|(?-u:\b)(?:usd|jpy|eur)\s*[0-9]").unwrap()
+});
+/// 「決-12」の形（決・横棒のたぐい・数字）と、まぎらわしい形（決12・決・12・决-12）。社長の要約・推しには書けない（Hub が付けた番号と見分けがつくように）
+static NUMBER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[決决][-‐‑‒–—―−─ー_~〜・:.]+\p{Nd}|(?:^|[^\p{Han}])[決决]\p{Nd}").unwrap());
+
+const KANA_HALF: &str = "ｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ";
+const KANA_FULL: &str = "ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン";
+const VOICE_BASE: &str = "カキクケコサシスセソタチツテトハヒフヘホかきくけこさしすせそたちつてとはひふへほ";
+const VOICE_DAKU: &str = "ガギグゲゴザジズゼゾダヂヅデドバビブベボがぎぐげござじずぜぞだぢづでどばびぶべぼ";
+const HANDAKU_BASE: &str = "ハヒフヘホはひふへほ";
+const HANDAKU: &str = "パピプペポぱぴぷぺぽ";
+fn swap(c: char, from: &str, to: &str) -> Option<char> {
+    from.chars().position(|x| x == c).and_then(|i| to.chars().nth(i))
+}
+/// 互換の文字（丸の英字・数学の英字・㌦ など）を、ふつうの文字にそろえる（Unicode の NFKC。Windows の仕組みを使う）
+#[cfg(windows)]
+fn nfkc(s: &str) -> String {
+    use windows_sys::Win32::Globalization::{NormalizationKC, NormalizeString};
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    let src: Vec<u16> = s.encode_utf16().collect();
+    let mut buf = vec![0u16; src.len() * 3 + 64];
+    for _ in 0..4 {
+        // SAFETY: src と buf は、渡した長さの分だけ、呼び出しのあいだ有効
+        let n = unsafe { NormalizeString(NormalizationKC, src.as_ptr(), src.len() as i32, buf.as_mut_ptr(), buf.len() as i32) };
+        if n > 0 {
+            return String::from_utf16_lossy(&buf[..n as usize]);
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    s.to_string()
+}
+#[cfg(not(windows))]
+fn nfkc(s: &str) -> String {
+    s.to_string()
+}
+/// 比べるための形：全角の英数字・記号 → 半角、半角カナ → 全角（濁点も合わせる）、互換の文字 → ふつうの文字、英字は小文字
+fn narrow(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let c = if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
+        let voiced = match c {
+            'ﾞ' | '\u{3099}' | '゛' => out.chars().last().and_then(|p| swap(p, VOICE_BASE, VOICE_DAKU)),
+            'ﾟ' | '\u{309A}' | '゜' => out.chars().last().and_then(|p| swap(p, HANDAKU_BASE, HANDAKU)),
+            _ => None,
+        };
+        if let Some(v) = voiced {
+            out.pop();
+            out.push(v);
+            continue;
+        }
+        out.push(swap(c, KANA_HALF, KANA_FULL).unwrap_or(c));
+    }
+    nfkc(&out).to_lowercase()
+}
+/// ひらがなを、カタカナにそろえる
+fn kata(s: &str) -> String {
+    s.chars().map(|c| if ('\u{3041}'..='\u{3096}').contains(&c) { char::from_u32(c as u32 + 0x60).unwrap_or(c) } else { c }).collect()
+}
+static NAMED_JA_KATA: LazyLock<Vec<(String, &'static str)>> = LazyLock::new(|| NAMED_JA.iter().map(|w| (kata(w), *w)).collect());
+fn no_space(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// 名指しの語・形（お金・公開・削除・秘密など。語は広めにとる）。見つけた語を返す（無ければ空）
+pub fn named_words(text: &str) -> Vec<String> {
+    let t = narrow(text);
+    // 日本語は、字の間の記号・空白を除いて比べる。横棒は、「ー」とみなした形（カ－ド）と、除いた形（公-開）の両方を見る
+    let k = kata(&t);
+    let drop_not_key = |s: String| NOT_KEY.iter().fold(s, |s, w| s.replace(w, ""));
+    let bar = |c: char| matches!(c, '-' | '‐' | '‑' | '‒' | '–' | '—' | '―' | '−' | '─');
+    let a = drop_not_key(k.chars().map(|c| if bar(c) { 'ー' } else { c }).filter(|c| c.is_alphanumeric()).collect());
+    let b = drop_not_key(k.chars().filter(|c| c.is_alphanumeric()).collect());
+    let mut out: Vec<String> = NAMED_JA_KATA.iter().filter(|(w, _)| a.contains(w.as_str()) || b.contains(w.as_str())).map(|(_, w)| w.to_string()).collect();
+    // 英語は、そのままの形と、6 字からの語は記号を除いた形（pub-lic）でも見る
+    out.extend(NAMED_EN.iter().filter(|w| t.contains(**w) || (w.len() >= 6 && b.contains(**w))).map(|w| w.to_string()));
+    let spaced = t.replace('_', " ");
+    for c in EN_WORD_RE.captures_iter(&spaced) {
+        out.push(if &c[1] == "dm" { "DM".into() } else { c[1].to_string() });
+    }
+    if MONEY_RE.is_match(&t) {
+        out.push("金額".into());
+    }
+    if URL_RE.is_match(&t) {
+        out.push("URL".into());
+    } else {
+        if DOMAIN_RE.captures_iter(&t).any(|c| !FILE_EXT.contains(&&c[1]) || &c[2] == "/") || IPV4_RE.is_match(&t) {
+            out.push("ドメイン".into());
+        }
+        if SLASH_RE.captures_iter(&t).any(|c| [&c[1], &c[2]].iter().all(|p| p.chars().any(|x| x.is_ascii_alphabetic()))) {
+            out.push("owner/repo".into());
+        }
+    }
+    let mut seen = HashSet::new();
+    out.retain(|w| seen.insert(w.clone()));
+    out
+}
+
+/// 「どこへ」が、本文に、ひとまとまりで書いてあるか。ドメイン・URL・owner/repo は、全体とだけ合わせる（途中までの一致は合わせない）。ひらがなだけの語は、宛先とみなさない
+pub(crate) fn to_in_text(text: &str, to: &str) -> bool {
+    if to.chars().count() < TO_MIN || !to.chars().any(|c| c.is_alphanumeric() && !('\u{3041}'..='\u{309F}').contains(&c)) {
+        return false;
+    }
+    let ascii = |c: char| if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c };
+    // ドメイン・URL の中に出る文字
+    let part = |c: char| c.is_ascii_alphanumeric() || "-_./@~%=&#+?:".contains(c);
+    let (Some(first), Some(last)) = (to.chars().next().map(ascii), to.chars().last().map(ascii)) else { return false };
+    text.match_indices(to).any(|(i, _)| {
+        let before = text[..i].chars().last().map(ascii);
+        let mut rest = text[i + to.len()..].chars().map(ascii);
+        let (n1, n2) = (rest.next(), rest.next());
+        // 「先:example.com」の「:」は、前の文の区切りとみなす
+        let left = part(first) && before.is_some_and(|c| part(c) && c != ':');
+        // 文の終わりの「.」「/」など（後ろに文字が続かない）は、区切りとみなす
+        let right = part(last) && n1.is_some_and(|c| part(c) && (!"./:?".contains(c) || n2.is_some_and(|d| d.is_alphanumeric())));
+        !left && !right
+    })
+}
+
+/// 「決-12」の形があるか（全角・半角・空白の有無・横棒の種類は、同じとみなす）
+fn has_number_form(s: &str) -> bool {
+    NUMBER_RE.is_match(&no_space(&narrow(s)))
+}
+
+// ---- 棚
+
+/// 承認の記録の無い [x]（どの節にあっても）
+pub(crate) fn unrecorded(x: &ApprovalItem) -> bool {
+    x.checked && !x.approved_in_hub
+}
+/// 決裁箱に出す棚。stored：社長が付けた棚。looked：持ち主が「見た」を押した。
+/// 承認待ちの行と、承認の記録の無い [x] は、いつも、押すだけか決める（保存した値に関わらず）。持ち主が「見た」を押したものと、記録のある実行済みが、済んだ。ほか（実行待ちなど）は、棚に出さない（空）
+fn shelf_of(x: &ApprovalItem, looked: bool, stored: &str) -> &'static str {
+    if (x.section == "pending" && !x.checked) || (unrecorded(x) && !looked) {
+        shelf_key(stored).unwrap_or("decide")
+    } else if unrecorded(x) || (x.section == "done" && x.checked) {
+        "done"
+    } else {
+        ""
+    }
+}
+/// 承認の記録の無い [x] の、同じ文の行がある節の並び（例：done、approved+done）。「見た」は、これにも結ぶ（行が別の節へ移ったとき・写しが増えたときは、⚠ に戻る）
+fn places(list: &[ApprovalItem]) -> HashMap<String, String> {
+    let mut m: HashMap<String, Vec<&str>> = HashMap::new();
+    for x in list.iter().filter(|x| unrecorded(x)) {
+        m.entry(x.key.clone()).or_default().push(x.section);
+    }
+    m.into_iter()
+        .map(|(k, mut v)| {
+            v.sort();
+            (k, v.join("+"))
+        })
+        .collect()
+}
+/// 番号を付ける行：承認待ちと、[x] の行（記録のある実行済みは、付けない）
+fn wants_number(x: &ApprovalItem) -> bool {
+    if x.checked {
+        !(x.section == "done" && x.approved_in_hub)
+    } else {
+        x.section == "pending"
+    }
+}
+
+fn named_of(x: &ApprovalItem, it: &DecisionRow) -> Vec<String> {
+    let mut w = named_words(&[x.text.as_str(), &it.summary, &it.pick, &it.to].join("\n"));
+    if it.named && w.is_empty() {
+        w.push("社長の印".into());
+    }
+    w
+}
+
+impl Hub {
+    /// 承認の行に、番号と印を付ける（データの鍵を持ったまま呼ぶ）。戻り値：データを変えたか（変えたら保存する）
+    pub(crate) fn inbox_tag_locked(d: &mut Data, business: &str, list: &mut [ApprovalItem], now: i64) -> bool {
+        let mut at: HashMap<String, usize> = d.decision_rows.iter().enumerate().filter(|(_, x)| x.business == business).map(|(i, x)| (x.hash.clone(), i)).collect();
+        let mut next = d.decision_rows.iter().map(|x| x.no).max().unwrap_or(0).max(d.decision_seq) + 1;
+        let mut changed = false;
+        let mut live: HashSet<String> = HashSet::new();
+        let place = places(list);
+        // 承認待ちを先に（行が多すぎても、承認待ちには番号が付くように）
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        order.sort_by_key(|&i| list[i].section != "pending");
+        for i in order {
+            let h = sha(&list[i].key);
+            let mut found = at.get(&h).copied();
+            if found.is_none() && wants_number(&list[i]) && live.len() < NUMBERED_PER_BUSINESS {
+                d.decision_rows.push(DecisionRow { no: next, business: business.to_string(), hash: h.clone(), at: now, seen: now, ..Default::default() });
+                d.decision_seq = next;
+                next += 1;
+                changed = true;
+                found = Some(d.decision_rows.len() - 1);
+                at.insert(h.clone(), d.decision_rows.len() - 1);
+            }
+            let none = DecisionRow::default();
+            let it = match found {
+                Some(k) => {
+                    live.insert(h);
+                    if now - d.decision_rows[k].seen > SEEN_STEP {
+                        d.decision_rows[k].seen = now;
+                        changed = true;
+                    }
+                    &d.decision_rows[k]
+                }
+                None => &none,
+            };
+            let named = named_of(&list[i], it);
+            let here = if unrecorded(&list[i]) { place.get(&list[i].key).cloned().unwrap_or_default() } else { String::new() };
+            let looked = if !here.is_empty() && it.looked_in == here { it.looked_at } else { 0 };
+            let tag = Tag {
+                no: it.no,
+                at: it.at,
+                shelf: shelf_of(&list[i], looked > 0, &it.shelf),
+                looked,
+                place: here,
+                summary: it.summary.clone(),
+                pick: it.pick.clone(),
+                to: it.to.clone(),
+                named,
+            };
+            list[i].tag = tag;
+        }
+        // 覚えすぎない：いまファイルに無い行を、長く見ていない順に忘れる（番号は連番なので、忘れても使い回さない）
+        let mine = d.decision_rows.iter().filter(|x| x.business == business).count();
+        if mine > KEEP_PER_BUSINESS {
+            let mut old: Vec<(i64, u64)> = d.decision_rows.iter().filter(|x| x.business == business && !live.contains(&x.hash)).map(|x| (x.seen, x.no)).collect();
+            old.sort();
+            let drop: HashSet<u64> = old.into_iter().take(mine - KEEP_PER_BUSINESS).map(|(_, n)| n).collect();
+            if !drop.is_empty() {
+                d.decision_rows.retain(|x| !drop.contains(&x.no));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 番号・棚・印を、出す形にする（ui：人の画面。見えない文字を印にする。false：AI に渡すデータとして掃除する）
+    pub(crate) fn inbox_tag_out(t: &Tag, ui: bool) -> Map<String, Value> {
+        let line = |s: &str, max: usize| if ui { one_line(&mark_invisible(s), max) } else { data_line(s, max) };
+        let mut o = Map::new();
+        if t.no > 0 {
+            o.insert("no".into(), json!(no_label(t.no)));
+            o.insert("noAt".into(), json!(t.at));
+        }
+        if !t.shelf.is_empty() {
+            o.insert("shelf".into(), json!(t.shelf));
+        }
+        o.insert("named".into(), json!(t.named));
+        if t.looked > 0 {
+            o.insert("looked".into(), json!(t.looked));
+        }
+        if ui && !t.place.is_empty() {
+            o.insert("place".into(), json!(t.place));
+        }
+        for (k, v, max) in [("summary", &t.summary, SUMMARY_MAX * 2), ("pick", &t.pick, PICK_MAX * 2), ("to", &t.to, TO_MAX * 2)] {
+            if !v.is_empty() {
+                o.insert(k.into(), json!(line(v, max)));
+            }
+        }
+        o
+    }
+
+    /// MCP の inbox_note：決裁箱の行に、社長が、棚・1 行の要約・推し・どこへ を付ける（データだけ。承認・却下・記録は変わらない）
+    pub fn inbox_note(&self, caller: Option<&str>, a: &Value) -> Result<Value> {
+        let c = self.org_caller(caller, "決裁箱の印（inbox_note）")?;
+        if c.role != OrgRole::President {
+            bail!("決裁箱の印（inbox_note）を付けられるのは、社長だけです");
+        }
+        if self.store.data.lock().company_global_stop.is_some() || self.company_is_stopped(&c.business) {
+            bail!("停止中です（⏸）。停止中は、決裁箱の印を受けません");
+        }
+        let o = a.as_object().ok_or_else(|| anyhow!("引数は {{items: [...]}} の形で書いてください"))?;
+        if let Some(k) = o.keys().find(|k| *k != "items") {
+            bail!("「{}」は使えません（使えるのは items だけ）", one_line(k, 30));
+        }
+        let items = o.get("items").and_then(|v| v.as_array()).ok_or_else(|| anyhow!("items（番号ごとの印の並び）を書いてください"))?;
+        if items.is_empty() || items.len() > NOTES_PER_CALL {
+            bail!("items は 1〜{NOTES_PER_CALL} 件で書いてください");
+        }
+        let mut notes = Vec::new();
+        let mut seen = HashSet::new();
+        for v in items {
+            let n = Note::parse(v)?;
+            if !seen.insert(n.no) {
+                bail!("{} が、2 回書かれています", no_label(n.no));
+            }
+            notes.push(n);
+        }
+        // いまのファイルの行と突き合わせる（文が変わった・消えた行の番号には、付けない）
+        let mut rows: HashMap<String, HashMap<u64, ApprovalItem>> = HashMap::new();
+        for n in &notes {
+            let l = no_label(n.no);
+            let biz = self.store.data.lock().decision_rows.iter().find(|x| x.no == n.no).map(|x| x.business.clone()).ok_or_else(|| anyhow!("{l} は、ありません（番号は company_get の approvals の no）"))?;
+            if !rows.contains_key(&biz) {
+                rows.insert(biz.clone(), self.inbox_rows(&biz)?);
+            }
+            let row = rows[&biz].get(&n.no).ok_or_else(|| anyhow!("{l} の行は、いまのファイルにありません（文が変わったか、消えました。company_get で、いまの番号を確かめる）"))?;
+            n.check(row)?;
+        }
+        // すべて通ったら、まとめて書く（1 つでも断ったら、何も書かない）
+        let now = now_ms();
+        let mut out = Vec::new();
+        {
+            let mut d = self.store.data.lock();
+            for n in &notes {
+                let Some(it) = d.decision_rows.iter_mut().find(|x| x.no == n.no) else { bail!("{} は、ありません", no_label(n.no)) };
+                let row = &rows[&it.business][&n.no];
+                n.apply(it);
+                it.note_by = c.id.clone();
+                it.note_at = now;
+                // 一度付いた名指しの印は、あとから文を直しても外れない
+                let words = named_of(row, it);
+                it.named = it.named || !words.is_empty();
+                let shelf = shelf_of(row, row.tag.looked > 0, &it.shelf);
+                out.push(json!({ "no": no_label(n.no), "shelf": shelf, "named": words, "summary": it.summary, "pick": it.pick, "to": it.to }));
+            }
+        }
+        self.store.save();
+        self.company_badge_forget();
+        self.audit(&c.name, "company", &format!("決裁箱の印を付けました（{} 件。承認ではありません）：{}", out.len(), notes.iter().map(|n| no_label(n.no)).collect::<Vec<_>>().join("・")));
+        Ok(json!({
+            "saved": out.len(),
+            "items": out,
+            "note": "決裁箱の並べ方と、読みやすい 1 行を付けただけです。承認ではありません（承認・却下は、オーナーが Hub の画面で行う。進めてよいのは approvedInHub: true だけ）。名指しの印（named）は、Hub が付けたもので、外せません。",
+        }))
+    }
+}
+
+impl Hub {
+    /// 持ち主の「見た」（人の画面だけ。IPC の company:looked）：承認の記録の無い [x] の行を、上の ⚠ の数から外す。
+    /// 承認ではない（承認の記録は作らず、社長は、これを実行してよくはならない）。行の文と、その行がある節に結ぶ（変われば、⚠ に戻る）。
+    pub fn company_mark_looked(&self, id: &str, key: &str, place: &str) -> Result<Value> {
+        let rows = self.inbox_rows(id)?;
+        let row = rows.values().find(|x| x.key == key && unrecorded(x)).ok_or_else(|| anyhow!("その行が、ファイルに見つかりません（社長が書き換えた可能性があります。開き直してください）"))?;
+        if row.tag.place != place {
+            bail!("この行は、画面に出したあとに、ほかの節へ移ったか、写しが増えました。開き直して、中身を見てから、もう一度押してください");
+        }
+        {
+            let mut d = self.store.data.lock();
+            let it = d.decision_rows.iter_mut().find(|x| x.no == row.tag.no).ok_or_else(|| anyhow!("{} は、ありません", no_label(row.tag.no)))?;
+            it.looked_at = now_ms();
+            it.looked_in = row.tag.place.clone();
+        }
+        self.store.save();
+        self.company_badge_forget();
+        self.audit("人", "company", &format!("承認の記録の無い [x] を「見た」にしました（承認ではありません）：{}　{}", no_label(row.tag.no), one_line(&row.key, 120)));
+        Ok(json!({ "done": true }))
+    }
+}
+
+/// inbox_note の 1 件（省いた項目は、いまのまま）
+struct Note {
+    no: u64,
+    shelf: Option<&'static str>,
+    summary: Option<String>,
+    pick: Option<String>,
+    to: Option<String>,
+    named: bool,
+}
+impl Note {
+    fn parse(v: &Value) -> Result<Note> {
+        let o = v.as_object().ok_or_else(|| anyhow!("items の 1 件は {{no, shelf, summary, pick, to, named}} の形で書いてください"))?;
+        let no = match o.get("no") {
+            Some(Value::Number(n)) => n.as_u64(),
+            Some(Value::String(s)) => no_space(&narrow(s)).trim_start_matches("決-").parse::<u64>().ok(),
+            _ => None,
+        }
+        .filter(|n| *n > 0)
+        .ok_or_else(|| anyhow!("no（番号。company_get の approvals の no）を書いてください"))?;
+        let l = no_label(no);
+        if let Some(k) = o.keys().find(|k| !["no", "shelf", "summary", "pick", "to", "named"].contains(&k.as_str())) {
+            bail!("{l}：「{}」は使えません（使えるのは no・shelf・summary・pick・to・named）", one_line(k, 30));
+        }
+        let shelf = match o.get("shelf") {
+            None | Some(Value::Null) => None,
+            // 承認待ちの行と、承認の記録の無い [x] は、いつも開いた棚に出す。ほかの棚には、社長は置けない
+            Some(s) => Some(s.as_str().and_then(shelf_key).ok_or_else(|| anyhow!("{l}：その棚（shelf）には置けません。置けるのは press（押すだけ）か decide（決める）だけです"))?),
+        };
+        let named = match o.get("named") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(true)) => true,
+            _ => bail!("{l}：名指しの印は、足せますが、外せません（named は true だけ）"),
+        };
+        let text = |k: &str, what: &str, max: usize| -> Result<Option<String>> {
+            match o.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => note_text(s, max).map(Some).map_err(|e| anyhow!("{l}：{what}：{e}")),
+                Some(_) => bail!("{l}：{what} は文字で書いてください"),
+            }
+        };
+        let n = Note { no, shelf, named, summary: text("summary", "summary（要約）", SUMMARY_MAX)?, pick: text("pick", "pick（推し）", PICK_MAX)?, to: text("to", "to（どこへ）", TO_MAX)? };
+        if n.shelf.is_none() && n.summary.is_none() && n.pick.is_none() && n.to.is_none() && !n.named {
+            bail!("{l}：shelf・summary・pick・to・named のどれかを書いてください");
+        }
+        Ok(n)
+    }
+    /// 行の、いまの文と照らす
+    fn check(&self, row: &ApprovalItem) -> Result<()> {
+        let l = no_label(self.no);
+        if row.approved_in_hub {
+            bail!("{l} は、もうオーナーが承認しています（印は付けられません）");
+        }
+        if row.tag.looked > 0 {
+            bail!("{l} は、もうオーナーが見ています（印は付けられません）");
+        }
+        if let Some(to) = self.to.as_deref().filter(|t| !t.is_empty()) {
+            if !to_in_text(&row.text, to) {
+                bail!("{l}：to（どこへ）は、その行の本文に、同じ文字で書いてあるものだけ（{TO_MIN} 字から。ドメイン・URL・owner/repo は、途中までではなく全体を書く）");
+            }
+        }
+        Ok(())
+    }
+    fn apply(&self, it: &mut DecisionRow) {
+        if let Some(s) = self.shelf {
+            it.shelf = s.into();
+        }
+        for (v, t) in [(&self.summary, &mut it.summary), (&self.pick, &mut it.pick), (&self.to, &mut it.to)] {
+            if let Some(v) = v {
+                *t = v.clone();
+            }
+        }
+        it.named = it.named || self.named;
+    }
+}
+
+/// 社長が書く短い文：1 行にそろえる。見えない文字・制御文字・確認の画面の語・番号の形は断る。【】は［］にする
+fn note_text(s: &str, max: usize) -> Result<String> {
+    if has_invisible(s) {
+        bail!("見えない文字（幅のない文字・文字の向きの制御）があります");
+    }
+    Hub::assert_agent_text(s)?;
+    let t = one_line(&Hub::agent_text(s), usize::MAX);
+    let n = t.chars().count();
+    if n > max {
+        bail!("長すぎます（{n} 字。{max} 字まで）");
+    }
+    if has_number_form(&t) {
+        bail!("「決-数字」の形は書けません（番号は、Hub が付けます）");
+    }
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::company::parse_approvals;
+    use crate::meetings::tests::org_hub;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    const PLAIN: &str = "2026-12-10 一覧の並びを新しい順にする — 見やすい";
+    const MONEY: &str = "2026-12-11 監査を頼む（お金がかかる）。頼む先は 山田監査事務所 — 安心のため";
+    const OLD: &str = "2026-12-01 色をそろえた — 見やすい";
+    const OLD_REL: &str = "2026-12-02 リリースした — 配布のため";
+
+    fn file(hub: &Hub, biz: &str) -> PathBuf {
+        let cwd = hub.store.data.lock().businesses.iter().find(|b| b.id == biz).unwrap().cwd.clone();
+        Path::new(&cwd).join("company").join("APPROVALS.md")
+    }
+    fn write(hub: &Hub, biz: &str, pending: &[&str], waiting: &[&str], done: &[&str]) {
+        let sec = |h: &str, b: &str, l: &[&str]| format!("## {h}\n{}\n", l.iter().map(|x| format!("- [{b}] {x}\n")).collect::<String>());
+        let f = file(hub, biz);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, format!("# APPROVALS.md\n\n{}{}{}", sec("承認待ち", " ", pending), sec("承認済み（実行待ち）", "x", waiting), sec("実行済み", "x", done))).unwrap();
+    }
+    fn rows(hub: &Hub, biz: &str, ui: bool) -> Vec<Value> {
+        hub.company_get(biz, 0, ui).unwrap()["approvals"].as_array().unwrap().clone()
+    }
+    fn row(hub: &Hub, biz: &str, part: &str) -> Value {
+        rows(hub, biz, false).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap_or_else(|| panic!("{part} の行が無い"))
+    }
+    fn setup(prefix: &str) -> (Arc<Hub>, PathBuf, [String; 6]) {
+        let (hub, d, ids) = org_hub(prefix);
+        for b in ["alpha", "hqb"] {
+            hub.company_install(b).unwrap();
+        }
+        write(&hub, "alpha", &[PLAIN, MONEY], &[], &[OLD, OLD_REL]);
+        (hub, d, ids)
+    }
+    fn refuse(hub: &Hub, pres: &str, item: Value) -> String {
+        let before = serde_json::to_string(&hub.store.data.lock().decision_rows).unwrap();
+        let e = hub.inbox_note(Some(pres), &json!({ "items": [item.clone()] })).expect_err(&format!("断るはず：{item}")).to_string();
+        assert_eq!(before, serde_json::to_string(&hub.store.data.lock().decision_rows).unwrap(), "断ったら、何も変わらない：{item}");
+        e
+    }
+
+    #[test]
+    fn named_words_are_found_in_any_writing() {
+        for (t, w) in [
+            ("お金がかかる", "お金"),
+            ("お 金 が かかる", "お金"),
+            ("ｸﾚｼﾞｯﾄｶｰﾄﾞを使う", "カード"),
+            ("カ－ドを使う", "カード"),
+            ("ﾃﾞﾌﾟﾛｲする", "デプロイ"),
+            ("新しい版をＲＥＬＥＡＳＥする", "release"),
+            ("Publicにする", "public"),
+            ("相手に DM を出す", "DM"),
+            ("https://example.com に載せる", "URL"),
+            ("ｈｔｔｐｓ：／／example.com", "URL"),
+            ("owner-a/repo.b に出す", "owner/repo"),
+            ("古い控えを消す", "消す"),
+            ("銀行に振り込む", "振り込"),
+            ("請求書を送金する", "送金"),
+            ("合言葉を変える", "合言葉"),
+            ("DB のマイグレーション", "マイグレーション"),
+            ("DB を migrate する", "migrat"),
+            ("写しを Upload", "upload"),
+            ("ﾊﾟｽﾜｰﾄﾞの作り直し", "パスワード"),
+            ("資料を共有する", "共有"),
+            ("代金を決済する", "決済"),
+            // ひらがな・字の間の記号・空白・互換の文字
+            ("りりーすする", "リリース"),
+            ("かーどで はらう", "カード"),
+            ("公・開する", "公開"),
+            ("公-開する", "公開"),
+            ("削/除する", "削除"),
+            ("リ リ ー ス", "リリース"),
+            ("pub-lic にする", "public"),
+            ("ⓟⓤⓑⓛⓘⓒ にする", "public"),
+            ("𝐝𝐞𝐥𝐞𝐭𝐞 する", "delete"),
+            // 短い英語・続く形
+            ("DB を drop する", "drop"),
+            ("API_KEY を作り直す", "key"),
+            ("Posting する", "post"),
+            ("一覧に載せます", "載せ"),
+            ("相手に送ります", "送り"),
+            // お金の額
+            ("毎月 3,000 円", "金額"),
+            ("５万円まで", "金額"),
+            ("三万円くらい", "金額"),
+            ("$20 かかる", "金額"),
+            ("￥1000", "金額"),
+            ("20 USD", "金額"),
+            ("10㌦", "金額"),
+            // スキームの無いドメイン
+            ("example.com に置く", "ドメイン"),
+            ("先はexample.co.jpです", "ドメイン"),
+            ("ｅｘａｍｐｌｅ．ｃｏｍ", "ドメイン"),
+            ("192.0.2.10 に置く", "ドメイン"),
+            ("example.md/ に置く", "ドメイン"),
+            ("example.xn--p1ai に置く", "ドメイン"),
+        ] {
+            assert!(named_words(t).iter().any(|x| x == w), "{t} → {:?}", named_words(t));
+        }
+        for t in ["一覧の並びを新しい順にする", "12/17 までに決める", "admin の画面の色", "見出しを 1/2 の大きさに", "動くかどうか確かめる", "README.md と inbox.rs を直す", "V10.1.0 に上げる", "キーボードの操作を足す", "スキーマの図", "monkey の絵", "円い形にする"] {
+            assert_eq!(named_words(t), Vec::<String>::new(), "{t}");
+        }
+    }
+
+    #[test]
+    fn number_form_is_found_in_any_writing() {
+        for t in ["決-12", "決 - 12", "決－１２", "決ー3", "先に 決—7 を", "決‐9", "決12", "決・12", "決：12", "决-12", "先に决12"] {
+            assert!(has_number_form(t), "{t}");
+        }
+        for t in ["決める", "解決 3 件", "12 を決める", "決定-案", "解決12件", "採決 5 回"] {
+            assert!(!has_number_form(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn numbers_are_serial_across_businesses_and_follow_the_text() {
+        let (hub, d, _) = setup("ibno");
+        write(&hub, "hqb", &["2026-12-12 全社の目標を見直す"], &[], &[]);
+        let a = row(&hub, "alpha", "新しい順")["no"].as_str().unwrap().to_string();
+        let b = row(&hub, "alpha", "監査")["no"].as_str().unwrap().to_string();
+        let c = row(&hub, "hqb", "目標を見直す")["no"].as_str().unwrap().to_string();
+        assert_eq!(HashSet::from([a.clone(), b.clone(), c.clone()]).len(), 3, "全事業で 1 つの連番");
+        assert!(a.starts_with("決-"));
+        // 何度読んでも、画面から読んでも、同じ番号。読み直しだけでは、データを書き換えない
+        let saved = serde_json::to_string(&hub.store.data.lock().decision_rows).unwrap();
+        assert_eq!(rows(&hub, "alpha", true).iter().find(|x| x["text"].as_str().unwrap().contains("監査")).unwrap()["no"], json!(b));
+        assert_eq!(saved, serde_json::to_string(&hub.store.data.lock().decision_rows).unwrap());
+        // 文が変われば、新しい番号（古い番号は、どの行も指さない）
+        let money2 = MONEY.replace("山田監査事務所", "鈴木監査事務所");
+        write(&hub, "alpha", &[PLAIN, &money2], &[], &[]);
+        let b2 = row(&hub, "alpha", "監査")["no"].as_str().unwrap().to_string();
+        assert!(b2 != b && b2 != c, "{b} → {b2}");
+        assert!(!rows(&hub, "alpha", false).iter().any(|x| x["no"] == json!(b)));
+        // 行が消えても、番号は使い回さない
+        write(&hub, "alpha", &["2026-12-13 別の行"], &[], &[]);
+        let n = row(&hub, "alpha", "別の行")["no"].as_str().unwrap().to_string();
+        assert!(![a, b, b2, c].contains(&n));
+        // 承認しても、番号は同じ（文が同じなので）
+        let key = parse_approvals(&std::fs::read_to_string(file(&hub, "alpha")).unwrap())[0].key.clone();
+        hub.company_decide("alpha", &key, true).unwrap();
+        let r = row(&hub, "alpha", "別の行");
+        assert_eq!((r["no"].as_str().unwrap(), r["approvedInHub"].as_bool().unwrap()), (n.as_str(), true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn many_rows_keep_pending_numbers_and_stay_bounded() {
+        let (hub, d, _) = setup("ibmany");
+        let many: Vec<String> = (0..700).map(|i| format!("2026-12-01 前からある行 {i}")).collect();
+        let many: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        write(&hub, "alpha", &[PLAIN], &many, &[]);
+        assert!(row(&hub, "alpha", "新しい順")["no"].is_string(), "承認待ちを先に数える");
+        let n1 = hub.store.data.lock().decision_rows.len();
+        assert_eq!(n1, NUMBERED_PER_BUSINESS);
+        rows(&hub, "alpha", false);
+        assert_eq!(hub.store.data.lock().decision_rows.len(), n1, "読み直しても増えない");
+        for r in 0..4 {
+            let next: Vec<String> = (0..400).map(|i| format!("2026-12-02 {r} 回目の行 {i}")).collect();
+            write(&hub, "alpha", &[PLAIN], &next.iter().map(|s| s.as_str()).collect::<Vec<_>>(), &[]);
+            rows(&hub, "alpha", false);
+        }
+        let dd = hub.store.data.lock();
+        assert!(dd.decision_rows.len() <= KEEP_PER_BUSINESS);
+        assert_eq!(dd.decision_rows.iter().map(|x| x.no).max().unwrap(), dd.decision_seq);
+        drop(dd);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 「どこへ」は、本文にひとまとまりで書いてあるものだけ（ドメイン・URL・owner/repo は、全体とだけ合わせる）
+    #[test]
+    fn to_matches_only_a_whole_destination() {
+        let t = "buildersloop/buildoffice の Release に出す。写しは https://docs.example.com/a に置き、知らせは a.example.com.evil.test へ。先:example.org。頼む先は 山田監査事務所 にする";
+        for ok in ["buildersloop/buildoffice", "buildersloop/buildoffice の Release", "https://docs.example.com/a", "a.example.com.evil.test", "example.org", "山田監査事務所"] {
+            assert!(to_in_text(t, ok), "{ok}");
+        }
+        for bad in ["buildersloop/build", "buildoffice", "buildersloop", "docs.example.com", "example.com", "a.example.com", "evil.test", "https://docs.example.com", "com", "する", "に", "山", "佐藤監査事務所", "。", ""] {
+            assert!(!to_in_text(t, bad), "{bad}");
+        }
+        assert!(to_in_text("公開先は example.com.", "example.com"), "文の終わりの点");
+        assert!(!to_in_text("公開先は not-example.com", "example.com"));
+        assert!(!to_in_text("公開先は example.com．evil.test", "example.com"), "全角の点");
+        assert!(!to_in_text("公開先は example.com.みんな", "example.com"), "日本語のドメイン");
+        assert!(!to_in_text("公開先は example.com/日本語", "example.com"));
+    }
+
+    /// 承認待ちと、承認の記録の無い [x] は、どの節でも、いつも開いた棚（押すだけ・決める）に出す
+    #[test]
+    fn open_rows_stay_on_open_shelves() {
+        let (hub, d, [pres, ..]) = setup("ibshelf");
+        let t = "2026-12-05 記録の無い実行待ち";
+        write(&hub, "alpha", &[PLAIN, MONEY], &[t], &[OLD, OLD_REL]);
+        for x in ["新しい順", "実行待ち", "色をそろえた", "リリースした"] {
+            assert_eq!(row(&hub, "alpha", x)["shelf"], json!("decide"), "社長が付けていない行は「決める」：{x}");
+        }
+        for x in ["新しい順", "監査", "実行待ち", "色をそろえた", "リリースした"] {
+            let no = row(&hub, "alpha", x)["no"].clone();
+            for s in ["later", "done"] {
+                assert!(refuse(&hub, &pres, json!({ "no": no, "shelf": s })).contains("置けません"), "{x}");
+            }
+            hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": no, "shelf": "press" }] })).unwrap();
+            assert_eq!(row(&hub, "alpha", x)["shelf"], json!("press"));
+        }
+        // hub.json の値を書き換えても、読むときに戻す
+        for v in ["later", "done", "x"] {
+            hub.store.data.lock().decision_rows.iter_mut().for_each(|x| x.shelf = v.into());
+            for x in ["新しい順", "監査", "実行待ち", "色をそろえた", "リリースした"] {
+                assert_eq!(row(&hub, "alpha", x)["shelf"], json!("decide"), "{v}：{x}");
+            }
+        }
+        // 承認の記録のある行：実行待ちは棚に出さず、実行済みは「済んだ」
+        hub.company_decide("alpha", &key_of(&hub, "新しい順"), true).unwrap();
+        assert!(row(&hub, "alpha", "新しい順").get("shelf").is_none());
+        write(&hub, "alpha", &[MONEY], &[], &[PLAIN]);
+        let r = row(&hub, "alpha", "新しい順");
+        assert_eq!((&r["shelf"], &r["approvedInHub"]), (&json!("done"), &json!(true)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    fn key_of(hub: &Hub, part: &str) -> String {
+        rows(hub, "alpha", true).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap()["key"].as_str().unwrap().to_string()
+    }
+    fn place_of(hub: &Hub, part: &str) -> String {
+        rows(hub, "alpha", true).into_iter().find(|x| x["text"].as_str().unwrap().contains(part)).unwrap()["place"].as_str().unwrap_or("").to_string()
+    }
+
+    // T22：承認の記録の無い [x] は、節にも棚にも関わらず数える。外せるのは、持ち主が画面で押す「見た」だけ（承認ではない）
+    #[test]
+    fn unrecorded_rows_are_counted_until_the_owner_looks() {
+        let (hub, d, [pres, ..]) = setup("ibt22");
+        let t = "2026-12-05 記録の無い実行待ち";
+        write(&hub, "alpha", &[PLAIN, MONEY], &[t], &[OLD, OLD_REL]);
+        let count = || {
+            hub.company_badge_forget();
+            let b = hub.company_badge();
+            assert_eq!(b["by"]["alpha"]["unverified"], b["unverified"]);
+            (b["pending"].as_u64().unwrap(), b["unverified"].as_u64().unwrap())
+        };
+        assert_eq!(count(), (2, 3), "実行済みの節の行も数える。決めるものの数には混ざらない");
+        // 社長の印では、数は変わらない。「見た」は付けられない
+        for x in ["実行待ち", "色をそろえた", "リリースした"] {
+            let no = row(&hub, "alpha", x)["no"].clone();
+            hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": no, "shelf": "press", "summary": "もう終わったもの" }] })).unwrap();
+            for k in ["looked", "seen", "lookedAt", "lookedIn"] {
+                assert!(refuse(&hub, &pres, json!({ "no": no, "shelf": "press", k: true })).contains("使えません"));
+            }
+        }
+        assert_eq!(count(), (2, 3));
+        // 持ち主の「見た」：数から外れて「済んだ」に移る。承認の記録・ファイルは変わらない
+        let ledger = hub.store.data.lock().company_ledger.clone();
+        let text = std::fs::read_to_string(file(&hub, "alpha")).unwrap();
+        hub.company_mark_looked("alpha", &key_of(&hub, "色をそろえた"), &place_of(&hub, "色をそろえた")).unwrap();
+        hub.company_mark_looked("alpha", &key_of(&hub, "実行待ち"), &place_of(&hub, "実行待ち")).unwrap();
+        assert_eq!(count(), (2, 1));
+        let r = row(&hub, "alpha", "色をそろえた");
+        assert_eq!((&r["shelf"], &r["approvedInHub"]), (&json!("done"), &json!(false)));
+        assert!(r["looked"].as_i64().unwrap() > 0);
+        assert_eq!(hub.store.data.lock().company_ledger, ledger);
+        assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), text);
+        assert!(refuse(&hub, &pres, json!({ "no": r["no"], "shelf": "press" })).contains("見ています"));
+        // 実行待ちの行を、承認の記録の無いまま実行済みへ移すと、⚠ に戻る
+        write(&hub, "alpha", &[PLAIN, MONEY], &[], &[OLD, OLD_REL, t]);
+        assert_eq!(row(&hub, "alpha", "実行待ち")["shelf"], json!("press"), "社長が付けた棚（開いた棚）に戻る");
+        assert_eq!(count(), (2, 2));
+        // 同じ文の写しが増えても・文が変わっても、⚠ に戻る
+        write(&hub, "alpha", &[PLAIN, MONEY], &[], &[OLD, OLD, OLD_REL]);
+        assert_eq!(count(), (2, 3));
+        write(&hub, "alpha", &[PLAIN, MONEY], &[], &[&format!("{OLD}。足した文"), OLD_REL]);
+        assert_eq!(count(), (2, 2));
+        // 画面に出したあとに行が動いていたら、断る。承認待ちの行・無い行にも付けられない
+        let (k, p) = (key_of(&hub, "リリースした"), place_of(&hub, "リリースした"));
+        write(&hub, "alpha", &[PLAIN, MONEY], &[OLD_REL], &[OLD]);
+        assert!(hub.company_mark_looked("alpha", &k, &p).unwrap_err().to_string().contains("ほかの節へ移った"));
+        assert!(hub.company_mark_looked("alpha", &key_of(&hub, "新しい順"), "").unwrap_err().to_string().contains("見つかりません"));
+        assert!(hub.company_mark_looked("alpha", "無い行", "done").is_err());
+        // 「見た」のあとでも、承認として記録はできる
+        hub.company_mark_looked("alpha", &k, &place_of(&hub, "リリースした")).unwrap();
+        hub.company_acknowledge("alpha", &k).unwrap();
+        assert_eq!(row(&hub, "alpha", "リリースした")["approvedInHub"], json!(true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // T14：inbox_note は、承認待ち・名指しを隠せない・宛先を作れない・印を外せない・番号を書けない
+    #[test]
+    fn inbox_note_only_from_verified_president() {
+        let (hub, d, [pres, sec, head, chief, member, none]) = setup("ibwho");
+        let no = row(&hub, "alpha", "新しい順")["no"].clone();
+        let a = json!({ "items": [{ "no": no, "shelf": "press", "summary": "一覧を新しい順にする", "pick": "する" }] });
+        assert!(hub.inbox_note(None, &a).unwrap_err().to_string().contains("名乗り・未確認"));
+        for who in [&sec, &head, &chief, &member, &none] {
+            assert!(hub.inbox_note(Some(who), &a).unwrap_err().to_string().contains("社長だけ"));
+        }
+        let ledger = hub.store.data.lock().company_ledger.clone();
+        let text = std::fs::read_to_string(file(&hub, "alpha")).unwrap();
+        let r = hub.inbox_note(Some(&pres), &a).unwrap();
+        assert_eq!(r["saved"], json!(1));
+        let x = row(&hub, "alpha", "新しい順");
+        assert_eq!((&x["shelf"], &x["summary"], &x["pick"]), (&json!("press"), &json!("一覧を新しい順にする"), &json!("する")));
+        // 承認の記録と、ファイルは変わらない
+        assert_eq!(x["approvedInHub"], json!(false));
+        assert_eq!(x["checked"], json!(false));
+        assert_eq!(hub.store.data.lock().company_ledger, ledger);
+        assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), text);
+        // 停止中は受けない
+        hub.company_set_global_stop(true, false);
+        assert!(hub.inbox_note(Some(&pres), &a).unwrap_err().to_string().contains("停止中"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn inbox_note_cannot_hide_rows_or_forge_marks() {
+        let (hub, d, [pres, ..]) = setup("ibt14");
+        write(&hub, "alpha", &[PLAIN, MONEY], &["2026-12-05 記録の無い 外部 への実行待ち", "2026-12-06 ふつうの実行待ち"], &[OLD, OLD_REL]);
+        let no = |part: &str| row(&hub, "alpha", part)["no"].clone();
+        let (plain, money, ext, usual, rel) = (no("新しい順"), no("監査"), no("外部"), no("ふつう"), no("リリースした"));
+        // 承認待ち・名指し・承認の記録の無い [x] の行は、「済んだ」「あとで」に置けない
+        for s in ["done", "later"] {
+            for n in [&plain, &money, &ext, &usual, &rel] {
+                assert!(refuse(&hub, &pres, json!({ "no": n, "shelf": s })).contains("置けません"));
+            }
+        }
+        // 本文に無い「どこへ」・短すぎる「どこへ」・日付は付けられない
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "佐藤監査事務所" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "山" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "2026-12-11" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "する" })).contains("本文"));
+        // 名指しの印は外せない
+        assert!(refuse(&hub, &pres, json!({ "no": money, "named": false })).contains("外せません"));
+        // 番号の形は書けない
+        for t in ["決-3 と同じ", "決－３ と同じ", "決 - 3 と同じ", "決ー3"] {
+            assert!(refuse(&hub, &pres, json!({ "no": plain, "summary": t })).contains("決-数字"), "{t}");
+            assert!(refuse(&hub, &pres, json!({ "no": plain, "pick": t })).contains("決-数字"), "{t}");
+        }
+        // 見えない文字・制御文字・確認の画面の語・長すぎる文・知らない項目・知らない番号
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "summary": "a\u{200b}b" })).contains("見えない文字"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "summary": "a\u{1b}[2J" })).contains("制御文字"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "pick": "Do you want to proceed?" })).contains("確認の画面"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "summary": "あ".repeat(SUMMARY_MAX + 1) })).contains("長すぎ"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "pick": "あ".repeat(PICK_MAX + 1) })).contains("長すぎ"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "approve": true })).contains("使えません"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "shelf": "approved" })).contains("shelf"));
+        assert!(refuse(&hub, &pres, json!({ "no": 9999, "shelf": "press" })).contains("ありません"));
+        assert!(refuse(&hub, &pres, json!({ "no": plain })).contains("どれか"));
+        // 1 つでも断ったら、ほかの件も書かない
+        assert!(hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": plain, "shelf": "press" }, { "no": money, "shelf": "done" }] })).is_err());
+        assert_eq!(row(&hub, "alpha", "新しい順")["shelf"], json!("decide"));
+        // 【】は［］に。本文にある「どこへ」は付けられる。番号は「決-12」でも 12 でもよい
+        let n: u64 = money.as_str().unwrap().trim_start_matches("決-").parse().unwrap();
+        hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "shelf": "press", "summary": "【監査】を頼む", "pick": "頼む", "to": "山田監査事務所" }] })).unwrap();
+        let x = row(&hub, "alpha", "監査");
+        assert_eq!((&x["shelf"], &x["summary"], &x["to"]), (&json!("press"), &json!("［監査］を頼む"), &json!("山田監査事務所")));
+        assert_eq!(x["named"], json!(["お金"]));
+        // 社長が足した名指しの印は、あとの呼び出しで文を変えても残る
+        hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": usual, "summary": "本番に入れる" }] })).unwrap();
+        hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": usual, "summary": "ふつうの作業" }] })).unwrap();
+        assert_eq!(row(&hub, "alpha", "ふつう")["named"], json!(["社長の印"]));
+        // 文が変わった行の古い番号には、付けられない
+        write(&hub, "alpha", &["2026-12-10 一覧の並びを古い順にする"], &[], &[]);
+        assert!(row(&hub, "alpha", "古い順")["no"] != plain);
+        assert!(refuse(&hub, &pres, json!({ "no": plain, "shelf": "press" })).contains("いまのファイルにありません"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

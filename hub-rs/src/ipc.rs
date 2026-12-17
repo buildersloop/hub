@@ -356,6 +356,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "company:approve" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), true)?,
         "company:reject" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), false)?,
         "company:acknowledge" => hub.company_acknowledge(&s(a, 0)?, &opt_s(a, 1))?,
+        // 承認の記録の無い [x] を「見た」（上の ⚠ の数から外すだけ。承認ではない。不変条件 16・20）
+        "company:looked" => hub.company_mark_looked(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2))?,
         "company:addTask" => {
             let o = obj(a, 1);
             hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?

@@ -363,6 +363,8 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let reports = a.get("reports").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(1);
             text(hub.company_get(req(a, "business")?, reports, false)?)
         }
+        // ---- 決裁箱の印（inbox.rs）：社長が、番号ごとに、棚・要約・推し・どこへ を付けるだけ（確かめた呼び出し元の社長だけ）。承認・却下・記録は、ここからは変わらない（不変条件 1・16・20）
+        "inbox_note" => text(hub.inbox_note(caller, a)?),
         // ---- 日報・数字・経営会議（V10 ③。meetings.rs・metrics.rs）。書けるのは、確かめた呼び出し元の自分の日報と、社長（議題は秘書も）の会議の記録だけ（不変条件 19）。
         // 「持ち主が決めること」の印と「▶ 経営会議」は、人の画面（IPC）だけ（ここからは呼ばない）
         "daily_report" => text(hub.daily_report(caller, a)?),
@@ -914,7 +916,7 @@ mod tests {
 
     #[test]
     fn tool_definitions_match_v8() {
-        assert_eq!(TOOLS.len(), 65);
+        assert_eq!(TOOLS.len(), 66);
         // MCP に、CLAUDE.md を直接書き換えるツール・安全に関わる設定を変えるツール・接続（秘密の値）を扱うツールを足さない（不変条件 2・3・8）
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
@@ -953,6 +955,8 @@ mod tests {
             "company_acknowledge_goals",
             "company_decide",
             "company_acknowledge",
+            "company_mark_looked",
+            "company:looked",
             "company_add_task",
             "company_set_stop",
             "company_set_global_stop",
@@ -1020,8 +1024,21 @@ mod tests {
         assert_eq!(v10m, vec!["daily_report", "meeting_list", "meeting_record", "org_metrics", "org_proposals", "org_propose", "org_reports"]);
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
-            assert!(!(n.contains("apply") || n.contains("reject") || n.contains("approve")), "反映・却下・承認の道具を足さない：{n}");
+            for bad in ["apply", "reject", "approve", "acknowledge", "revoke", "decide", "ledger", "looked", "seen"] {
+                assert!(!n.contains(bad), "反映・却下・承認・記録・取り消しの道具を足さない：{n}");
+            }
         }
+        // 決裁箱の道具は inbox_note だけで、受けるのは、番号・棚・要約・推し・どこへ・名指しの印（足すだけ）だけ（不変条件 1・16・20。設計の試験 T3）
+        let ib: Vec<&str> = TOOLS.iter().filter_map(|t| t["name"].as_str()).filter(|n| n.contains("inbox")).collect();
+        assert_eq!(ib, vec!["inbox_note"]);
+        let ibn = TOOLS.iter().find(|t| t["name"] == json!("inbox_note")).unwrap();
+        assert_eq!(ibn["inputSchema"]["properties"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["items"]);
+        let it = &ibn["inputSchema"]["properties"]["items"]["items"]["properties"];
+        let mut it_props: Vec<&String> = it.as_object().unwrap().keys().collect();
+        it_props.sort();
+        assert_eq!(it_props, vec!["named", "no", "pick", "shelf", "summary", "to"]);
+        assert_eq!(it["shelf"]["enum"], json!(["press", "decide"]));
+        assert_eq!(it["named"]["enum"], json!([true]), "名指しの印は、足せるだけ");
         let op = TOOLS.iter().find(|t| t["name"] == json!("org_propose")).unwrap();
         let mut op_props: Vec<&String> = op["inputSchema"]["properties"].as_object().unwrap().keys().collect();
         op_props.sort();
@@ -1032,7 +1049,7 @@ mod tests {
             let arm = code.split(&format!("\"{tool}\" => ")).nth(1).and_then(|x| x.lines().next()).unwrap_or("");
             assert_eq!(arm, format!("text({call}?),"), "{tool} は読むだけ");
         }
-        for tool in ["daily_report", "meeting_record", "org_propose", "org_proposals"] {
+        for tool in ["daily_report", "meeting_record", "org_propose", "org_proposals", "inbox_note"] {
             let arm = code.split(&format!("\"{tool}\" => ")).nth(1).and_then(|x| x.lines().next()).unwrap_or("");
             assert!(arm.contains("(caller, a)"), "{tool} は、確かめた呼び出し元（caller）で書く：{arm}");
             assert!(!arm.contains("sv(a"), "{tool} は、名乗り（from）を使わない：{arm}");

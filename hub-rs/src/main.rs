@@ -12,6 +12,7 @@ mod company;
 mod connections;
 mod guard;
 mod hub;
+mod inbox;
 mod ipc;
 mod limits;
 mod manage;

@@ -158,6 +158,50 @@ pub struct CompanyLedgerEntry {
     pub at: i64,
 }
 
+/// 決裁箱の番号と、社長が付けた印（hub.json の decisionRows。inbox.rs）。番号は Hub が付け、行の文の指紋（hash）と結ぶ。承認の記録（companyLedger）とは別
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionRow {
+    #[serde(default, deserialize_with = "lenient")]
+    pub no: u64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub business: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub hash: String,
+    /// 番号を付けた時刻・最後にファイルで見た時刻
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub seen: i64,
+    /// 社長が付けた棚（press・decide）・要約・推し・どこへ
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub shelf: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub pick: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub to: String,
+    /// 名指しの印（社長が足した・社長の文にあった）。外れない
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient")]
+    pub named: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub note_by: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub note_at: i64,
+    /// 持ち主が、画面で「見た」を押した時刻と、そのとき行があった節（承認ではない。人の画面だけが書く）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub looked_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub looked_in: String,
+}
+/// 番号の無いもの・番号が重なるもの・同じ行を指すものは、捨てる（先にあるほうを残す）
+fn lenient_decision_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DecisionRow>, D::Error> {
+    let list: Vec<DecisionRow> = lenient_vec(d)?;
+    let (mut nos, mut rows) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    Ok(list.into_iter().filter(|x| x.no > 0 && !x.hash.is_empty() && nos.insert(x.no) && rows.insert((x.business.clone(), x.hash.clone()))).collect())
+}
+
 /// 目標（GOALS.md）を人が画面で保存・確認した記録（hub.json の companyGoals）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -370,6 +414,12 @@ pub struct Data {
     /// 経営：人が画面で承認した行の記録（V8 と同じ形）
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_company_ledger")]
     pub company_ledger: Vec<CompanyLedgerEntry>,
+    /// 決裁箱の番号と、社長が付けた印（inbox.rs）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_decision_rows")]
+    pub decision_rows: Vec<DecisionRow>,
+    /// 決裁箱の番号（最後に使った番号。全事業で 1 つの連番）
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub decision_seq: u64,
     /// 経営：人が画面で保存・確認した目標のハッシュ（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_goals")]
     pub company_goals: BTreeMap<String, CompanyGoalRec>,

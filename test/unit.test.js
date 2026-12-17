@@ -1542,6 +1542,55 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     await new Promise((r) => setTimeout(r, 900));
     assert.ok(writes.includes('\r'), 'Enter を送る');
   });
+  // Rust 版の決裁箱（hub-rs/ui/inbox.js）：画面の部品だけの、小さな模型で描く
+  const inboxUi = () => {
+    const vm = require('vm');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
+    const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div') });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apCell, coBadge });', ctx);
+    return ctx;
+  };
+  check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
+    const ui = inboxUi();
+    const base = { pending: 0, plans: 0, proposals: 0, claudemd: 0, asks: 0, unverified: 0, globalStop: false };
+    let b = ui.coBadge({ ...base, pending: 2, plans: 1, unverified: 1 });
+    assert.ok(b.text.startsWith('🏛 経営 📥3 ⚠1（承認 2・計画 1）'), b.text);
+    assert.strictEqual(b.warn, true);
+    b = ui.coBadge({ ...base, unverified: 1 });
+    assert.strictEqual(b.text, '🏛 経営 ⚠1');
+    assert.ok(b.warn && b.attn && /決めるもの：いまは、ありません/.test(b.title) && /見ておくもの 1 件/.test(b.title), b.title);
+    b = ui.coBadge({ ...base, pending: 2 });
+    assert.ok(b.text === '🏛 経営 📥2（承認 2）' && !b.warn, b.text);
+    assert.strictEqual(ui.coBadge(base).text, '🏛 経営');
+    const x = (o) => ({ checked: true, approvedInHub: false, ...o });
+    assert.strictEqual(ui.apCell({ pendingItems: [{}, {}], unverifiedItems: [x({ shelf: 'decide' }), x({ shelf: 'done' }), x({ shelf: 'done', looked: 5 })] }), '2 ⚠2', '棚に関わらず数え、「見た」を押したものは数えない');
+    assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [x({})] }), '⚠1');
+    assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [] }), '');
+    // 左の事業の一覧の印にも、数を出す
+    const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+    const side = new Function('S', 'el', 'openCompany', `${/\nfunction bizCompanyBadge\(b\) \{[\s\S]*?\n\}\n/.exec(src)[0]}; return bizCompanyBadge;`)({ company: { by: { a: { pending: 2, unverified: 1, plans: 0 }, b: { pending: 0, unverified: 0, plans: 0 } } } }, (t, p) => p, () => {});
+    assert.strictEqual(side({ id: 'a' })[0].textContent, '📋2⚠1');
+    assert.deepStrictEqual(side({ id: 'b' }), []);
+  });
+  check('決裁箱：棚の見出しは、決めるものの数と ⚠ の数を分けて出す。済んだの棚だけ、たたむ', () => {
+    const ui = inboxUi();
+    const r = (shelf, unv, o = {}) => ({ b: { id: 'a', name: 'A' }, x: { shelf, ...o }, unv });
+    const out = ui.apShelves([r('press'), r('decide'), r('decide', true), r('decide', true), r('done', true, { looked: 5 })], 3, true);
+    const by = Object.fromEntries(out.map((d) => [d.dataset.shelf, { open: d.open, head: d.kids[0].text }]));
+    assert.deepStrictEqual(Object.keys(by), ['press', 'decide', 'done']);
+    assert.deepStrictEqual([by.press.open, by.decide.open, by.done.open], [true, true, false]);
+    assert.ok(by.press.head.includes('1 件') && !by.press.head.includes('⚠'), by.press.head);
+    assert.ok(by.decide.head.includes('決める1 件') && by.decide.head.includes('⚠ 見ておくもの 2 件'), by.decide.head);
+    assert.ok(by.done.head.includes('4 件') && !by.done.head.includes('⚠'), by.done.head);
+  });
+  check('決裁箱：要約・どこへは AI の文と示し、要約の下に本文の頭をいつも出す', () => {
+    const ui = inboxUi();
+    const text = 'あ'.repeat(100);
+    const all = (x) => ui.apText(x, 'A', true).map((k) => k.text).join('|');
+    const t = all({ no: '決-1', text, summary: '短い要約', named: [] });
+    assert.ok(t.includes('社長の要約（AI の文）') && t.includes('：' + 'あ'.repeat(80) + '…'), t);
+    assert.ok(all({ no: '決-1', text, to: '山田監査事務所', named: [] }).includes('AI の文'), 'どこへだけのときも');
+  });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
