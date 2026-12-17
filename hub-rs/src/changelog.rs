@@ -127,6 +127,15 @@ mod tests {
     }
 
     #[test]
+    fn bundled_changelog_has_v10_2() {
+        // V10.1 から入れ替えた初回（同じデータの置き場）のお知らせ（太字の上から 3 つ）が出ること
+        let n = version_notice(CHANGELOG, "V10.2", 3);
+        assert!(n.starts_with("V10.2 の主な変更："), "CHANGELOG.md の「## V10.2（10.2.0）」の節に、「- **主な変更**」の項目を書いてください：{n}");
+        assert!(n.contains("1 枚の一覧") && n.contains("会話で承認できる（はじめは「切」）") && n.contains("ブラウザの道具") && n.contains("入れ替えるとき"), "{n}");
+        assert!(!version_section(CHANGELOG, "V10.1").contains("決-12"));
+    }
+
+    #[test]
     fn bundled_changelog_has_this_build() {
         // 組み立ての版（Cargo.toml）を上げて、その版の節を書き忘れると、画面の変更点は黙って全文に落ち、同じ版の中の更新のお知らせも出なくなる
         let name = release_name(env!("CARGO_PKG_VERSION"));
