@@ -1547,7 +1547,7 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
     const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apCell, coBadge, chatSwitch, chatAsk });', ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
@@ -1615,6 +1615,11 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const t = all({ no: '決-1', text, summary: '短い要約', named: [] });
     assert.ok(t.includes('社長の要約（AI の文）') && t.includes('：' + 'あ'.repeat(80) + '…'), t);
     assert.ok(all({ no: '決-1', text, to: '山田監査事務所', named: [] }).includes('AI の文'), 'どこへだけのときも');
+    // 「どこへ」は名前のまま。会話で打つ形（toForm。会話での承認が効くあいだだけ、Hub が付ける）は、別に添える。確かめの画面には出さない
+    const on = { no: '決-1', text, to: '山田監査事務所', toForm: '先:山田監査事務所', named: ['お金'] }, off = { ...on, toForm: undefined };
+    assert.ok(all(on).includes('どこへ：山田監査事務所（') && all(on).includes('会話では「決-1 承認 先:山田監査事務所」'), all(on));
+    assert.ok(all(off).includes('どこへ：山田監査事務所（') && !/先:|会話では/.test(all(off)), all(off));
+    for (const x of [on, off]) assert.ok(ui.apAsk(x).endsWith('どこへ：山田監査事務所') && !/先:|会話/.test(ui.apAsk(x)), ui.apAsk(x));
   });
   check('会話での承認の「入・切」：文が無ければ「入」を押せず、確かめには組織のルールの文を出す', () => {
     const ui = inboxUi();

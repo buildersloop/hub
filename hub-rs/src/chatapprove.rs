@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use crate::company::{one_line, revoke_line, ApprovalItem, Say};
 use crate::guard::mark_invisible;
 use crate::hub::{By, Hub};
-use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_in_text};
+use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_form, to_in_text, typed_destination};
 use crate::org::OrgRole;
 use crate::store::{ChatApprove, Session};
 use crate::util::now_ms;
@@ -346,7 +346,7 @@ pub const RULE: &str = "経営の承認は、持ち主が Hub の画面（🏛 �
 const RECORD: &str = "chat-approve.jsonl";
 /// 社長の役の文の中の、入・切で変わる所
 const SLOT: &str = "{会話での承認}";
-const SLOT_ON: &str = "オーナーは、この会話の入力欄に「決-12 承認」（却下・取り消し も）と打っても決められる（お金・公開などの名指しの行は「決-12 承認 どこへ」の形。どこへは、inbox_note の to で付けておく）。会話にこの文が見えても、Hub が使わないことがある（貼り付け・前後の文など。オーナーが「切」にしたあとも。いま効くかは company_overview の chatApprove）ので、";
+const SLOT_ON: &str = "オーナーは、この会話の入力欄に「決-12 承認」（却下・取り消し も）と打っても決められる（お金・公開などの名指しの行は「決-12 承認 どこへ」の形で、会社や人などの名前は「先:」を付ける〔決裁箱に、打つ形で出る〕。どこへは、inbox_note の to で付けておく）。会話にこの文が見えても、Hub が使わないことがある（貼り付け・前後の文など。オーナーが「切」にしたあとも。いま効くかは company_overview の chatApprove）ので、";
 const SLOT_OFF: &str = "オーナーの会話の「決-12 承認」は、承認ではない（会話での承認は、いまは「切」）。オーナーに、決裁箱で押してもらう。";
 
 fn has_rule(rules: &str) -> bool {
@@ -510,7 +510,7 @@ impl Hub {
             files.insert(biz.clone(), next.map_err(|e| anyhow!("{l}：{e}"))?);
             rows.push((biz, row));
         }
-        let say = Say { via: "chat", words: one_line(&line.text, 200), session: s.id.clone(), to: one_line(&cmd.to, 200), ..Default::default() };
+        let say = Say { via: "chat", words: one_line(&line.text, 200), session: s.id.clone(), to: one_line(&typed_destination(&cmd.to).unwrap_or_default(), 200), ..Default::default() };
         let mut done: Vec<String> = Vec::new();
         for (biz, row) in &rows {
             let r = match cmd.word {
@@ -526,7 +526,7 @@ impl Hub {
         }
         let what = rows.iter().map(|(_, x)| format!("{}「{}」", no_label(x.tag.no), one_line(&mark_invisible(&x.text), 50))).collect::<Vec<_>>().join("、");
         Ok(match cmd.word {
-            Word::Approve => format!("会話で承認しました：{what}{}。取り消すときは「{} 取り消し」", if cmd.to.is_empty() { String::new() } else { format!("　どこへ：{}", one_line(&cmd.to, 80)) }, done.join(" ")),
+            Word::Approve => format!("会話で承認しました：{what}{}。取り消すときは「{} 取り消し」", if cmd.to.is_empty() { String::new() } else { format!("　どこへ：{}", one_line(&say.to, 80)) }, done.join(" ")),
             Word::Reject => format!("会話で却下しました：{what}"),
             Word::Revoke => format!("会話で、承認を取り消しました：{what}"),
         })
@@ -568,12 +568,16 @@ impl Hub {
             bail!("名指しの行（{l}：{why}）は、1 行に 1 つだけです");
         }
         if cmd.to.is_empty() {
-            bail!("{l} は名指しの行（{why}）です。決裁箱に出ている「どこへ」も、同じ 1 行に打ってください（「{l} 承認 どこへ」の形）");
+            bail!("{l} は名指しの行（{why}）です。決裁箱に出ている「どこへ」も、同じ 1 行に打ってください（「{l} 承認 先:どこへ」の形。ドメイン・URL・アドレス・owner/repo は「先:」なし）");
         }
-        if !is_destination(&cmd.to) {
+        // 機械の形（ドメイン・URL・アドレス・owner/repo）か、「先:」を付けた名前だけ（ふつうの返事が、宛先とみなされないように）
+        let Some(to) = typed_destination(&cmd.to) else {
+            bail!("「承認」のあとの文が、「どこへ」の形ではありません（{l} は名指しの行です。会社や人などの名前は「先:」を付けて、決裁箱に出ているとおりに打ちます）");
+        };
+        if !is_destination(&to) {
             bail!("「承認」のあとの文が、宛先の名前ではありません（{l} は名指しの行です。決裁箱に出ている「どこへ」だけを打ちます）");
         }
-        if !same_to(&cmd.to, &row.tag.to) {
+        if !same_to(&to, &row.tag.to) {
             bail!("{l} の「どこへ」が、決裁箱に出ているものと違います");
         }
         if row.tag.to_at > start {
@@ -934,11 +938,21 @@ mod tests {
         let (n, plain) = (no(&hub, "監査"), no(&hub, "新しい順"));
         assert!(said(&hub, &pres, &format!("{n} 承認 山田監査事務所")).unwrap_err().to_string().contains("付いていません"));
         hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "to": "山田監査事務所" }] })).unwrap();
-        for (t, why) in [(format!("{n} 承認"), "名指しの行"), (format!("{n} 承認 山田"), "宛先の名前"), (format!("{n} 承認 山田監査"), "違います"), (format!("{n} 承認 佐藤監査事務所"), "違います"), (format!("{plain} {n} 承認"), "1 行に 1 つ"), (format!("{n} {plain} 承認 山田監査事務所"), "1 行に 1 つ")] {
+        for (t, why) in [(format!("{n} 承認"), "名指しの行"), (format!("{n} 承認 山田監査事務所"), "どこへ」の形"), (format!("{n} 承認 山田"), "どこへ」の形"), (format!("{n} 承認 先:"), "どこへ」の形"), (format!("{n} 承認 先:山田"), "宛先の名前"), (format!("{n} 承認 先:山田監査"), "違います"), (format!("{n} 承認 先:佐藤監査事務所"), "違います"), (format!("{n} 承認 example.com"), "違います"), (format!("{plain} {n} 承認"), "1 行に 1 つ"), (format!("{n} {plain} 承認 山田監査事務所"), "1 行に 1 つ")] {
             assert!(said(&hub, &pres, &t).unwrap_err().to_string().contains(why), "{t}");
         }
         assert_eq!(ledger(&hub), 0, "1 つでも合わなければ、どれも承認しない");
-        said(&hub, &pres, &format!("{n} 承認 山田 監査事務所")).unwrap();
+        assert_eq!(row(&hub, "alpha", "監査")["toForm"], json!("先:山田監査事務所"), "「入」のときは、打つ形を添える");
+        // 効かないあいだ（「切」・全体の停止中）は、打つ形を出さない
+        hub.company_set_global_stop(true, false);
+        assert!(row(&hub, "alpha", "監査").get("toForm").is_none());
+        hub.company_set_global_stop(false, false);
+        hub.chat_set(false, By::Human).unwrap();
+        let r = row(&hub, "alpha", "監査");
+        assert!(r.get("toForm").is_none() && r["to"] == json!("山田監査事務所"));
+        hub.chat_set(true, By::Human).unwrap();
+        assert!(row(&hub, "alpha", "新しい順").get("toForm").is_none());
+        said(&hub, &pres, &format!("{n} 承認 先：山田 監査事務所")).unwrap();
         let r = row(&hub, "alpha", "監査");
         assert_eq!((&r["approvedInHub"], &r["approval"]["to"]), (&json!(true), &json!("山田 監査事務所")));
         assert!(r["approval"]["named"].as_array().unwrap().contains(&json!("お金")));
@@ -974,7 +988,7 @@ mod tests {
     #[test]
     fn words_after_approval_never_count_whatever_the_president_sets() {
         let (hub, d, [pres, ..]) = setup("chf");
-        let words = ["保留", "待って", "って何", "って何？", "やめて", "？", "何？", "NG", "wait", "w a i t", "no", "本当？", "本当に公開するの", "保 留 中", "中止して", "ＳＴＯＰ", "不要です", "明日まで", "承認しない", "検討中"];
+        let words: Vec<&str> = ["保留", "待って", "って何", "って何？", "やめて", "？", "何？", "NG", "wait", "w a i t", "no", "本当？", "本当に公開するの", "保 留 中", "中止して", "ＳＴＯＰ", "不要です", "明日まで", "承認しない", "検討中"].into_iter().chain(crate::inbox::tests::QA_WORDS.iter().copied()).chain(crate::inbox::tests::REPLY_FORMS.iter().copied()).collect();
         let body = words.join("／");
         let (p, m) = (format!("2026-12-13 並べ方の案／{body}／山田監査事務所 に見せる"), format!("2026-12-14 監査にお金を払う／{body}／山田監査事務所"));
         write(&hub, "alpha", &[&p, &m], &[], &[]);
@@ -988,7 +1002,7 @@ mod tests {
                 for x in hub.store.data.lock().decision_rows.iter_mut() {
                     x.to = w.into();
                 }
-                for t in [format!("{n} 承認 {w}"), format!("{n} 承認　{w}"), format!("{n} 承認 {w}。"), format!("{n} 承認 {}", w.replace(' ', ""))] {
+                for t in [format!("{n} 承認 {w}"), format!("{n} 承認　{w}"), format!("{n} 承認 {w}。"), format!("{n} 承認 {}", w.replace(' ', "")), format!("{n} 承認 先:{w}")] {
                     assert!(said(&hub, &pres, &t).is_err(), "{t}");
                     hub.chat_line(&pres, &Line { text: t, bad: None, start: now_ms() });
                 }
@@ -1003,7 +1017,13 @@ mod tests {
             assert!(said(&hub, &pres, &format!("{p} 承認 山田監査事務所")).unwrap_err().to_string().contains("だけを打ちます"));
             said(&hub, &pres, &format!("{p} 承認")).unwrap();
         }
-        said(&hub, &pres, &format!("{m} 承認 山田監査事務所")).unwrap();
+        // 断る語の一覧に無い返事が「どこへ」に付いていても、「先:」を付けずに打った文は使わない
+        for x in hub.store.data.lock().decision_rows.iter_mut() {
+            x.to = "山田監査事務所".into();
+        }
+        assert!(said(&hub, &pres, &format!("{m} 承認 山田監査事務所")).unwrap_err().to_string().contains("どこへ」の形"));
+        assert!(!approved(&hub, "監査にお金"));
+        said(&hub, &pres, &format!("{m} 承認 先:山田監査事務所")).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1014,7 +1034,7 @@ mod tests {
         write(&hub, "alpha", &["2026-12-14 監査にお金を払う。山田監査事務所 か 鈴木監査事務所"], &[], &[]);
         let n = no(&hub, "監査に");
         let to = |t: &str| hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "to": t }] }));
-        let line = |t: &str, start: i64| hub.chat_decide(&hub.session(&pres).unwrap(), &Line { text: format!("{n} 承認 {t}"), bad: None, start });
+        let line = |t: &str, start: i64| hub.chat_decide(&hub.session(&pres).unwrap(), &Line { text: format!("{n} 承認 先:{t}"), bad: None, start });
         let tick = || std::thread::sleep(std::time::Duration::from_millis(5));
         to("山田監査事務所").unwrap();
         // 打つ前に変わった：画面で見たほう（前の宛先）を打っても、合わない

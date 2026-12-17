@@ -70,6 +70,8 @@ function apText(x, bname, showBiz) {
   const sub = [];
   if (x.pick) sub.push(el('span', { className: 'appick', textContent: `推し：${x.pick}` }));
   if (x.to) sub.push(el('span', { className: 'apto', textContent: `どこへ：${x.to}（社長が本文から選んだ）`, title: '社長（AI）が、本文の中から選んだ宛先です。本文と合っているかを確かめてください' }));
+  // 会話で打つ形（toForm）は、会話での承認が効くあいだだけ、Hub が付ける
+  if (x.to && x.toForm && x.no) sub.push(el('span', { className: 'codim', textContent: `会話では「${x.no} 承認 ${x.toForm}」`, title: '社長の入力欄に、自分でこの 1 行を打って Enter を押しても、承認できます（会話での承認が「入」のあいだだけ）' }));
   if (named.length) sub.push(el('span', { className: 'apflag', textContent: `⚑ 名指し：${named.join('・')}`, title: 'お金・公開・削除などに関わる行です。本文を読んでから決めてください（印は Hub が付けます。AI は外せません）' }));
   if (x.summary || x.pick || x.to) sub.push(el('span', { className: 'codim', textContent: '社長の要約（AI の文）' }));
   if (sub.length) out.push(el('div', { className: 'apsub' }, ...sub));
@@ -138,7 +140,7 @@ function chatSwitch(c, stop) {
     ? el('button', { textContent: '「切」にする', title: '社長の入力欄に打った「決-12 承認」を、使わないようにします', onclick: () => set(false) })
     : el('button', { textContent: '「入」にする…', disabled: !c.ready, title: c.ready ? '社長の入力欄に自分で打った「決-12 承認」を、承認として使えるようにします' : '組織のルールに、会話での承認の文がありません', onclick: () => { if (confirm(ask)) set(true); } });
   const row = el('div', { className: 'corow chatsw' }, el('span', { textContent: `💬 会話での承認：${c.on ? (stop ? '入（全体の停止中は効きません）' : '入') : '切'}` }), btn,
-    el('span', { className: 'codim', textContent: c.on ? '社長の入力欄に、自分で「決-12 承認」と打って Enter を押すと、承認できます。' : '承認は、この画面のボタンだけです。' }));
+    el('span', { className: 'codim', textContent: c.on ? '社長の入力欄に、自分で「決-12 承認」と打って Enter を押すと、承認できます（⚑ 名指しの行は、その行の「会話では」に出ている形のまま）。' : '承認は、この画面のボタンだけです。' }));
   row.dataset.chat = c.on ? 'on' : 'off';
   return [row,
     ...(c.warn ? [el('div', { className: 'cobox warn', textContent: `⚠ ${c.warn}` })] : []),

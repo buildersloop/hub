@@ -1556,7 +1556,8 @@ impl Hub {
         *self.company_badge_cache.lock() = None;
     }
 
-    fn ap_out(x: &ApprovalItem, ui: bool) -> Value {
+    /// chat：会話での承認が、いま効く（「入」で、全体の停止中でない）
+    fn ap_out(x: &ApprovalItem, ui: bool, chat: bool) -> Value {
         let mut o = Map::new();
         o.insert("section".into(), json!(x.section));
         o.insert("checked".into(), json!(x.checked));
@@ -1568,6 +1569,10 @@ impl Hub {
             o.insert("key".into(), json!(x.key));
         }
         o.extend(Self::inbox_tag_out(&x.tag, ui));
+        // 会話で打つときの「どこへ」の形は、打てば効くときだけ添える（「切」のときに、打てると思い込まないように）
+        if let Some(f) = Some(&x.tag).filter(|_| chat && x.section == "pending" && !x.checked).and_then(Self::inbox_to_form) {
+            o.insert("toForm".into(), json!(f));
+        }
         if let Some(e) = &x.approval {
             // words・to は、持ち主が打った（または社長が本文から選んだ）1 行。AI に渡すときは、データとして掃除する
             let line = |s: &str| if ui { mark_invisible(s) } else { data_line(s, 400) };
@@ -1668,7 +1673,8 @@ impl Hub {
             s.insert("next".into(), Value::Array(next));
             let blocked: Vec<Value> = bl.blocked.iter().take(3).map(|x| Self::clean_backlog_item(x, None, ui)).collect();
             s.insert("blocked".into(), Value::Array(blocked));
-            let ap: Vec<Value> = self.company_approvals(b, appr.as_deref()).iter().map(|x| Self::ap_out(x, ui)).collect();
+            let chat = self.chat_off().is_none();
+            let ap: Vec<Value> = self.company_approvals(b, appr.as_deref()).iter().map(|x| Self::ap_out(x, ui, chat)).collect();
             let pending: Vec<Value> = ap.iter().filter(|x| x["section"] == "pending" && x["checked"] == false).cloned().collect();
             let unverified: Vec<Value> = ap.iter().filter(|x| x["checked"] == true && x["approvedInHub"] == false).cloned().collect();
             s.insert("pendingItems".into(), Value::Array(pending));
