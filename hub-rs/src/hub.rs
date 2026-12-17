@@ -177,6 +177,9 @@ pub enum By {
 
 type Emit = Box<dyn Fn(&str, Value) + Send + Sync>;
 
+/// 「消えた確認の文字を、見ないことにした」記録（Hub のデータのフォルダ。1 行に 1 つ。256KB を超えたら、初めから）
+const PROMPT_GONE_RECORD: &str = "prompt-gone.jsonl";
+
 pub struct Hub {
     pub store: Arc<Store>,
     pub ptys: PtyManager,
@@ -1259,8 +1262,34 @@ impl Hub {
 
     /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」（安全な側）
     /// 安全の検査に使うので、控え（キャッシュ）を使わず、毎回見る（不変条件 13）
+    /// 控えの文字にだけ残っているときは、消えたと言えるかを確かめる（prompt_gone。言えなければ「見えている」）
     pub fn prompt_visible(&self, id: &str) -> bool {
-        looks_like_permission_prompt(&self.ptys.read_text(id, 2500)) || looks_like_permission_prompt(&self.ptys.screen_text(id))
+        looks_like_permission_prompt(&self.ptys.screen_text(id)) || (looks_like_permission_prompt(&self.ptys.prompt_text(id)) && !self.prompt_gone(id))
+    }
+    /// 表示用（一覧・組織図・止まりの印）：ふだんは控えつきの検出で済ませ、「見えている」のときだけ、prompt_visible で確かめ直す（消えた確認を「確認待ち」と出し続けない）
+    pub(crate) fn prompt_shown(&self, id: &str) -> bool {
+        self.ptys.prompt_visible_cached(id) && self.prompt_visible(id)
+    }
+    /// 控えの文字にだけ、確認の語が残っているとき、確認は消えたと言えるか。言えるのは、Claude Code 自身の状態がその場で読めて idle で、
+    /// 見えている画面のほうの条件（PtyManager::drop_stale_prompt）も全部そろうときだけ。状態が読めない・仕事の途中・迷うときは、false（＝送らない）
+    fn prompt_gone(&self, id: &str) -> bool {
+        let pids = self.ptys.pid(id).map(crate::memory::process_tree).unwrap_or_default();
+        let idle = self.status.read_status_files().is_some_and(|m| ClaudeStatus::idle_in(&m, id, &pids) && !ClaudeStatus::waiting_in(&m, id, &pids));
+        if !idle || !self.ptys.drop_stale_prompt(id) {
+            return false;
+        }
+        self.note_prompt_gone(id);
+        true
+    }
+    /// 「消えたとみなした」ことを残す（あとで追えるように。画面の中身は残さない）。データの鍵は取らない（鍵の中から呼ばれることがある）
+    fn note_prompt_gone(&self, id: &str) {
+        self.audit("Hub", "確認の画面", &format!("消えた確認の文字を、見ないことにしました（出力の文字：あり／見えている画面：なし／Claude Code：idle）　セッション {id}"));
+        let f = self.store.dir().join(PROMPT_GONE_RECORD);
+        if std::fs::metadata(&f).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&f);
+        }
+        let line = json!({ "t": now_ms(), "session": id, "text": true, "screen": false, "status": "idle" });
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
     }
     pub fn is_ready(&self, id: &str) -> bool {
         self.ready.lock().contains(id)
@@ -3150,7 +3179,7 @@ impl Hub {
                     .map(|m| ClaudeStatus::waiting_in(m, &s.id, trees_by_id.get(&s.id).map(Vec::as_slice).unwrap_or(&[])))
                     .unwrap_or(false);
                 // 見るだけの表示なので、控えつきの検出を使う（入力の安全の検査は、Hub::prompt_visible で毎回見る）
-                let asking = is_running && (waiting || self.ptys.prompt_visible_cached(&s.id));
+                let asking = is_running && (waiting || self.prompt_shown(&s.id));
                 let slept = !is_running && Self::was_slept(s);
                 let crashed = !is_running && Self::was_crashed(s);
                 let mut v = json!({ "id": s.id, "asking": asking, "slept": slept, "crashed": crashed });
@@ -3637,6 +3666,165 @@ mod tests {
         let (store, _) = crate::store::Store::open(d.join("hub.json"), Some(d.clone())).unwrap();
         let (hub, _rx) = Hub::new(store, Box::new(|_, _| {}));
         (hub, d)
+    }
+
+    // ---- 消えた確認の文字（#211）。描き方は、本物の Claude Code の記録と同じ型（行の頭は位置の指定・空白は ESC[nC・消すのは行ごとの ESC[K）の、作り物
+
+    const UI: &str = "\x1b[2J\x1b[m\x1b[H Claude\x1b[1CCode\r\n\r\n❯ メモを作って\r\n\r\n● Write(memo.txt)\x1b[K";
+    const ASK: &str = "\x1b[7;1H────────\r\n Create\x1b[1Cfile\r\n memo.txt\r\n  1 hello\r\n Do\x1b[1Cyou want to create memo.txt?\r\n ❯ 1. Yes\r\n   2. Yes, and switch to accept edits\r\n   3. No\x1b[16;2HEsc to cancel · Tab to amend";
+    const GONE: &str = "\x1b[6;1H  ⎿  書きました\x1b[7;1H\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\x1b[18;1H────────\r\n❯ \r\n────────\r\n  ⏸ manual mode on";
+
+    /// 端末の控えと再現を本当に持つセッションと、会話の状態のファイル（status。空なら置かない）
+    fn prompt_hub(status: &str) -> (Arc<Hub>, PathBuf, String) {
+        let (mut hub, d) = test_hub();
+        let st = d.join("sessions");
+        std::fs::create_dir_all(&st).unwrap();
+        Arc::get_mut(&mut hub).unwrap().status = ClaudeStatus::with_runner(Some(st), || None);
+        let biz = hub.store.data.lock().businesses[0].id.clone();
+        let id = hub.create_session(CreateArgs { business_id: biz, name: Some("相手".into()), start: Some(false), ..Default::default() }, By::Human).unwrap()["id"].as_str().unwrap().to_string();
+        hub.ptys.enable_mock();
+        hub.ptys.mock.lock().as_mut().unwrap().running.insert(id.clone());
+        hub.set_ready_for_test(&id);
+        hub.ptys.test_screen(&id, 24, 80);
+        set_status(&d, &id, status);
+        (hub, d, id)
+    }
+    fn set_status(d: &Path, id: &str, status: &str) {
+        let f = d.join("sessions").join("1.json");
+        if status.is_empty() {
+            let _ = std::fs::remove_file(f);
+        } else {
+            std::fs::write(f, json!({ "pid": 1, "sessionId": id, "status": status, "updatedAt": 5 }).to_string()).unwrap();
+        }
+    }
+    fn writes(hub: &Hub) -> Vec<String> {
+        hub.ptys.mock.lock().as_ref().unwrap().writes.iter().map(|x| x.1.clone()).collect()
+    }
+    fn send(hub: &Arc<Hub>, id: &str) -> Result<Value> {
+        hub.send_from_agent(id, "次の仕事です", true, None, None)
+    }
+
+    #[test]
+    fn erased_prompt_text_does_not_block_messages() {
+        let (hub, d, id) = prompt_hub("waiting");
+        hub.ptys.test_output(&id, UI, 9000);
+        hub.ptys.test_output(&id, ASK, 9000);
+        // 本物の確認が出ているあいだ：どの状態でも、どれだけ静かでも、断る
+        for st in ["waiting", "idle", "busy", ""] {
+            set_status(&d, &id, st);
+            assert!(hub.prompt_visible(&id) && hub.prompt_shown(&id), "{st}");
+            assert!(send(&hub, &id).unwrap_err().to_string().contains("権限の確認"), "{st}");
+            assert!(hub.send_key(&id, "enter", 1, By::Agent).is_err(), "{st}");
+        }
+        // 行ごとに消えた：控えの文字には残っているが、見えている画面には無い
+        hub.ptys.test_output(&id, GONE, 9000);
+        assert!(looks_like_permission_prompt(&hub.ptys.read_text(&id, 2500)) && !looks_like_permission_prompt(&hub.ptys.screen_text(&id)));
+        // 1 つでも欠ければ、いままでどおり断る：状態が読めない・仕事の途中・答えを待っている
+        for st in ["", "busy", "waiting"] {
+            set_status(&d, &id, st);
+            assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err(), "{st}");
+        }
+        set_status(&d, &id, "idle");
+        // 出力が届いたばかり・窓の大きさが変わったばかり
+        hub.ptys.test_output(&id, "", 1500);
+        assert!(hub.prompt_visible(&id));
+        hub.ptys.test_output(&id, "", 9000);
+        hub.ptys.test_resized(&id, 1500);
+        assert!(hub.prompt_visible(&id));
+        hub.ptys.test_resized(&id, 9000);
+        assert!(writes(&hub).is_empty() && !d.join(PROMPT_GONE_RECORD).exists());
+        // 全部そろった：送れる。一覧も「確認待ち」と出さない。会話の読み取り（画面の末尾）は、変わらない
+        assert!(!hub.prompt_shown(&id) && !hub.prompt_visible(&id));
+        assert!(looks_like_permission_prompt(&hub.ptys.read_text(&id, 2500)));
+        send(&hub, &id).unwrap();
+        // 打った文の描き直しが届いても（静かでなくても）、Enter は押せる
+        hub.ptys.test_output(&id, "\x1b[19;3H次の仕事です", 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        let w = writes(&hub);
+        assert!(w.len() == 2 && w[0].contains("次の仕事です") && w[1] == "\r", "{w:?}");
+        // 記録は 1 行だけ。画面の中身は残さない
+        let rec = std::fs::read_to_string(d.join(PROMPT_GONE_RECORD)).unwrap();
+        assert!(rec.lines().count() == 1 && rec.contains(&id) && !rec.contains("memo"), "{rec}");
+        assert_eq!(hub.audit_tail(50).iter().filter(|x| x["tool"] == "確認の画面").count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn new_prompt_after_erased_one_is_never_missed() {
+        // 消えたとみなしたあとに、新しい確認が出た：状態がまだ idle のままでも、すぐ断る。静かになっても断る
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK, GONE] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        assert!(!hub.prompt_visible(&id));
+        hub.ptys.test_output(&id, ASK, 0);
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        hub.ptys.test_output(&id, "", 9000);
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+
+        // 文を打ってから Enter までのあいだに、確認が出た：Enter は押さない（状態はまだ idle のまま）
+        hub.ptys.test_output(&id, GONE, 9000);
+        assert!(!hub.prompt_visible(&id));
+        send(&hub, &id).unwrap();
+        hub.ptys.test_output(&id, ASK, 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(writes(&hub).len(), 1, "文だけで、Enter は無い");
+
+        // 端末の再現が壊れて、見えている画面が当てにならない：控えの文字のほうで断る。画面全体が描き直されるまで続く
+        hub.ptys.test_output(&id, GONE, 9000);
+        assert!(!hub.prompt_visible(&id));
+        hub.ptys.test_output(&id, ASK, 9000);
+        hub.ptys.test_break_screen(&id);
+        hub.ptys.test_output(&id, "\x1b[18;1H────────\r\n❯ ", 9000);
+        assert!(!looks_like_permission_prompt(&hub.ptys.screen_text(&id)) && hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        hub.ptys.test_output(&id, UI, 9000);
+        assert!(!hub.prompt_visible(&id));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn partly_visible_prompt_is_not_taken_as_gone() {
+        // 窓が小さく、確認の問いが上へ流れて、選択肢の終わりだけ・かけらだけが見えている
+        for (rows, cols, tail) in [(3, 60, "   3. No\r\n\r\n"), (4, 12, "Esc to cancel · Tab to amend"), (3, 60, "   3. No, and tell Claude what to do differently\r\n ↓ 4 more lines")] {
+            let (hub, d, id) = prompt_hub("idle");
+            hub.ptys.test_screen(&id, rows, cols);
+            hub.ptys.test_output(&id, &format!("Do you want to create memo.txt?\r\n❯ 1. Yes\r\n  2. Yes, and allow\r\n{tail}"), 9000);
+            assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err(), "{tail}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // 見えている画面に、かけらも無い（確認が、窓の外へ全部流れた）：状態が waiting なら断る。出た直後で状態がまだ idle でも、断る
+        let (hub, d, id) = prompt_hub("waiting");
+        hub.ptys.test_screen(&id, 3, 60);
+        hub.ptys.test_output(&id, "Do you want to create memo.txt?\r\n❯ 1. Yes\r\n  2. Yes\r\n  説明 1\r\n  説明 2\r\n  説明 3", 9000);
+        assert!(!looks_like_permission_prompt(&hub.ptys.screen_text(&id)));
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        set_status(&d, &id, "idle");
+        hub.ptys.test_output(&id, "", 0);
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_known_prompt_form_still_blocks_when_idle_and_quiet() {
+        for s in [
+            "Edit file\r\n Do you want to make this edit to a.js?\r\n ❯ 1. Yes\r\n   2. Yes, allow all edits during this session\r\n   3. No",
+            "Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No",
+            "Do you trust the files in this folder?",
+            "Overwrite? (y/n)",
+            "Allow this tool? 1. Yes 2. No",
+            "❯ No, exit\r\n  Yes, I trust this folder\r\n Enter to confirm · Esc to cancel",
+            "Would you like to proceed?\r\n❯ 1. Yes, and auto-accept edits",
+            "Press Enter to continue",
+        ] {
+            // 広い窓・左右に分けた窓・とても狭い窓（語が、行の途中で折れる）
+            for cols in [120, 60, 24, 14] {
+                let (hub, d, id) = prompt_hub("idle");
+                hub.ptys.test_screen(&id, 40, cols);
+                hub.ptys.test_output(&id, &format!("{UI}\r\n\r\n{s}"), 9000);
+                assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err(), "{cols}：{s}");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
     }
 
     #[test]

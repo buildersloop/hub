@@ -15,12 +15,14 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::chatapprove::{self, Line, LineBook, Mark};
-use crate::guard::{after_last_clear, looks_like_permission_prompt, strip_ansi};
+use crate::guard::{after_last_clear, clears_screen, looks_like_permission_prompt, no_prompt_trace, strip_ansi};
 use crate::store::Session;
 use crate::util::{now_ms, tail_utf16, transcript_path};
 
 /// 出力の控えの上限（バイト）。超えたら、古い方から捨てる。
 const BUF_MAX: usize = 600 * 1024;
+/// 消えた確認の文字を「もう見ない」とするまでに、出力と窓の大きさが静かでいる時間（描いている途中・出た直後の確認を、消えたと読まない）
+const STALE_QUIET_MS: i64 = 2000;
 /// 端末の再現で持つ、さかのぼりの行数（確認の画面の検出・読み取り用。表示用の履歴は、控えから描き直す）
 const SCREEN_SCROLLBACK: usize = 200;
 
@@ -105,6 +107,11 @@ pub struct PtyRec {
     output_rev: AtomicU64,
     /// 直前の確認画面の判定結果（output_rev が同じ間は再計算を省く）
     prompt_cache: Mutex<Option<(u64, bool)>>,
+    /// 出力の控えのうち、確認の画面を探さない所（通しのバイト数。ここまでの確認の文字は、消えたと確かめた。drop_stale_prompt）
+    stale_to: AtomicU64,
+    /// 端末の再現が途中で壊れ、作り直してから、まだ画面全体が描き直されていない（見えている画面として、当てにならない）
+    screen_bad: AtomicBool,
+    resized_at: AtomicI64,
     last_output_at: AtomicI64,
     started_at: i64,
     exited: AtomicBool,
@@ -409,6 +416,15 @@ impl PtyManager {
         *self.mock.lock() = Some(MockPty::default());
     }
 
+    /// 試験：模型の端末から答える（本物の記録を入れたセッションは、模型でなく、その記録を見る）
+    #[cfg(test)]
+    fn mocked<T>(&self, id: &str, f: impl FnOnce(&MockPty) -> T) -> Option<T> {
+        if self.map.read().contains_key(id) {
+            return None;
+        }
+        self.mock.lock().as_ref().map(f)
+    }
+
     fn get(&self, id: &str) -> Option<Arc<PtyRec>> {
         self.map.read().get(id).cloned()
     }
@@ -529,6 +545,9 @@ impl PtyManager {
             screen: Mutex::new(vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK)),
             output_rev: AtomicU64::new(0),
             prompt_cache: Mutex::new(None),
+            stale_to: AtomicU64::new(0),
+            screen_bad: AtomicBool::new(false),
+            resized_at: AtomicI64::new(now_ms()),
             last_output_at: AtomicI64::new(now_ms()),
             started_at: now_ms(),
             exited: AtomicBool::new(false),
@@ -555,16 +574,8 @@ impl PtyManager {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                r2.last_output_at.store(now_ms(), Ordering::SeqCst);
                 let replies = {
-                    let mut sc = r2.screen.lock();
-                    // 端末の再現が壊れても、出力の読み取りは止めない
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sc.process(&chunk[..n]))).is_err() {
-                        let (rows, cols) = sc.screen().size();
-                        *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
-                    }
-                    r2.output_rev.fetch_add(1, Ordering::SeqCst);
-                    let (row, col) = sc.screen().cursor_position();
+                    let (row, col) = Self::feed_screen(&r2, &chunk[..n]);
                     terminal_replies(&mut tail, &chunk[..n], row, col)
                 };
                 // 端末への問い合わせ（カーソルの位置・端末の種類）には、Hub が答える（画面に区画が無くても、止まらないように）。入力欄は変わらないので、人の 1 行の帳面には付けない
@@ -579,14 +590,7 @@ impl PtyManager {
                 }
                 // 控えに足すのと、通しの番号を決めるのは、同じ鍵の中で行う（描き直しの控えと、知らせの順がずれないように）
                 let mut b = r2.buf.lock();
-                b.0.push_str(&text);
-                b.1 += text.len() as u64;
-                let end = b.1;
-                // 毎回切ると重いので、上限の 1.5 倍を超えたら、上限まで切る
-                if b.0.len() > BUF_MAX + BUF_MAX / 2 {
-                    trim_front(&mut b.0, BUF_MAX);
-                }
-                r2.output_rev.fetch_add(1, Ordering::SeqCst);
+                let end = Self::feed_buf(&r2, &mut b, &text);
                 let _ = tx.send(PtyEvent::Data { id: id.clone(), text, end, gen });
                 drop(b);
             }
@@ -607,6 +611,33 @@ impl PtyManager {
             let _ = tx.send(PtyEvent::Exit { id, code, ms, gen });
         })?;
         Ok(Some(gen))
+    }
+
+    /// 出力を、端末の再現に入れる（カーソルの位置を返す）。再現が壊れても、出力の読み取りは止めない：作り直し、
+    /// 画面全体が描き直されるまでは「当てにならない」とする
+    fn feed_screen(r: &PtyRec, chunk: &[u8]) -> (u16, u16) {
+        r.last_output_at.store(now_ms(), Ordering::SeqCst);
+        let mut sc = r.screen.lock();
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sc.process(chunk))).is_err() {
+            let (rows, cols) = sc.screen().size();
+            *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+            r.screen_bad.store(true, Ordering::SeqCst);
+        } else if r.screen_bad.load(Ordering::SeqCst) && clears_screen(&String::from_utf8_lossy(chunk)) {
+            r.screen_bad.store(false, Ordering::SeqCst);
+        }
+        r.output_rev.fetch_add(1, Ordering::SeqCst);
+        sc.screen().cursor_position()
+    }
+    /// 出力を、控えに足す（通しのバイト数を返す）
+    fn feed_buf(r: &PtyRec, b: &mut (String, u64), text: &str) -> u64 {
+        b.0.push_str(text);
+        b.1 += text.len() as u64;
+        // 毎回切ると重いので、上限の 1.5 倍を超えたら、上限まで切る
+        if b.0.len() > BUF_MAX + BUF_MAX / 2 {
+            trim_front(&mut b.0, BUF_MAX);
+        }
+        r.output_rev.fetch_add(1, Ordering::SeqCst);
+        b.1
     }
 
     pub fn write(&self, id: &str, data: &str) -> bool {
@@ -637,7 +668,7 @@ impl PtyManager {
         // 会話での承認は、Claude Code のセッションだけ。確認の画面は、打鍵のたびに見る（控えは使わない。承認の形になりえない行の文字だけは省く）
         let line = if r.claude {
             let look = r.line.lock().needs_look(data, mark);
-            let prompt = look && (asking || looks_like_permission_prompt(&Self::read_text_rec(r, 2500)) || looks_like_permission_prompt(&Self::screen_text_rec(r)));
+            let prompt = look && (asking || looks_like_permission_prompt(&Self::prompt_text_rec(r)) || looks_like_permission_prompt(&Self::screen_text_rec(r)));
             r.line.lock().human(data, mark, prompt, now_ms())
         } else {
             None
@@ -685,6 +716,7 @@ impl PtyManager {
         {
             let mut sc = r.screen.lock();
             sc.screen_mut().set_size(rows, cols);
+            r.resized_at.store(now_ms(), Ordering::SeqCst);
             r.output_rev.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -728,10 +760,19 @@ impl PtyManager {
     }
 
     fn read_text_rec(r: &PtyRec, max_chars: usize) -> String {
+        Self::text_from(r, 0, max_chars)
+    }
+    /// 確認の画面を探す文字：控えの末尾 2,500 字。ただし、消えたと確かめた所（stale_to）より後だけ
+    fn prompt_text_rec(r: &PtyRec) -> String {
+        Self::text_from(r, r.stale_to.load(Ordering::SeqCst), 2500)
+    }
+    /// 控えの、通しのバイト数 from より後の、末尾の文字
+    fn text_from(r: &PtyRec, from: u64, max_chars: usize) -> String {
         // 鍵を持つのは、末尾を写すあいだだけ（出力を読む糸を止めない）。確認の検出に使うのは、末尾の数千字なので、末尾 128KB で足りる
         let tail = {
             let b = r.buf.lock();
-            let mut start = b.0.len().saturating_sub(128 * 1024);
+            let kept_from = b.1.saturating_sub(b.0.len() as u64);
+            let mut start = b.0.len().saturating_sub(128 * 1024).max(from.saturating_sub(kept_from) as usize).min(b.0.len());
             while !b.0.is_char_boundary(start) {
                 start += 1;
             }
@@ -760,11 +801,46 @@ impl PtyManager {
         sc.screen().contents()
     }
 
+    /// 確認の画面を探す文字（read_text と同じ作り。消えたと確かめた所より後だけ）
+    pub fn prompt_text(&self, id: &str) -> String {
+        #[cfg(test)]
+        if let Some(t) = self.mocked(id, |m| m.read_text.clone()) {
+            return tail_utf16(&t, 2500).to_string();
+        }
+        let Some(r) = self.get(id) else { return String::new() };
+        Self::prompt_text_rec(&r)
+    }
+
+    /// 控えの文字にだけ、確認の語が残っているとき：確認の画面は消えたと言えるなら、ここまでの文字を「もう見ない」とする（true を返す）。
+    /// Claude Code は、確認を消すとき、画面全体でなく行ごとに消す。仕事が終わって出力が止まると、控えの末尾に、消えた確認の文字が残り続ける。
+    /// 消えたと言えるのは、次の全部がそろうときだけ（1 つでも欠ければ false。呼ぶ側は、Claude Code 自身の状態が idle なのも確かめる）：
+    /// 端末の再現が壊れていない・見えている画面の全体に確認の跡が無い・出力も窓の大きさも 2 秒変わっていない。
+    /// 消すのは、確かめたときまでの文字だけ。あとから出る確認は、必ずその後の出力に描かれるので、見落とさない。
+    pub fn drop_stale_prompt(&self, id: &str) -> bool {
+        #[cfg(test)]
+        if self.mocked(id, |_| ()).is_some() {
+            return false;
+        }
+        let Some(r) = self.get(id) else { return false };
+        // 控えの鍵の中で、画面 → 静かさ の順に見る（見ているあいだに届いた出力は、届いた時刻が新しくなるので、false になる）
+        let b = r.buf.lock();
+        if r.screen_bad.load(Ordering::SeqCst) || !no_prompt_trace(&Self::screen_text_rec(&r)) {
+            return false;
+        }
+        let quiet = now_ms() - r.last_output_at.load(Ordering::SeqCst).max(r.resized_at.load(Ordering::SeqCst));
+        if quiet < STALE_QUIET_MS || r.exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        r.stale_to.store(b.1, Ordering::SeqCst);
+        r.output_rev.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
     /// 画面の文字（制御を除く）。JS 版の readText と同じ作り：最後に画面を消したあとの出力を、文字に直す。
     pub fn read_text(&self, id: &str, max_chars: usize) -> String {
         #[cfg(test)]
-        if let Some(m) = self.mock.lock().as_ref() {
-            return tail_utf16(&m.read_text, max_chars).to_string();
+        if let Some(t) = self.mocked(id, |m| tail_utf16(&m.read_text, max_chars).to_string()) {
+            return t;
         }
         let Some(r) = self.get(id) else { return String::new() };
         Self::read_text_rec(&r, max_chars)
@@ -773,8 +849,8 @@ impl PtyManager {
     /// いま見えている画面（端末の再現）。確認の画面の検出に、read_text と合わせて使う。
     pub fn screen_text(&self, id: &str) -> String {
         #[cfg(test)]
-        if let Some(m) = self.mock.lock().as_ref() {
-            return m.read_text.clone();
+        if let Some(t) = self.mocked(id, |m| m.read_text.clone()) {
+            return t;
         }
         let Some(r) = self.get(id) else { return String::new() };
         Self::screen_text_rec(&r)
@@ -797,7 +873,7 @@ impl PtyManager {
                 return val;
             }
         }
-        let val = check(&Self::read_text_rec(&r, 2500)) || check(&Self::screen_text_rec(&r));
+        let val = check(&Self::prompt_text_rec(&r)) || check(&Self::screen_text_rec(&r));
         if r.output_rev.load(Ordering::SeqCst) == rev {
             *r.prompt_cache.lock() = Some((rev, val));
         }
@@ -1053,6 +1129,32 @@ mod tests {
         }
     }
 
+    impl PtyManager {
+        /// 試験：出力の控えと端末の再現を本当に持つセッションを入れる
+        pub(crate) fn test_screen(&self, id: &str, rows: u16, cols: u16) {
+            let rec = make_test_rec(1, "");
+            *rec.screen.lock() = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+            self.map.write().insert(id.into(), rec);
+        }
+        /// 試験：出力が ago ミリ秒前に届いたことにする
+        pub(crate) fn test_output(&self, id: &str, out: &str, ago: i64) {
+            let r = self.get(id).unwrap();
+            Self::feed_screen(&r, out.as_bytes());
+            Self::feed_buf(&r, &mut r.buf.lock(), out);
+            r.last_output_at.store(now_ms() - ago, Ordering::SeqCst);
+        }
+        /// 試験：端末の再現が壊れて、作り直したことにする
+        pub(crate) fn test_break_screen(&self, id: &str) {
+            let r = self.get(id).unwrap();
+            let (rows, cols) = r.screen.lock().screen().size();
+            *r.screen.lock() = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+            r.screen_bad.store(true, Ordering::SeqCst);
+        }
+        pub(crate) fn test_resized(&self, id: &str, ago: i64) {
+            self.get(id).unwrap().resized_at.store(now_ms() - ago, Ordering::SeqCst);
+        }
+    }
+
     fn make_test_rec(gen: u64, initial: &str) -> Arc<PtyRec> {
         let mut parser = vt100::Parser::new(24, 80, 0);
         parser.process(initial.as_bytes());
@@ -1065,6 +1167,9 @@ mod tests {
             screen: Mutex::new(parser),
             output_rev: AtomicU64::new(0),
             prompt_cache: Mutex::new(None),
+            stale_to: AtomicU64::new(0),
+            screen_bad: AtomicBool::new(false),
+            resized_at: AtomicI64::new(0),
             last_output_at: AtomicI64::new(0),
             started_at: 0,
             exited: AtomicBool::new(false),

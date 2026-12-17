@@ -1559,7 +1559,7 @@ impl Hub {
                             why = "gone".into();
                         } else if !running && s.inbox.as_ref().map(|x| !x.is_empty()).unwrap_or(false) {
                             why = "stopped".into();
-                        } else if running && *human_cache.entry(s.id.clone()).or_insert_with(|| self.ptys.prompt_visible_cached(&s.id) || self.is_waiting(&s.id)) {
+                        } else if running && *human_cache.entry(s.id.clone()).or_insert_with(|| self.prompt_shown(&s.id) || self.is_waiting(&s.id)) {
                             why = "human".into();
                         }
                     }
