@@ -23,6 +23,7 @@ mod metrics;
 mod memory;
 mod orders;
 mod org;
+mod orgfile;
 mod orgprop;
 mod platform;
 mod pty;
@@ -60,7 +61,11 @@ async fn hub_invoke(webview: tauri::WebviewWindow, state: tauri::State<'_, AppSt
     let r = tauri::async_runtime::spawn_blocking(move || ipc::dispatch(&hub, &info, &ch, &args)).await.map_err(|e| e.to_string())?;
     Ok(match r {
         Ok(v) => json!({ "ok": true, "value": v }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        // 組織のルールのファイルが違っていて起こさなかったとき：画面が、どうするかを聞く（orgfile.rs）
+        Err(e) => match e.downcast_ref::<orgfile::OrgFileBlocked>() {
+            Some(b) => json!({ "ok": false, "error": e.to_string(), "orgFile": b.public() }),
+            None => json!({ "ok": false, "error": e.to_string() }),
+        },
     })
 }
 

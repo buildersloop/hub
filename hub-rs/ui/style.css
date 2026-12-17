@@ -344,3 +344,11 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .oside-h .otag { flex:none; font-size:10px; padding:0 5px; border-radius:7px; background:#4a3f1e; color:#f0d58a; font-weight:400; }
 /* 押せないボタン（差分を見る前の「反映する…」・反映できない案・読み込み中の保存）は、薄くする */
 .ibmd button:disabled, .opbtns button:disabled, .bizset button:disabled { opacity:.45; cursor:not-allowed; }
+/* 組織のルールのファイル（orgfile.js）：起こす前に聞く画面は、ほかの画面の書きかけを残したまま、上に重ねる */
+#orgask { position:fixed; inset:0; background:#000a; z-index:55; display:flex; align-items:center; justify-content:center; }
+#orgask .ibdiffpre { max-height:38vh; overflow:auto; }
+#orgfiles h4 { margin:16px 0 6px; color:var(--acc); }
+.orgalert { margin:0 0 8px; font-size:12px; } .orgalert .corow { margin-top:6px; }
+.ibgone .ibdiffpre { max-height:24vh; overflow:auto; margin:6px 0 0; }
+.orgextra .ibdiffpre { max-height:22vh; overflow:auto; margin:4px 0 0; } .orgname { margin-top:8px; font-family:Consolas,monospace; word-break:break-all; }
+#orgask .orgdiffs { max-height:60vh; overflow:auto; }

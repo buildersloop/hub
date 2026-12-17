@@ -1673,6 +1673,7 @@ impl Hub {
             .spawn(move || loop {
                 std::thread::sleep(Duration::from_secs(60));
                 hub.org_patrol();
+                hub.org_files_patrol();
             })
             .expect("糸を作れません");
     }
