@@ -3802,12 +3802,15 @@ mod tests {
         assert_eq!(writes(&hub).len(), 1, "文だけで、Enter は無い");
 
         // 端末の再現が壊れて、見えている画面が当てにならない：控えの文字のほうで断る。画面全体が描き直されるまで続く
+        // （作り直した画面には、確認の跡が無く、入力欄も見えている。ほかの条件はそろっていて、壊れの条件だけで断る形）
         hub.ptys.test_output(&id, GONE, 9000);
         assert!(!hub.prompt_visible(&id));
         hub.ptys.test_output(&id, ASK, 9000);
         hub.ptys.test_break_screen(&id);
-        hub.ptys.test_output(&id, "\x1b[18;1H────────\r\n❯ ", 9000);
-        assert!(!looks_like_permission_prompt(&hub.ptys.screen_text(&id)) && hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        hub.ptys.test_output(&id, BOX, 9000);
+        let screen = hub.ptys.screen_text(&id);
+        assert!(crate::guard::no_prompt_trace(&screen) && crate::guard::input_box_visible(&screen), "{screen}");
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
         hub.ptys.test_output(&id, UI, 9000);
         assert!(!hub.prompt_visible(&id));
         let _ = std::fs::remove_dir_all(&d);
