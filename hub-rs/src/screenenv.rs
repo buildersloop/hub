@@ -1,11 +1,15 @@
 // 画面（WebView2）の起動の設定：配る版では、環境変数から受け取らない（Hub の画面は、Hub が決めた設定だけで動かす）。
 //  - 起動のいちばん初め（画面を作る前・ほかの糸を作る前）に、WEBVIEW2_ で始まる環境変数を、自分の環境から外す。外したら、画面に知らせる。
-//  - Windows のポリシー（AdditionalBrowserArguments）は、Hub からは外せないので、付いていたら知らせる。
-//  - 環境変数を使うのは、通しの試験だけ（--features test-hooks で作った版で、BL_HUB_TEST=1 のとき）。
+//  - Windows のポリシー（起動の引数・部品の本体の場所・データの場所・版の選び方）は、Hub からは外せないので、付いていたら知らせる。
+//  - 環境変数を使うのは、通しの試験だけ（--features test-hooks で作った版で、BL_HUB_TEST=1 のとき）。試験用の版は、起動のたびに、そうと知らせる（配る版と取り違えないように）。
 //  - 子のセッションには、どの版でも渡さない（pty.rs の clean_env）。
 
 const PREFIX: &str = "WEBVIEW2_";
-const POLICY: &str = "Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments";
+const POLICY: &str = "Software\\Policies\\Microsoft\\Edge\\WebView2";
+/// 見るポリシー（この下のキーの、値の名前が「この exe」か「*」のもの）
+const POLICIES: [&str; 6] = ["AdditionalBrowserArguments", "BrowserExecutableFolder", "UserDataFolder", "ReleaseChannelPreference", "ReleaseChannels", "ChannelSearchKind"];
+
+const TEST_BUILD: &str = "⚠ これは、試験用に作った版（test-hooks）です。ふだんの仕事には使わず、配る版を使ってください。";
 
 /// 画面の起動の設定の環境変数か（大文字・小文字は区別しない）
 pub fn is_screen_env(k: &str) -> bool {
@@ -20,6 +24,9 @@ fn allowed(hooks: bool, test: bool) -> bool {
 /// 起動のいちばん初めに 1 回だけ呼ぶ。戻り値：画面に出す知らせ
 pub fn clean() -> Vec<String> {
     let mut out = Vec::new();
+    if cfg!(feature = "test-hooks") {
+        out.push(TEST_BUILD.to_string());
+    }
     let names: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).filter(|k| is_screen_env(k)).collect();
     if !allowed(cfg!(feature = "test-hooks"), std::env::var("BL_HUB_TEST").as_deref() == Ok("1")) && !names.is_empty() {
         for k in &names {
@@ -28,14 +35,20 @@ pub fn clean() -> Vec<String> {
         out.push(format!("⚠ 画面の部品（WebView2）の起動の設定が、環境変数（{}）に付いていました。使わずに起動しました。自分で付けた覚えがなければ、Windows の環境変数を確かめてください。", crate::company::one_line(&names.join("・"), 200)));
     }
     let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
-    let places: Vec<&str> = [("HKCU", true), ("HKLM", false)].into_iter().filter(|(_, user)| policy_hits(&policy_values(*user, POLICY), &exe)).map(|(n, _)| n).collect();
+    let places = policies_on(&exe, policy_values);
     if !places.is_empty() {
-        out.push(format!("⚠ この PC のポリシー（{} の {POLICY}）が、画面の部品（WebView2）の起動の設定を変えています。Hub からは外せません。自分や会社で決めた覚えがなければ、確かめてください。", places.join("・")));
+        out.push(format!("⚠ この PC のポリシー（{POLICY} の {}）が、画面の部品（WebView2）の起動の設定を変えています。Hub からは外せません。自分や会社で決めた覚えがなければ、確かめてください。", places.join("・")));
     }
     out
 }
 
+/// この exe に効くポリシー（「HKLM の BrowserExecutableFolder」の形）。read：キーにある値の名前を読む
+fn policies_on(exe: &str, read: impl Fn(bool, &str) -> Vec<String>) -> Vec<String> {
+    let places = [("HKCU", true), ("HKLM", false)];
+    places.iter().flat_map(|(n, user)| POLICIES.iter().map(move |p| (n, user, p))).filter(|(_, user, p)| policy_hits(&read(**user, &format!("{POLICY}\\{p}")), exe)).map(|(n, _, p)| format!("{n} の {p}")).collect()
+}
 /// ポリシーの値の名前が、この exe（か、すべてのアプリ）を指しているか
+/// （値の名前には、アプリの ID〔AUMID〕も書ける。Hub は AUMID を付けていないので、見ない。付けるようにしたら、ここでも照らす）
 fn policy_hits(names: &[String], exe: &str) -> bool {
     names.iter().any(|n| n == "*" || n.eq_ignore_ascii_case(exe))
 }
@@ -101,6 +114,15 @@ mod tests {
         assert!(policy_hits(&v(&["other.exe", "Buildersloop-Hub-v10.exe"]), "buildersloop-hub-v10.exe"));
         assert!(policy_hits(&v(&["*"]), "a.exe"));
         assert!(!policy_hits(&v(&["other.exe", ""]), "buildersloop-hub-v10.exe") && !policy_hits(&[], "a.exe"));
+        // 見るキーを、両方の場所ですべて見る
+        let asked = std::cell::RefCell::new(Vec::new());
+        let on = policies_on("hub.exe", |user, path| {
+            asked.borrow_mut().push((user, path.to_string()));
+            v(if !user && path.ends_with("WebView2\\BrowserExecutableFolder") { &["HUB.exe"] } else if user && path.ends_with("WebView2\\ReleaseChannels") { &["*"] } else { &["other.exe"] })
+        });
+        assert_eq!(on, ["HKCU の ReleaseChannels", "HKLM の BrowserExecutableFolder"]);
+        let asked = asked.into_inner();
+        assert!(asked.len() == POLICIES.len() * 2 && asked.iter().all(|(_, p)| p.starts_with(POLICY)), "{asked:?}");
         // 読み方：必ずある値の名前・無いキー
         #[cfg(windows)]
         {

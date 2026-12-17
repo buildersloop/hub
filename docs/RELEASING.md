@@ -32,7 +32,7 @@ V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/ma
 3. 通しの試験は、2 つの exe に流す。
    - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
    - **配る exe**（同じ試験から、画面に打鍵を送るものを除く。画面の起動の設定を環境から受け取らないことも確かめる）：`E2E_EXE=<配る exe> E2E_SHIP=1 node test/e2e.js`
-   - 試験用の版を、配るフォルダに写さない。
+   - 試験用の版を、配るフォルダに写さない（試験用の版は、起動のたびに「試験用に作った版」と画面に出す）。
 4. 版ごとのフォルダ（例：`<出力先>\V9\`）に exe を写す。起動中の exe は上書きできない。
 
 ## 入れ替えのしくみ

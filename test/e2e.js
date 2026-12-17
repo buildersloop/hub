@@ -159,8 +159,9 @@ async function screen() {
     let open = false;
     for (let i = 0; i < 10 && !open; i++) { try { open = (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).ok; } catch { await sleep(300); } }
     const told = /環境変数（[^）]*WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS[^）]*）/.test(log);
-    if (ship) check('配る版：画面の起動の設定を、環境から受け取らず、知らせが出る', !open && told, `口：${open}／知らせ：${told}`);
-    else check('試験用の版：画面の試験の口が開く（開かないときは、--features test-hooks で作った exe か確かめる。配る exe は E2E_SHIP=1）', open && !told, `口：${open}／知らせ：${told}`);
+    const hooks = /試験用に作った版/.test(log);
+    if (ship) check('配る版：画面の起動の設定を、環境から受け取らず、知らせが出る（試験用の版ではない）', !open && told && !hooks, `口：${open}／知らせ：${told}／試験用：${hooks}`);
+    else check('試験用の版：画面の試験の口が開く（開かないときは、--features test-hooks で作った exe か確かめる。配る exe は E2E_SHIP=1）', open && !told && hooks, `口：${open}／知らせ：${told}／試験用：${hooks}`);
   }
 
   const ov = JSON.parse(txt(await call('hub_overview')));
