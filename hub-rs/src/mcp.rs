@@ -139,6 +139,15 @@ fn browser_business(hub: &Arc<Hub>, caller: Option<&str>, given: Option<&str>) -
     let biz = caller.and_then(|c| hub.session(c)).map(|s| s.business_id);
     browser_scope(biz.as_deref(), given)
 }
+/// AI がブラウザの表示を変えたときの、画面の知らせ（事業・セッションの名前は、1 行の表示名）
+fn mode_notice(business: &str, session: &str, mode: &str) -> String {
+    let l = match mode {
+        "mini" => "小",
+        "hidden" => "隠す",
+        _ => "右",
+    };
+    format!("{business}の AI（{session}）が、ブラウザの表示を「{l}」にしました（上の 右・小・隠す で戻せます）")
+}
 /// 道具が使うタブ（呼び出し元の事業のタブだけ。tab を省いたときの選び方は browser::pick_tab）
 fn browser_tab(hub: &Arc<Hub>, caller: Option<&str>, a: &Value) -> Result<(Arc<crate::browser::Browser>, String)> {
     let biz = browser_business(hub, caller, sv(a, "business"))?;
@@ -481,7 +490,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
         }
         "browser_mode" => {
             // 表示の切り替えも、Hub が起動したセッションからだけ（事業は問わない）
-            browser_business(hub, caller, None)?;
+            let biz = browser_business(hub, caller, None)?;
             let m = req(a, "mode")?;
             if !["dock", "mini", "hidden"].contains(&m) {
                 bail!("mode は dock／mini／hidden");
@@ -489,7 +498,12 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let mut p = serde_json::Map::new();
             p.insert("dock".into(), json!(m));
             hub.set_ui(p);
-            crate::browser::get()?.set_mode(m);
+            // AI が変えたときは、だれが変えたかを画面に 1 行で出す（ログインの窓などが見えなくなっても、人が気づけるように）
+            if crate::browser::get()?.set_mode(m) {
+                let b = hub.store.data.lock().businesses.iter().find(|b| b.id == biz).map(|b| b.name.clone()).unwrap_or_default();
+                let s = caller.and_then(|c| hub.session(c)).map(|s| s.name).unwrap_or_default();
+                hub.notice(&mode_notice(&b, &s, m));
+            }
             text("変更しました")
         }
         // ---- アプリ全体の画面
@@ -1084,6 +1098,12 @@ mod tests {
         // ほかの事業は断る（全体・戦略の呼び出し元も、例外にしない）
         assert!(browser_scope(Some("beta"), Some("alpha")).unwrap_err().to_string().contains("ほかの事業"));
         assert!(browser_scope(Some("strategy"), Some("alpha")).is_err());
+    }
+
+    #[test]
+    fn browser_mode_change_by_an_agent_is_shown() {
+        assert_eq!(mode_notice("事業A", "開発", "hidden"), "事業Aの AI（開発）が、ブラウザの表示を「隠す」にしました（上の 右・小・隠す で戻せます）");
+        assert!(mode_notice("事業A", "開発", "mini").contains("「小」にしました") && mode_notice("事業A", "開発", "dock").contains("「右」にしました"));
     }
 
     #[test]
