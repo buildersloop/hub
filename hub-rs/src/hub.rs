@@ -222,6 +222,8 @@ pub struct Hub {
     pub(crate) chat_warn: Mutex<String>,
     /// 組織のルールのファイル（orgfile.rs）：知らせたようす・「そのまま起こす」を押した中身（1 分だけ）・起こすのを断った AI の起動
     pub(crate) org_files_seen: Mutex<crate::orgfile::Seen>,
+    /// Hub のフォルダを書く・消すのと、読んで照らすのを、重ねない
+    pub(crate) org_file_lock: Mutex<()>,
     /// 計画（plan mode）の承認待ちのキャッシュ（ファイルの時刻と大きさで覚えておく）
     plan_cache: Mutex<HashMap<String, PlanCacheEntry>>,
     /// AI の枠（#62）：起動の途中の Claude Code（番号・セッション ID・事業 ID）。枠を数えてから、プロセスが動き出すまでのあいだも数える
@@ -323,6 +325,7 @@ impl Hub {
             chat_on: std::sync::atomic::AtomicI64::new(0),
             chat_warn: Mutex::new(String::new()),
             org_files_seen: Default::default(),
+            org_file_lock: Mutex::new(()),
             plan_cache: Mutex::new(HashMap::new()),
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
@@ -902,7 +905,7 @@ impl Hub {
         // 組織のルールのファイルが、Hub が書いたものと違えば、作る前に止める（人には聞き、AI は断る。orgfile.rs）
         let cwd = a.cwd.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| b.cwd.clone());
         if kind == "claude" && will_start {
-            self.org_file_gate(&id, a.name.as_deref().unwrap_or(&b.name), &cwd, by != By::Agent && !a.agent_start)?;
+            self.org_file_gate(&id, a.name.as_deref().unwrap_or(&b.name), &cwd, crate::orgfile::started_by_human(by, Some(a.agent_start)))?;
         }
         let _slot = if kind == "claude" && will_start {
             Some(self.reserve_launch(&id, &a.business_id, by == By::Agent || a.agent_start)?)
@@ -1049,7 +1052,7 @@ impl Hub {
         }
         // 組織のルールのファイルが、Hub が書いたものと違えば、起こす前に止める（人には聞き、AI〔連絡で起こすときを含む〕は断る。orgfile.rs）
         if s.kind == "claude" && !file_ok && (self.stop_req.lock().contains(id) || !self.ptys.is_running(id)) {
-            self.org_file_gate(id, &s.name, &s.cwd, by == By::Human)?;
+            self.org_file_gate(id, &s.name, &s.cwd, crate::orgfile::started_by_human(by, None))?;
         }
         // 停止の要求が出ていて、まだ終了していない：終わるのを待ってから、起動する
         if self.stop_req.lock().contains(id) && self.ptys.is_running(id) {

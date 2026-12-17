@@ -648,6 +648,21 @@ async function screen() {
       await start(); await until(async () => !!(await ui.ev(askBox))); await press('Hub の中身に戻して起こす');
       check('組織のルールのファイル：「Hub の中身に戻して起こす」で、ファイルが戻り、起きる（⚠ も消える）', await until(() => ui.ev('!!window.__r && window.__r.ok === true')) && await until(live) && /決まり 1\ne2e の決まり 3/.test(fs.readFileSync(ruleFile, 'utf8')) && await until(async () => !(await ui.ev(alert))), JSON.stringify(await ui.ev('window.__r')).slice(0, 200));
       await inv('session:stop', ORG.member); await until(async () => !(await live()));
+      // Hub のフォルダに、別のファイルを足す・.gitignore を空にする：どちらも止める。中身を見せられないものがあれば「そのまま起こす」は無い
+      const other = path.join(path.dirname(ruleFile), 'zz-extra.md'), sub = path.join(path.dirname(ruleFile), 'sub'), ign = path.join(path.dirname(ruleFile), '.gitignore');
+      const buttons = () => ui.ev(`[...document.querySelectorAll('#orgask button')].map((b) => b.textContent).join('｜')`);
+      fs.writeFileSync(other, 'e2e の足したもの\n');
+      const ng2 = await call('session_create', { business: 'alpha', name: 'e2e 止まる AI 2' });
+      await start(); await until(async () => /zz-extra\.md/.test(await ui.ev(askBox)));
+      check('組織のルールのファイル：Hub のフォルダに別のファイルを足すと、AI の起動を断り、人には名前と中身を見せて聞く', ng2.isError === true && !/zz-extra/.test(txt(ng2)) && /zz-extra\.md/.test(await ui.ev(askBox)) && /\+ e2e の足したもの/.test(await ui.ev(askBox)) && /そのまま起こす/.test(await buttons()) && !(await live()), (await ui.ev(askBox)).slice(0, 400));
+      await press('Hub の中身に戻して起こす');
+      check('組織のルールのファイル：「戻して起こす」でも、Hub が書いていないものは消さず、起こさずに、名前と場所を出す', await until(async () => /Hub は消しません/.test(await ui.ev(askBox))) && fs.existsSync(other) && !(await live()), (await ui.ev(askBox)).slice(0, 300));
+      await press('やめる'); fs.rmSync(other); fs.mkdirSync(sub);
+      await start(); await until(async () => /フォルダです/.test(await ui.ev(askBox)));
+      check('組織のルールのファイル：中身を見せられないものがあるときは、「そのまま起こす」を出さない', /Hub の中身に戻して起こす/.test(await buttons()) && !/そのまま起こす/.test(await buttons()), await buttons());
+      await press('やめる'); fs.rmdirSync(sub); fs.writeFileSync(ign, '');
+      const bad = await st(); await inv('settings:orgFilePlace', 'alpha');
+      check('組織のルールのファイル：.gitignore を空にしても止め、「Hub の中身に戻す」で書き直す', bad.blocks === true && fs.readFileSync(ign, 'utf8') === '*\n' && (await st()).state === 'ok', JSON.stringify(bad).slice(0, 300));
       await inv('settings:orgFileRemove', 'alpha');
       check('組織のルールのファイル：「外す」で、Hub のフォルダごと消える', !fs.existsSync(path.dirname(ruleFile)) && (await st()).state === 'none');
       await inv('settings:orgRules', rules0);

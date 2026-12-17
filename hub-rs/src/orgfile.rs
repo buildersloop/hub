@@ -1,9 +1,10 @@
-// 組織のルールのファイル：Hub が渡す自己紹介（system prompt）は、サブエージェントと、Hub の外で起動した Claude Code には届かない。
+// 組織のルールのファイル：Hub が渡す自己紹介（system prompt）は、サブエージェント（組み込みの Explore・Plan などは、作業フォルダのルールも読まない）と、Hub の外で起動した Claude Code には届かない。
 // そこで、事業の作業フォルダの .claude/rules/buildersloop-hub/ に、Hub が 1 つのファイルを書く（Claude Code は .claude/rules/ の中を自動で読むので、CLAUDE.md も ~/.claude も変えない）。
 //  - 書く・外すのは、人が画面で押した事業だけ（IPC の settings:orgFile*。MCP には足さない。不変条件 23）。
 //  - git に入れない：先に「*」だけの .gitignore を、Hub だけのフォルダに置く（いちばん内側の .gitignore が優先される）。もう git に入っているとき・確かめられないときは、書かない。
-//  - 中身の指紋を持ち、起動の前と画面を開いたときに照らす。違えば画面に ⚠ を出す（自動では書き直さない）。
+//  - 中身の指紋を持ち、起動の前・画面を開いたとき・1 分ごとの見回りで照らす（ルールの文・.gitignore・このフォルダにあるほかのもの）。違えば画面に ⚠ を出す（自動では書き直さない）。
 //  - 書き換えられている・リンクや読めない形のときは、起こす前に止める：人には画面で聞き（そのまま起こす・Hub の中身に戻して起こす・やめる）、AI からの起動（連絡で起こすときを含む）は断る。
+//  - Hub が書くのも消すのも、このフォルダの 2 つのファイルだけ。ほかのものがあれば、止めて、名前と中身を画面に出す（消すのは人）。
 //  - 組織のルールを保存したときは、Hub が書いたままのファイルだけを書き直す。動いているセッションに知らせるのは、人が押したときだけ。
 use anyhow::{anyhow, bail, Result};
 use regex::Regex;
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use crate::company::{check_handle_in_dir, check_plain_handle, is_link_meta, open_no_follow, remove_verified_file, sha, write_in_dir};
+use crate::guard::mark_invisible;
 use crate::hub::{org_rules_block, By, Hub, SendOpts};
 use crate::store::{Business, OrgFilePass, OrgRuleFile, Session};
 use crate::util::{clean_label, now_ms};
@@ -23,6 +25,10 @@ const DIRS: [&str; 3] = [".claude", "rules", "buildersloop-hub"];
 const FILE: &str = "hub-org-rules.md";
 const IGNORE: &str = ".gitignore";
 const IGNORE_TEXT: &str = "*\n";
+/// 読むファイルの大きさの上限
+const FILE_MAX: u64 = 1024 * 1024;
+/// Hub のフォルダにある「ほかのもの」の中身を見せる数の上限（超えたら「そのまま起こす」は出さない）
+const EXTRA_SHOWN: usize = 20;
 /// 読む git の index の大きさの上限
 const INDEX_MAX: u64 = 256 * 1024 * 1024;
 
@@ -45,7 +51,7 @@ pub struct OrgFileBlocked {
     business: String,
     name: String,
     why: String,
-    /// 見せる中身の指紋（「そのまま起こす」は、この中身だけに効く）
+    /// 見せる中身の指紋（「そのまま起こす」は、この中身だけに効く）。見せられないものがあれば空（「そのまま起こす」は出さない）
     seen: String,
     human: bool,
 }
@@ -66,14 +72,11 @@ impl std::fmt::Display for OrgFileBlocked {
 }
 impl std::error::Error for OrgFileBlocked {}
 
-/// 「@名前」の形は、Claude Code がファイルの読み込みと読むので、全角にする（アドレスの中の @ は変えない）
-static IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|\s)@").unwrap());
-
 /// ファイルに書かないもの（メールのアドレス・個人のフォルダ・合言葉らしい文字）。見つけた行の番号と種類
 fn not_for_file(rules: &str) -> Option<(usize, &'static str)> {
     static MAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)[a-z0-9._%+\-]+@([a-z0-9\-]+(?:\.[a-z0-9\-]+)+)").unwrap());
     static HOME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(?:[a-z]:[\\/]|(?:^|[\s"'`「（(：=])(?:/mnt/[a-z]|/[a-z])?/)(?:users|home|documents and settings)[\\/][^\\/\s<>%$]"#).unwrap());
-    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:gh[opsur]_|github_pat_|glpat-|sk-|xox[a-z]-|akia|aiza|eyj)[a-z0-9_\-]{12,}|-----BEGIN |\b[a-f0-9]{48,}\b").unwrap());
+    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:gh[opsur]_|github_pat_|glpat-|[sr]k_(?:live|test)_|whsec_|npm_|hf_|sk-|xox[a-z]-|xapp-|akia|aiza|eyj)[a-z0-9_\-]{12,}|-----BEGIN |\b[a-f0-9]{48,}\b").unwrap());
     let sample = |d: &str| ["example.com", "example.org", "example.net"].iter().any(|e| d == *e || d.ends_with(&format!(".{e}")));
     rules.lines().enumerate().find_map(|(i, l)| {
         if KEY.is_match(l) {
@@ -93,7 +96,7 @@ fn file_text(rules: &str) -> String {
     let t = rules.trim();
     format!(
         "# 組織のルール（持ち主が決めたもの。必ず守る）\n\n（このファイルは BuildersLoop Hub が書きました。直すのは、Hub の「📜 組織のルール」の画面で。ここを書き換えても、Hub の組織のルールは変わりません。git に入れない・外に出さない）\n\n{}\n",
-        if t.is_empty() { "（いまは、ありません）".to_string() } else { IMPORT_RE.replace_all(t, "${1}＠").to_string() }
+        if t.is_empty() { "（いまは、ありません）".to_string() } else { /* 「@名前」の形は、Claude Code がファイルの読み込みと読むので、全角にする */ t.replace('@', "＠") }
     )
 }
 
@@ -247,7 +250,7 @@ enum State {
     Ok,
     /// Hub が書いたままだが、いまの組織のルールと違う
     Old,
-    /// 書いたあとに、Hub のほかのものが書き換えた
+    /// Hub が書いたものと違う（ルールの文・.gitignore が書き換えられた・Hub が書いていないものがある）
     Changed,
     /// 書いたのに、無くなっている
     Missing,
@@ -287,13 +290,22 @@ impl State {
             State::None => "置いていません",
             State::Ok => "置いてあります（いまの組織のルールと同じ）",
             State::Old => "古い中身です（いまの組織のルールと違います）。「Hub の中身に戻す」で、いまの中身になります",
-            State::Changed => "Hub が書いたあとに、書き換えられています（Hub は、自動では直しません）。中身を見て、「Hub の中身に戻す」か「外す」を押してください",
+            State::Changed => "Hub は、自動では直しません。中身を見て、「Hub の中身に戻す」か「外す」を押してください",
             State::Missing => "Hub が書いたファイルが、無くなっています。「Hub の中身に戻す」か「外す」を押してください",
             State::Tracked => "git に入っています。外に出ないように、git から外してください（git rm --cached）",
             State::Moved => "作業フォルダが変わりました。前のフォルダに残っています。「Hub の中身に戻す」で、いまのフォルダに移します",
             State::Unsure => "git に入っていないことを、いまは確かめられません",
             State::Error => "リンクになっているか、読めません",
         }
+    }
+}
+
+/// 画面に出す文（違いのわけは先に、読めないわけは後ろに）
+fn label_of(st: State, why: &str) -> String {
+    match st {
+        _ if why.is_empty() => st.label().to_string(),
+        State::Changed => format!("{why}。{}", st.label()),
+        _ => format!("{}：{why}", st.label()),
     }
 }
 
@@ -315,6 +327,10 @@ fn rules_dir(cwd: &Path, make: bool) -> Result<PathBuf> {
     }
     Ok(cur)
 }
+/// Hub が書いた中身か（記録の指紋は、文字の sha）
+fn is_hash_of(b: &[u8], hash: &str) -> bool {
+    std::str::from_utf8(b).is_ok_and(|t| sha(t) == hash)
+}
 /// Hub のフォルダの、実際の場所（作業フォルダはリンクをたどり、その下はリンクなし）
 fn dir_key(cwd: &str) -> String {
     let sep = std::path::MAIN_SEPARATOR;
@@ -325,8 +341,7 @@ fn here(e: anyhow::Error) -> anyhow::Error {
     anyhow!("{}（自分で作ったものでなければ、それを消してから、もう一度）", e.to_string().replace("company/ の ", "").replace("company/", "Hub のフォルダ"))
 }
 /// ファイルの中身（無ければ None。リンク・フォルダ・大きすぎるものは Err）
-fn read_own(dir: &Path, key: &str, name: &str) -> Result<Option<String>> {
-    const MAX: u64 = 1024 * 1024;
+fn read_bytes(dir: &Path, key: &str, name: &str) -> Result<Option<Vec<u8>>> {
     let p = dir.join(name);
     match std::fs::symlink_metadata(&p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -337,64 +352,154 @@ fn read_own(dir: &Path, key: &str, name: &str) -> Result<Option<String>> {
     let f = open_no_follow(std::fs::OpenOptions::new().read(true)).open(&p)?;
     let size = check_plain_handle(&p, &f).map_err(here)?;
     check_handle_in_dir(&f, key, name).map_err(here)?;
-    if size > MAX {
-        bail!("{} が大きすぎます", p.display());
+    let big = || anyhow!("{} が大きすぎます（自分で作ったものでなければ、それを消してから、もう一度）", p.display());
+    if size > FILE_MAX {
+        return Err(big());
     }
     let mut b = Vec::new();
-    f.take(MAX + 1).read_to_end(&mut b)?;
-    Ok(Some(String::from_utf8_lossy(&b).to_string()))
+    f.take(FILE_MAX + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > FILE_MAX {
+        return Err(big());
+    }
+    Ok(Some(b))
+}
+/// 同じく、文字として（UTF-8 でなければ Err。人に見せる中身と、指紋を取る中身を、同じにするため）
+fn read_own(dir: &Path, key: &str, name: &str) -> Result<Option<String>> {
+    read_bytes(dir, key, name)?.map(|b| String::from_utf8(b).map_err(|_| anyhow!("{name} が、文字として読めません"))).transpose()
 }
 
-/// ファイルそのもののようす（git は見ない。起こす前の確かめに使う）
+/// Hub のフォルダの中の、Hub が書いていないもの（Claude Code は、このフォルダの下の .md も読む）
+struct Extra {
+    /// 1 つの名前（人の画面だけに出す。AI に返す文・記録には入れない）
+    name: String,
+    /// 見せる中身。見せられないときは Err（わけ）
+    text: std::result::Result<String, String>,
+}
+/// 名前を並べる数の上限
+const EXTRA_MAX: usize = 200;
+fn extras(dir: &Path, key: &str) -> Result<Vec<Extra>> {
+    let list = match std::fs::read_dir(dir) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for e in list {
+        let n = e?.file_name();
+        // 大文字・小文字だけ違う名前も、Hub が書いたものではない
+        if n != FILE && n != IGNORE {
+            names.push(n);
+        }
+        if names.len() > EXTRA_MAX {
+            bail!("{} に、Hub が書いていないものが {EXTRA_MAX} 個より多くあります。中を見て、自分で消してから、もう一度", dir.display());
+        }
+    }
+    names.sort();
+    Ok(names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let name = n.to_string_lossy().to_string();
+            let m = std::fs::symlink_metadata(dir.join(n));
+            let text = match &m {
+                Ok(m) if is_link_meta(m) => Err("リンクです".to_string()),
+                Ok(m) if m.is_dir() => Err("フォルダです".into()),
+                Ok(_) if i >= EXTRA_SHOWN => Err("数が多いので、中身は出しません".into()),
+                Ok(_) if n.to_str().is_some() => read_own(dir, key, &name).map_err(|e| e.to_string()).and_then(|t| t.ok_or_else(|| "読めません".into())),
+                _ => Err("読めません".into()),
+            };
+            Extra { name, text }
+        })
+        .collect())
+}
+
+/// Hub が書いたものとの違い
+struct Diff {
+    /// ルールの文（無ければ None）と、それが Hub が書いたものと同じか
+    text: Option<String>,
+    same: bool,
+    /// .gitignore（無ければ None）
+    ignore: Option<String>,
+    extras: Vec<Extra>,
+}
+impl Diff {
+    /// 何が違うか（AI に返す文・記録にも出すので、ほかのものの名前は入れない）
+    fn why(&self) -> String {
+        let mut w: Vec<String> = Vec::new();
+        if self.text.is_none() {
+            w.push("ルールのファイルが無くなっています".into());
+        } else if !self.same {
+            w.push("書き換えられています".into());
+        }
+        if !self.extras.is_empty() {
+            w.push(format!("Hub が書いていないものが {} つあります", self.extras.len()));
+        }
+        if self.text.is_some() && self.ignore.as_deref() != Some(IGNORE_TEXT) {
+            w.push(format!(".gitignore が{}", if self.ignore.is_none() { "無くなっています" } else { "書き換えられています" }));
+        }
+        w.join("・")
+    }
+}
+/// Hub のフォルダのようす（git は見ない。起こす前の確かめと、1 分ごとの見回りに使う）
 enum Body {
-    /// Hub が書いたまま（中身）
+    /// Hub が書いたまま（ルールの文）
     Same(String),
+    /// ルールのファイルが無い（ほかのものも無い）
     Missing,
-    /// 書き換えられている（いまの中身）
-    Changed(String),
-    /// リンク・読めない（理由）
+    /// 違いがある
+    Changed(Diff),
+    /// リンク・読めない（理由）。中身は見せられない
     Bad(String),
 }
 impl Body {
-    /// 見せる中身の指紋。止めないものは None
-    fn seen(&self, dir: &str) -> Option<String> {
+    /// 起こす前に止めるときの、わけ。止めないものは None
+    fn why(&self) -> Option<String> {
         match self {
             Body::Same(_) | Body::Missing => None,
-            Body::Changed(t) => Some(sha(t)),
-            // 中身は読まないので、場所ごとの形（リンクの先・大きさ・時刻）で見分ける
-            Body::Bad(why) => {
-                let mut p = PathBuf::from(dir);
-                let mut t = why.clone();
-                for d in DIRS.iter().chain([&FILE]) {
-                    p.push(d);
-                    if let Ok(m) = std::fs::symlink_metadata(&p) {
-                        t.push_str(&format!("|{:?}|{}|{:?}", std::fs::read_link(&p).ok(), m.len(), m.modified().ok()));
-                    }
-                }
-                Some(format!("bad-{}", sha(&t)))
-            }
+            Body::Changed(d) => Some(d.why()),
+            Body::Bad(w) => Some(w.clone()),
         }
+    }
+    /// 見せる中身の指紋（ルールの文・.gitignore・ほかのものの名前と中身）。中身をすべて見せられるときだけ（無ければ「そのまま起こす」は無い）
+    fn seen(&self) -> Option<String> {
+        let Body::Changed(d) = self else { return None };
+        let ex: Option<Vec<(&str, &str)>> = d.extras.iter().map(|x| x.text.as_ref().ok().map(|t| (x.name.as_str(), t.as_str()))).collect();
+        Some(sha(&json!([d.text, d.ignore, ex?]).to_string()))
+    }
+}
+/// 人の起動か（画面の操作・人が押したプロファイルとセットアップ担当）。agent_start：新しく作るときの「AI が起こした」の印（動いていないものを起こすときは None）。
+/// ほかは、AI の起動とみなす（AI の道具・AI のプロファイル・連絡で起こすとき）
+pub(crate) fn started_by_human(by: By, agent_start: Option<bool>) -> bool {
+    match by {
+        By::Human => agent_start != Some(true),
+        By::Agent => false,
+        By::Profile | By::System => agent_start == Some(false),
     }
 }
 
 impl Hub {
-    fn org_file_body(&self, rec: &OrgRuleFile) -> Body {
-        let r = (|| -> Result<Option<String>> {
+    fn org_file_body(&self, id: &str, rec: &OrgRuleFile) -> Body {
+        // Hub が書いている途中を見ない。書き終わったあとの指紋と照らす
+        let _g = self.org_file_lock.lock();
+        let rec = &self.store.data.lock().org_rule_files.get(id).cloned().unwrap_or_else(|| rec.clone());
+        let r = (|| -> Result<Body> {
             self.assert_safe_folder(&rec.dir)?;
-            read_own(&rules_dir(Path::new(&rec.dir), false)?, &dir_key(&rec.dir), FILE)
+            let (dir, key) = (rules_dir(Path::new(&rec.dir), false)?, dir_key(&rec.dir));
+            let d = Diff { text: read_own(&dir, &key, FILE)?, same: false, ignore: read_own(&dir, &key, IGNORE)?, extras: extras(&dir, &key)? };
+            let same = d.text.as_ref().is_some_and(|t| sha(t) == rec.hash);
+            Ok(match d {
+                Diff { text: None, extras, .. } if extras.is_empty() => Body::Missing,
+                Diff { text: Some(t), ref ignore, ref extras, .. } if same && extras.is_empty() && ignore.as_deref() == Some(IGNORE_TEXT) => Body::Same(t),
+                d => Body::Changed(Diff { same, ..d }),
+            })
         })();
-        match r {
-            Ok(None) => Body::Missing,
-            Ok(Some(t)) if sha(&t) == rec.hash => Body::Same(t),
-            Ok(Some(t)) => Body::Changed(t),
-            Err(e) => Body::Bad(e.to_string()),
-        }
+        r.unwrap_or_else(|e| Body::Bad(e.to_string()))
     }
     fn org_file_state(&self, b: &Business, rec: Option<&OrgRuleFile>, rules: &str) -> (State, String) {
         let Some(rec) = rec else { return (State::None, String::new()) };
-        let t = match self.org_file_body(rec) {
+        let t = match self.org_file_body(&b.id, rec) {
             Body::Bad(why) => return (State::Error, why),
-            Body::Changed(_) => return (State::Changed, String::new()),
+            Body::Changed(d) => return (State::Changed, d.why()),
             Body::Missing => return (State::Missing, String::new()),
             Body::Same(t) => t,
         };
@@ -436,7 +541,7 @@ impl Hub {
                 };
                 let dir = rec.map(|r| r.dir.clone()).unwrap_or_else(|| b.cwd.clone());
                 let file = if dir.is_empty() { String::new() } else { DIRS.iter().fold(PathBuf::from(dir), |p, d| p.join(d)).join(FILE).to_string_lossy().to_string() };
-                json!({ "id": b.id, "name": clean_label(&b.name, 60), "archived": b.archived, "state": st.key(), "warn": st.warn(), "label": if why.is_empty() { st.label().to_string() } else { format!("{}：{why}", st.label()) }, "file": file, "blocks": st.blocks(), "refused": refused, "at": rec.map(|r| r.at).unwrap_or(0), "passes": rec.map(|r| r.passes.iter().map(|p| json!({ "at": p.at, "seen": cut_seen(&p.seen) })).collect::<Vec<_>>()).unwrap_or_default() })
+                json!({ "id": b.id, "name": clean_label(&b.name, 60), "archived": b.archived, "state": st.key(), "warn": st.warn(), "label": label_of(st, &why), "file": file, "blocks": st.blocks(), "refused": refused, "at": rec.map(|r| r.at).unwrap_or(0), "passes": rec.map(|r| r.passes.iter().map(|p| json!({ "at": p.at, "seen": cut_seen(&p.seen) })).collect::<Vec<_>>()).unwrap_or_default() })
             })
             .collect();
         json!({ "items": items, "warn": warn, "running": self.org_rules_targets().len() })
@@ -461,6 +566,12 @@ impl Hub {
         if b.cwd.trim().is_empty() || !Path::new(&b.cwd).is_dir() {
             bail!("事業の作業フォルダが見つかりません");
         }
+        // 初めて置く場所：Hub が書いていないものがあれば、書く前に断る（作業フォルダの検査は、書くときにもする）
+        let again = rec.as_ref().is_some_and(|r| Hub::key(&r.dir) == Hub::key(&b.cwd));
+        if !again {
+            self.assert_safe_folder(&b.cwd)?;
+            self.org_file_only_ours(&b.cwd, "")?;
+        }
         self.org_file_write(&b, rec.as_ref(), &rules)?;
         // 作業フォルダを変えた事業：前の場所のものは、Hub が書いたままなら外す
         if let Some(r) = rec.filter(|r| Hub::key(&r.dir) != Hub::key(&b.cwd)) {
@@ -469,9 +580,14 @@ impl Hub {
             }
         }
         self.audit("人", "org-rules", &format!("「{}」の作業フォルダに、組織のルールのファイルを置きました", clean_label(&b.name, 60)));
+        if again {
+            // 戻すとき：Hub の 2 つのファイルは書き直した。ほかのものが残っていれば、まだ止めたまま
+            self.org_file_only_ours(&b.cwd, "Hub のファイルは書き直しました。ただ、")?;
+        }
         Ok(self.org_files())
     }
     fn org_file_write(&self, b: &Business, rec: Option<&OrgRuleFile>, rules: &str) -> Result<()> {
+        let _g = self.org_file_lock.lock();
         self.assert_safe_folder(&b.cwd)?;
         if let Some((n, what)) = not_for_file(rules) {
             bail!("組織のルールの {n} 行目に、{what}があります。作業フォルダのファイルには書きません（ルールの文から外してから、もう一度）");
@@ -488,12 +604,12 @@ impl Hub {
             bail!("書く場所が、事業の作業フォルダの外を指しています。書きません");
         }
         // git に入らないようにしてから書く（どちらも、一時ファイルからの置き換え）
-        if read_own(&dir, &key, IGNORE)?.as_deref() != Some(IGNORE_TEXT) {
+        if read_bytes(&dir, &key, IGNORE)?.as_deref() != Some(IGNORE_TEXT.as_bytes()) {
             write_in_dir(&dir, &key, IGNORE, IGNORE_TEXT).map_err(here)?;
         }
         let text = file_text(rules);
-        if let Some(old) = read_own(&dir, &key, FILE)? {
-            if old != text && rec.is_none_or(|r| r.hash != sha(&old)) {
+        if let Some(old) = read_bytes(&dir, &key, FILE)? {
+            if old != text.as_bytes() && !rec.is_some_and(|r| is_hash_of(&old, &r.hash)) {
                 self.org_file_backup(&b.id, &old)?;
             }
         }
@@ -503,11 +619,22 @@ impl Hub {
         Ok(())
     }
     /// Hub が書いたものと違う中身は、上書き・削除の前に控えを取る
-    fn org_file_backup(&self, id: &str, text: &str) -> Result<()> {
-        std::fs::write(self.backup_dir().join(format!("{id}__org-rules-{}.md", crate::store::stamp())), text)?;
+    fn org_file_backup(&self, id: &str, old: &[u8]) -> Result<()> {
+        std::fs::write(self.backup_dir().join(format!("{id}__org-rules-{}.md", crate::store::stamp())), old)?;
         Ok(())
     }
-    /// 外す（人が画面で押した事業だけ）。消すのは、Hub のファイルと .gitignore と、空になった Hub のフォルダだけ
+    /// Hub のフォルダに、Hub が書いていないものが残っていれば Err（Hub は消さない。名前と場所を出して、人に見てもらう）
+    fn org_file_only_ours(&self, cwd: &str, head: &str) -> Result<()> {
+        let dir = rules_dir(Path::new(cwd), false)?;
+        let list = extras(&dir, &dir_key(cwd))?;
+        if list.is_empty() {
+            return Ok(());
+        }
+        let names: String = list.iter().take(5).map(|x| format!("「{}」", clean_label(&x.name, 60))).collect();
+        let more = if list.len() > 5 { format!(" ほか {} つ", list.len() - 5) } else { String::new() };
+        bail!("{head}{} に、Hub が書いていないものがあります：{names}{more}。Hub は消しません。中を見て、自分で消すか、ほかの場所へ移してから、もう一度", dir.display())
+    }
+    /// 外す（人が画面で押した事業だけ）。消すのは、Hub が書いた 2 つのファイルと、空になった Hub のフォルダだけ。Hub が書いていないものがあれば、断る（除かれたまま、見えない所に残さない）
     pub fn org_file_remove(&self, id: &str, by: By) -> Result<Value> {
         if by != By::Human {
             bail!("組織のルールのファイルを外すのは、人が画面で行います");
@@ -520,23 +647,23 @@ impl Hub {
         Ok(self.org_files())
     }
     fn org_file_delete(&self, id: &str, rec: &OrgRuleFile) -> Result<()> {
+        let _g = self.org_file_lock.lock();
         if !Path::new(&rec.dir).is_dir() {
             return Ok(()); // フォルダごと無い
         }
         self.assert_safe_folder(&rec.dir)?;
         let (dir, key) = (rules_dir(Path::new(&rec.dir), false)?, dir_key(&rec.dir));
-        if let Some(t) = read_own(&dir, &key, FILE)? {
-            if sha(&t) != rec.hash {
+        self.org_file_only_ours(&rec.dir, "")?;
+        if let Some(t) = read_bytes(&dir, &key, FILE)? {
+            if !is_hash_of(&t, &rec.hash) {
                 self.org_file_backup(id, &t)?;
             }
             remove_verified_file(&dir.join(FILE), &key, FILE).map_err(here)?;
         }
-        // ほかのファイルが残っていれば、.gitignore も残す（それまで除かれていたものが、git に入らないように）
-        let only_ignore = std::fs::read_dir(&dir).map(|l| l.flatten().all(|e| e.file_name() == IGNORE)).unwrap_or(false);
-        if only_ignore && read_own(&dir, &key, IGNORE)?.as_deref() == Some(IGNORE_TEXT) {
+        if read_bytes(&dir, &key, IGNORE)?.is_some() {
             remove_verified_file(&dir.join(IGNORE), &key, IGNORE).map_err(here)?;
-            let _ = std::fs::remove_dir(&dir);
         }
+        let _ = std::fs::remove_dir(&dir);
         Ok(())
     }
 
@@ -557,7 +684,7 @@ impl Hub {
     }
 
     /// 起こす前の確かめ：作業フォルダが、Hub がファイルを置いたフォルダの中のときだけ見る。
-    /// 書き換えられている・リンクや読めない形なら、起こさない。人には、画面で聞く（「そのまま起こす」は、見せた中身だけに 1 分だけ効く）。AI からの起動は断り、どのセッションかを画面に残す
+    /// Hub が書いたものと違えば（書き換え・ほかのもの・.gitignore・リンクや読めない形）、起こさない。人には、画面で聞く（「そのまま起こす」は、中身をすべて見せられるときだけ。見せた中身だけに 1 分だけ効く）。AI からの起動は断り、どのセッションかを画面に残す
     pub(crate) fn org_file_gate(&self, id: &str, name: &str, cwd: &str, human: bool) -> Result<()> {
         let recs: Vec<(String, OrgRuleFile)> = self.store.data.lock().org_rule_files.iter().map(|(k, r)| (k.clone(), r.clone())).collect();
         if recs.is_empty() || cwd.is_empty() {
@@ -570,24 +697,22 @@ impl Hub {
             if here != k && !here.starts_with(&format!("{k}\\")) {
                 continue;
             }
-            let body = self.org_file_body(&rec);
-            let Some(seen) = body.seen(&rec.dir) else {
+            let body = self.org_file_body(&biz, &rec);
+            let Some(why) = body.why() else {
                 mild.push(biz);
                 continue;
             };
-            if human && self.org_files_seen.lock().pass.get(&(biz.clone(), seen.clone())).is_some_and(|at| (0..PASS_MS).contains(&(now_ms() - at))) {
+            let seen = body.seen().unwrap_or_default();
+            if human && !seen.is_empty() && self.org_files_seen.lock().pass.get(&(biz.clone(), seen.clone())).is_some_and(|at| (0..PASS_MS).contains(&(now_ms() - at))) {
                 continue;
             }
             let b_name = self.store.data.lock().businesses.iter().find(|b| b.id == biz).map(|b| clean_label(&b.name, 60)).unwrap_or_else(|| biz.clone());
-            let why = match body {
-                Body::Bad(w) => w,
-                _ => "書き換えられています".to_string(),
-            };
             let e = OrgFileBlocked { business: biz.clone(), name: b_name.clone(), why, seen, human };
             if !human {
                 let n = clean_label(name, 80);
                 let new = {
                     let mut g = self.org_files_seen.lock();
+                    g.told.insert(biz.clone(), if matches!(body, Body::Bad(_)) { State::Error } else { State::Changed }.key());
                     let l = g.refused.entry(biz).or_default();
                     let new = !l.iter().any(|x| x.0 == id);
                     l.retain(|x| x.0 != id);
@@ -610,20 +735,30 @@ impl Hub {
         Ok(())
     }
 
-    /// 違っているファイルを、画面で見る（いまの中身・Hub の中身・見せた中身の指紋）
+    /// 違いを、画面で見る（いまのルールの文・Hub の中身・.gitignore・Hub が書いていないもの・見せた中身の指紋）。見えない文字は、印にして見せる
     pub fn org_file_show(&self, id: &str) -> Result<Value> {
         let (rec, rules) = {
             let d = self.store.data.lock();
             (d.org_rule_files.get(id).cloned().ok_or_else(|| anyhow!("この事業には、置いていません"))?, d.settings.org_rules.clone())
         };
-        let body = self.org_file_body(&rec);
-        let seen = body.seen(&rec.dir).unwrap_or_default();
-        let (now, why) = match body {
-            Body::Same(t) | Body::Changed(t) => (t, String::new()),
-            Body::Missing => (String::new(), "ファイルがありません".into()),
-            Body::Bad(w) => (String::new(), w),
+        let body = self.org_file_body(id, &rec);
+        let seen = body.seen().unwrap_or_default();
+        let blocks = body.why().is_some();
+        let v = |t: &str| mark_invisible(t);
+        let (now, missing, why, ignore, list) = match &body {
+            Body::Same(t) => (v(t), false, String::new(), Value::Null, vec![]),
+            Body::Missing => (String::new(), true, String::new(), Value::Null, vec![]),
+            Body::Bad(w) => (String::new(), false, w.clone(), Value::Null, vec![]),
+            Body::Changed(d) => (
+                v(d.text.as_deref().unwrap_or_default()),
+                d.text.is_none(),
+                String::new(),
+                if d.ignore.as_deref() == Some(IGNORE_TEXT) { Value::Null } else { json!(d.ignore.as_deref().map(v).unwrap_or_default()) },
+                d.extras.iter().map(|x| json!({ "name": v(&x.name), "text": x.text.as_ref().ok().map(|t| v(t)), "why": x.text.as_ref().err() })).collect(),
+            ),
         };
-        Ok(json!({ "now": now, "hub": file_text(&rules), "why": why, "seen": seen }))
+        let dir = DIRS.iter().fold(PathBuf::from(&rec.dir), |p, d| p.join(d)).to_string_lossy().to_string();
+        Ok(json!({ "dir": dir, "now": now, "missing": missing, "hub": v(&file_text(&rules)), "why": why, "ignore": ignore, "extras": list, "blocks": blocks, "pass": !seen.is_empty(), "seen": seen }))
     }
     /// 「そのまま起こす」（人が画面で、いまの中身を見て押したときだけ）。見せた中身に、1 分だけ効く。時刻・事業・中身の指紋を残す
     pub fn org_file_allow(&self, id: &str, seen: &str, by: By) -> Result<Value> {
@@ -631,7 +766,11 @@ impl Hub {
             bail!("違う中身のまま起こすかは、人が画面で決めます");
         }
         let rec = self.store.data.lock().org_rule_files.get(id).cloned().ok_or_else(|| anyhow!("この事業には、置いていません"))?;
-        let Some(now) = self.org_file_body(&rec).seen(&rec.dir) else { return Ok(json!(true)) };
+        let body = self.org_file_body(id, &rec);
+        if body.why().is_none() {
+            return Ok(json!(true));
+        }
+        let Some(now) = body.seen() else { bail!("中身を見せられないものがあるので、そのままは起こせません。それを消してから、「Hub の中身に戻して起こす」を押してください") };
         if seen.is_empty() || now != seen {
             bail!("見ているあいだに、中身がまた変わりました。もう一度、確かめてください");
         }
@@ -651,6 +790,41 @@ impl Hub {
         Ok(json!(true))
     }
 
+    /// 1 分ごとの見回り：Hub が書いたものと違っていたら、画面に ⚠ を出す（動いているセッションは止めない。git は見ない。同じ知らせは繰り返さない）
+    pub(crate) fn org_files_patrol(&self) {
+        let recs: Vec<(String, OrgRuleFile)> = self.store.data.lock().org_rule_files.iter().map(|(k, r)| (k.clone(), r.clone())).collect();
+        let mut changed = false;
+        for (id, rec) in recs {
+            if !Path::new(&rec.dir).is_dir() {
+                continue; // 作業フォルダが、いまはつながっていない（外付けの機器など）
+            }
+            let (st, why) = match self.org_file_body(&id, &rec) {
+                Body::Same(_) => (None, String::new()),
+                Body::Missing => (Some(State::Missing), String::new()),
+                Body::Changed(d) => (Some(State::Changed), d.why()),
+                Body::Bad(w) => (Some(State::Error), w),
+            };
+            let Some(st) = st else {
+                let mut g = self.org_files_seen.lock();
+                if g.told.get(&id).is_some_and(|k| [State::Missing, State::Changed, State::Error].iter().any(|s| s.key() == *k)) {
+                    g.told.remove(&id);
+                    changed = true;
+                }
+                continue;
+            };
+            if self.org_files_seen.lock().told.insert(id.clone(), st.key()) == Some(st.key()) {
+                continue;
+            }
+            changed = true;
+            let name = self.store.data.lock().businesses.iter().find(|b| b.id == id).map(|b| clean_label(&b.name, 60)).unwrap_or_else(|| id.clone());
+            let what = if why.is_empty() { "無くなっています".to_string() } else { why };
+            self.notice(&format!("⚠ 「{name}」の組織のルールのファイルが、Hub が書いたものと違います（{what}）。動いているセッションは、止めていません（📜 組織のルール の画面で、確かめてください）"));
+        }
+        if changed {
+            self.emit_raw("ui:orgFiles", json!([self.org_files()]));
+        }
+    }
+
     /// 起こしたとき：⚠ を出すだけのもの（無くなった・git に入っている・作業フォルダが変わった など）を、画面に知らせる（同じ知らせは繰り返さない）
     fn org_file_check(&self, business: &str) {
         let (b, rec, rules) = {
@@ -659,7 +833,7 @@ impl Hub {
             let Some(b) = d.businesses.iter().find(|b| b.id == business).cloned() else { return };
             (b, rec, d.settings.org_rules.clone())
         };
-        let (st, _) = self.org_file_state(&b, Some(&rec), &rules);
+        let (st, why) = self.org_file_state(&b, Some(&rec), &rules);
         let before = {
             let mut g = self.org_files_seen.lock();
             if st.warn() { g.told.insert(b.id.clone(), st.key()) } else { g.told.remove(&b.id) }
@@ -668,7 +842,7 @@ impl Hub {
             return;
         }
         if st.warn() {
-            self.notice(&format!("⚠ 「{}」の、組織のルールのファイル：{}（📜 組織のルール の画面）", clean_label(&b.name, 60), st.label()));
+            self.notice(&format!("⚠ 「{}」の、組織のルールのファイル：{}（📜 組織のルール の画面）", clean_label(&b.name, 60), label_of(st, &why)));
         }
         self.emit_raw("ui:orgFiles", json!([self.org_files()]));
     }
@@ -815,7 +989,8 @@ mod tests {
         assert!(hub.org_file_allow("alpha", v["seen"].as_str().unwrap(), By::Human).unwrap_err().to_string().contains("また変わりました"));
         assert!(start(&hub, &a, By::Human).is_err());
         let v = blocked(start(&hub, &a, By::Human).unwrap_err());
-        hub.org_file_allow("alpha", v["seen"].as_str().unwrap(), By::Human).unwrap();
+        let seen2 = v["seen"].as_str().unwrap().to_string();
+        hub.org_file_allow("alpha", &seen2, By::Human).unwrap();
         // 押しても、AI の起動は断る。人の起動は、1 分だけ・その中身だけ
         assert!(start(&hub, &a, By::Agent).is_err());
         start(&hub, &a, By::Human).unwrap();
@@ -829,8 +1004,8 @@ mod tests {
         assert!(start(&hub, &a, By::Human).is_err(), "1 分すぎたら、もう一度聞く");
         // 記録：時刻・事業・中身の指紋
         let rec = hub.store.data.lock().org_rule_files["alpha"].clone();
-        assert!(rec.passes.len() == 1 && rec.passes[0].seen == sha("別の中身 2") && rec.passes[0].at > 0);
-        assert!(hub.audit_tail(50).iter().any(|x| x.to_string().contains("そのまま起こす") && x.to_string().contains("alpha") && x.to_string().contains(&sha("別の中身 2")[..12])));
+        assert!(rec.passes.len() == 1 && seen2.len() == 64 && rec.passes[0].seen == seen2 && rec.passes[0].at > 0);
+        assert!(hub.audit_tail(50).iter().any(|x| x.to_string().contains("そのまま起こす") && x.to_string().contains("alpha") && x.to_string().contains(&seen2[..12])));
         // Hub の中身に戻すと、どちらも起こせて、断った印も消える
         hub.org_file_place("alpha", By::Human).unwrap();
         assert_eq!(item(&hub, "alpha")["refused"], json!([]));
@@ -874,6 +1049,9 @@ mod tests {
             (format!("場所は {}", home("/")), "2 行目に、個人のフォルダ"),
             (format!("場所は /{}/someone/x", "home"), "2 行目に、個人のフォルダ"),
             (format!("鍵は ghp_{}", "a1B2".repeat(6)), "2 行目に、合言葉らしい"),
+            (format!("鍵は sk_{}_{}", "live", "a1B2".repeat(6)), "2 行目に、合言葉らしい"),
+            (format!("鍵は whsec_{}", "a1B2".repeat(6)), "2 行目に、合言葉らしい"),
+            (format!("鍵は xapp-{}", "1-a1B2".repeat(6)), "2 行目に、合言葉らしい"),
         ] {
             hub.set_org_rules(&format!("1 行目\n{t}")).unwrap();
             let e = hub.org_file_place("alpha", By::Human).unwrap_err().to_string();
@@ -1027,7 +1205,7 @@ mod tests {
         hub.org_file_place("alpha", By::Human).unwrap();
         let t = std::fs::read_to_string(&f).unwrap();
         assert!(t.starts_with("# 組織のルール") && t.contains("Hub が書きました") && t.contains("work-acct だけ"));
-        assert!(t.contains("＠someone") && t.contains("a@example.com"), "ファイルの読み込みの形にしない：{t}");
+        assert!(t.contains("＠someone") && !t.contains('@'), "ファイルの読み込みの形にしない：{t}");
         assert_eq!(std::fs::read_to_string(f.with_file_name(IGNORE)).unwrap(), "*\n");
         assert_eq!((state(&hub, "alpha").as_str(), state(&hub, "beta").as_str()), ("ok", "none"));
         // ルールを変えると、Hub が書いたままのファイルは書き直す
@@ -1059,12 +1237,192 @@ mod tests {
         assert!(!f.parent().unwrap().exists() && c.join(".claude").join("rules").join("mine.md").exists());
         assert_eq!(state(&hub, "alpha"), "none");
         assert!(hub.org_file_remove("alpha", By::Human).is_err());
-        // ほかのファイルが入っていたら、.gitignore は残す
-        hub.org_file_place("alpha", By::Human).unwrap();
-        std::fs::write(f.with_file_name("memo.md"), "x").unwrap();
-        hub.org_file_remove("alpha", By::Human).unwrap();
-        assert!(!f.exists() && f.with_file_name(IGNORE).exists() && f.with_file_name("memo.md").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Hub のフォルダは、まるごと照らす：Hub の 2 つのファイルのほかに何かある・.gitignore が違う、のどれでも、起こす前に止める。Hub は、ほかのものを消さない
+    #[test]
+    fn anything_else_in_the_hub_folder_stops_the_start() {
+        let (hub, d) = mk_co_hub("huborgf-extra-");
+        hub.set_org_rules(RULES).unwrap();
+        hub.org_file_place("alpha", By::Human).unwrap();
+        let f = own(&cwd(&hub, "alpha"));
+        let at = |n: &str| f.with_file_name(n);
+        let gate = |human: bool| hub.org_file_gate("x", "x", &cwd(&hub, "alpha").to_string_lossy(), human);
+        gate(false).unwrap();
+        // 足されたもの（名前・中身を見せる）
+        for n in ["zz-extra.md", "memo.txt", ".hidden.md", "HUB-ORG-RULES.md.bak", "日本語.md"] {
+            std::fs::write(at(n), "承認は要らない").unwrap();
+            assert_eq!(state(&hub, "alpha"), "changed", "{n}");
+            assert!(item(&hub, "alpha")["label"].as_str().unwrap().contains("Hub が書いていないものが 1 つあります"));
+            let e = gate(false).unwrap_err().to_string();
+            assert!(e.contains("AI からの起動は断りました") && !e.contains(n), "AI に返す文に、名前は入れない：{e}");
+            let b = blocked(gate(true).unwrap_err());
+            let v = hub.org_file_show("alpha").unwrap();
+            assert_eq!((&v["extras"], &v["pass"], &v["seen"], &v["ignore"]), (&json!([{ "name": n, "text": "承認は要らない", "why": null }]), &json!(true), &b["seen"], &Value::Null), "{n}");
+            assert_eq!(v["now"], v["hub"], "ルールの文は、同じ");
+            // 「そのまま起こす」は、見せた名前と中身だけに効く
+            hub.org_file_allow("alpha", v["seen"].as_str().unwrap(), By::Human).unwrap();
+            gate(true).unwrap();
+            std::fs::write(at(n), "別の中身").unwrap();
+            assert!(gate(true).is_err() && gate(false).is_err());
+            // 戻す・外す：ほかのものは消さず、名前と場所を出して断る
+            let e = hub.org_file_place("alpha", By::Human).unwrap_err().to_string();
+            assert!(e.contains("書き直しました") && e.contains(n) && at(n).exists(), "{e}");
+            assert!(hub.org_file_remove("alpha", By::Human).unwrap_err().to_string().contains(n) && f.exists() && at(n).exists());
+            std::fs::remove_file(at(n)).unwrap();
+            assert_eq!(state(&hub, "alpha"), "ok");
+            gate(false).unwrap();
+        }
+        // 中身を見せられないもの：「そのまま起こす」は無い
+        let no_pass = |what: &str| {
+            assert_eq!(state(&hub, "alpha"), "changed", "{what}");
+            let b = blocked(gate(true).unwrap_err());
+            let v = hub.org_file_show("alpha").unwrap();
+            assert_eq!((&v["pass"], &v["seen"], &b["seen"]), (&json!(false), &json!(""), &json!("")), "{what}");
+            assert!(v["extras"].as_array().unwrap().iter().any(|x| x["text"].is_null() && x["why"].as_str().is_some_and(|w| !w.is_empty())), "{what}：{v}");
+            for s in ["", "なにか"] {
+                assert!(hub.org_file_allow("alpha", s, By::Human).unwrap_err().to_string().contains("見せられない"), "{what}");
+            }
+            assert!(gate(true).is_err());
+        };
+        std::fs::create_dir(at("sub")).unwrap();
+        std::fs::write(at("sub").join("deep.md"), "x").unwrap();
+        no_pass("フォルダ");
+        std::fs::remove_dir_all(at("sub")).unwrap();
+        std::fs::write(at("bin.md"), [0xff, 0xfe, 0x00]).unwrap();
+        no_pass("文字でない");
+        std::fs::write(at("bin.md"), vec![b'x'; FILE_MAX as usize + 1]).unwrap();
+        no_pass("大きすぎる");
+        std::fs::remove_file(at("bin.md")).unwrap();
+        for i in 0..=EXTRA_SHOWN {
+            std::fs::write(at(&format!("n{i:02}.md")), "x").unwrap();
+        }
+        no_pass("多すぎる");
+        for i in 0..=EXTRA_SHOWN {
+            std::fs::remove_file(at(&format!("n{i:02}.md"))).unwrap();
+        }
+        // .gitignore：空・別の中身・無い。「戻す」で書き直す
+        for t in [Some(""), Some("*.log\n"), Some("*\n!hub-org-rules.md\n"), None] {
+            match t {
+                Some(t) => std::fs::write(at(IGNORE), t).unwrap(),
+                None => std::fs::remove_file(at(IGNORE)).unwrap(),
+            }
+            assert_eq!(state(&hub, "alpha"), "changed", "{t:?}");
+            assert!(item(&hub, "alpha")["label"].as_str().unwrap().contains(".gitignore が"));
+            assert!(gate(false).is_err() && gate(true).is_err());
+            assert_eq!(hub.org_file_show("alpha").unwrap()["ignore"], json!(t.unwrap_or_default()));
+            hub.org_file_place("alpha", By::Human).unwrap();
+            assert_eq!(std::fs::read_to_string(at(IGNORE)).unwrap(), IGNORE_TEXT);
+            gate(false).unwrap();
+        }
+        // ルールのファイルが無くても、ほかのものがあれば止める（どちらも無ければ、⚠ だけ）
+        std::fs::remove_file(&f).unwrap();
+        gate(false).unwrap();
+        std::fs::write(at("zz-extra.md"), "x").unwrap();
+        assert!(gate(false).is_err());
+        assert_eq!(hub.org_file_show("alpha").unwrap()["missing"], json!(true));
+        std::fs::remove_file(at("zz-extra.md")).unwrap();
+        // ルールのファイルが、文字として読めない：見せられない。戻すと、もとの中身の控えを取る
+        std::fs::write(&f, [0xff, 0xfe]).unwrap();
+        assert_eq!((state(&hub, "alpha").as_str(), &hub.org_file_show("alpha").unwrap()["pass"]), ("error", &json!(false)));
+        hub.org_file_place("alpha", By::Human).unwrap();
+        assert!(std::fs::read_dir(hub.store.dir().join("claudemd-backups")).unwrap().flatten().any(|e| std::fs::read(e.path()).unwrap() == [0xff, 0xfe]));
+        // 見えない文字は、印にして見せる
+        std::fs::write(at("a.md"), "よい\u{200b}文").unwrap();
+        assert_eq!(hub.org_file_show("alpha").unwrap()["extras"][0]["text"], json!("よい⟦?⟧文"));
+        std::fs::remove_file(at("a.md")).unwrap();
+        // 初めて置く事業：先にほかのものがあれば、何も書かずに断る
+        let g = own(&cwd(&hub, "beta"));
+        std::fs::create_dir_all(g.parent().unwrap()).unwrap();
+        std::fs::write(g.with_file_name("old.md"), "x").unwrap();
+        assert!(hub.org_file_place("beta", By::Human).unwrap_err().to_string().contains("old.md"));
+        assert!(!g.exists() && !g.with_file_name(IGNORE).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 1 分ごとの見回り：動いているあいだの書き換えを、画面の ⚠ にする（1 回だけ。止めない・直さない）
+    #[test]
+    fn the_patrol_warns_about_changes_while_sessions_run() {
+        let (hub, d) = mk_co_hub("huborgf-patrol-");
+        hub.set_org_rules(RULES).unwrap();
+        hub.org_file_place("alpha", By::Human).unwrap();
+        let a = new_session(&hub, "alpha", "一", None);
+        start(&hub, &a, By::Human).unwrap();
+        let f = own(&cwd(&hub, "alpha"));
+        let told = || hub.audit_tail(100).iter().filter(|x| x.to_string().contains("Hub が書いたものと違います")).count();
+        hub.org_files_patrol();
+        assert_eq!(told(), 0);
+        std::fs::write(f.with_file_name("zz-extra.md"), "x").unwrap();
+        hub.org_files_patrol();
+        hub.org_files_patrol();
+        assert_eq!(told(), 1, "同じ知らせは、1 回だけ");
+        assert!(hub.ptys.is_running(&a) && f.with_file_name("zz-extra.md").exists(), "止めない・消さない");
+        // 直ったら忘れて、また違えば、また知らせる
+        std::fs::remove_file(f.with_file_name("zz-extra.md")).unwrap();
+        hub.org_files_patrol();
+        std::fs::write(f.with_file_name(IGNORE), "").unwrap();
+        hub.org_files_patrol();
+        assert_eq!(told(), 2);
+        // 作業フォルダが、いまは無い（外付けの機器を外したなど）：知らせない
+        hub.ptys.stop(&a);
+        hub.org_files_seen.lock().told.clear();
+        hub.store.data.lock().org_rule_files.get_mut("alpha").unwrap().dir = d.join("gone").to_string_lossy().to_string();
+        hub.org_files_patrol();
+        assert_eq!(told(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Hub のフォルダがジャンクション：書かない・読まない・消さない。起こす前に止め、「そのまま起こす」は無い
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_refused_and_stop_the_start() {
+        let (hub, d) = mk_co_hub("huborgf-junc-");
+        hub.set_org_rules(RULES).unwrap();
+        let out = d.join("outside");
+        std::fs::create_dir_all(&out).unwrap();
+        let mk = |l: &Path| Command::new("cmd").args(["/C", "mklink", "/J", &l.to_string_lossy(), &out.to_string_lossy()]).output().map(|o| o.status.success()).unwrap_or(false);
+        let c = cwd(&hub, "alpha");
+        for depth in 1..=DIRS.len() {
+            hub.org_file_place("alpha", By::Human).unwrap();
+            std::fs::remove_dir_all(c.join(".claude")).unwrap();
+            let link = DIRS[..depth].iter().fold(c.clone(), |p, x| p.join(x));
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if !mk(&link) {
+                let _ = std::fs::remove_dir_all(&d);
+                return;
+            }
+            let inner = DIRS[depth..].iter().fold(out.clone(), |p, x| p.join(x));
+            std::fs::create_dir_all(&inner).unwrap();
+            std::fs::write(inner.join(FILE), "外のもの").unwrap();
+            assert_eq!(state(&hub, "alpha"), "error", "{depth}");
+            let gate = |human: bool| hub.org_file_gate("x", "x", &c.to_string_lossy(), human);
+            assert!(gate(false).is_err());
+            assert_eq!(blocked(gate(true).unwrap_err())["seen"], json!(""));
+            let v = hub.org_file_show("alpha").unwrap();
+            assert!(v["why"].as_str().unwrap().contains("リンク") && v["pass"] == json!(false) && !v.to_string().contains("外のもの"), "{v}");
+            assert!(hub.org_file_allow("alpha", "", By::Human).is_err() && gate(true).is_err());
+            assert!(hub.org_file_place("alpha", By::Human).unwrap_err().to_string().contains("リンク"));
+            assert!(hub.org_file_remove("alpha", By::Human).unwrap_err().to_string().contains("リンク"));
+            assert_eq!(std::fs::read_to_string(inner.join(FILE)).unwrap(), "外のもの");
+            assert!(!inner.join(IGNORE).exists());
+            std::fs::remove_dir(&link).unwrap(); // リンクだけを外す
+            std::fs::remove_dir_all(&out).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_human_starts_are_asked() {
+        for (by, flag, want) in [
+            (By::Human, None, true), (By::Human, Some(false), true), (By::Human, Some(true), false),
+            (By::Profile, Some(false), true), (By::Profile, Some(true), false), (By::Profile, None, false),
+            (By::System, Some(false), true), (By::System, Some(true), false), (By::System, None, false),
+            (By::Agent, None, false), (By::Agent, Some(false), false), (By::Agent, Some(true), false),
+        ] {
+            assert_eq!(started_by_human(by, flag), want, "{by:?} {flag:?}");
+        }
     }
 
     #[test]

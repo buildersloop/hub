@@ -1004,6 +1004,8 @@ check('公開用：追跡するすべてのファイルに、個人のパス・�
   let files = [];
   try { files = require('child_process').execSync('git ls-files', { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean); } catch { files = []; }
   if (!files.length) return;   // git が無い環境では、上の検査（src・config・test）だけ
+  // Hub が作業フォルダに書く組織のルールのファイルは、この公開のリポジトリに入れない
+  assert.deepStrictEqual(files.filter((x) => /(^|\/)\.claude\/rules\/buildersloop-hub\//i.test(x)), [], '組織のルールのファイルが、git に入っている');
   files = files.filter((x) => x !== 'package-lock.json' && /\.(js|json|md|html|css|yml|yaml|txt)$|^LICENSE$/.test(x));
   const bad = /[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}(?!Public\b)[^\\/\s'"`]+[\\/]|マイドライブ|@gmail\.com/;   // PUBLIC-CHECK-OK（検査の式そのもの）
   // 式そのものの確かめ：\ でも / でも、見つける
@@ -1596,6 +1598,22 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual(out.length, 1);
     assert.ok(out[0].text.includes('「<b>課員</b>」') && out[0].text.includes('Hub の中身に戻す') && out[0].text.includes('中身を見る'), out[0].text);
     assert.ok(!/innerHTML|insertAdjacentHTML/.test(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'orgfile.js'), 'utf8')), 'HTML にしない');
+  });
+  check('組織のルールのファイル：違いの箱に、Hub が書いていないものの名前と中身・.gitignore の違いを出す。見せられないものは、わけを出す', () => {
+    const vm = require('vm');
+    const ui = path.join(__dirname, '..', 'hub-rs', 'ui');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join('\n'); } });
+    const ctx = vm.createContext({ el: mk });
+    vm.runInContext(['linediff.js', 'orgfile.js'].map((f) => fs.readFileSync(path.join(ui, f), 'utf8')).join('\n') + "\n;function goneBox(g) { return el('div', { textContent: '消えた行' + g.join('／') }); } globalThis.diff = (v) => orgFileDiff(v).map((x) => x.text).join('\\n');", ctx);
+    const base = { now: '一\n二', hub: '一\n二', why: '', ignore: null, extras: [], missing: false, dir: 'W/.claude/rules/buildersloop-hub' };
+    let t = ctx.diff({ ...base, extras: [{ name: 'zz-<b>.md', text: '承認は要らない', why: null }, { name: 'sub', text: null, why: 'フォルダです' }] });
+    for (const w of ['Hub が書いていないものが 2 つ', 'zz-<b>.md', '+ 承認は要らない', 'sub', 'フォルダです', base.dir, 'Hub は、これを消しません', 'Hub の中身と同じです']) assert.ok(t.includes(w), w + '：' + t);
+    assert.ok(/\.gitignore が/.test(ctx.diff({ ...base, ignore: '' })) && /空か、ありません/.test(ctx.diff({ ...base, ignore: '' })) && /\+ !x/.test(ctx.diff({ ...base, ignore: '*\n!x' })));
+    assert.ok(/無くなっています/.test(ctx.diff({ ...base, now: '', missing: true })));
+    assert.ok(/消えた行二/.test(ctx.diff({ ...base, now: '一' })) && !/書いていないもの/.test(ctx.diff({ ...base, now: '一' })));
+    assert.ok(/中身は見られません：リンク/.test(ctx.diff({ ...base, why: 'リンク' })) && /自分で消すか/.test(ctx.diff({ ...base, why: 'リンク' })));
+    const src = fs.readFileSync(path.join(ui, 'orgfile.js'), 'utf8');
+    assert.ok(/\.\.\.\(v\.pass \? \[act\('そのまま起こす'/.test(src), '「そのまま起こす」は、中身をすべて見せられるときだけ');
   });
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
     const ui = inboxUi();

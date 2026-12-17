@@ -350,3 +350,5 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 #orgfiles h4 { margin:16px 0 6px; color:var(--acc); }
 .orgalert { margin:0 0 8px; font-size:12px; } .orgalert .corow { margin-top:6px; }
 .ibgone .ibdiffpre { max-height:24vh; overflow:auto; margin:6px 0 0; }
+.orgextra .ibdiffpre { max-height:22vh; overflow:auto; margin:4px 0 0; } .orgname { margin-top:8px; font-family:Consolas,monospace; word-break:break-all; }
+#orgask .orgdiffs { max-height:60vh; overflow:auto; }
