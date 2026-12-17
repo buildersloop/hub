@@ -1546,8 +1546,8 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
   const inboxUi = () => {
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
-    const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, coBadge, chatSwitch, chatAsk });', ctx);
+    const ctx = vm.createContext({ el: mk, UNV_WHY: '記録の無い [x]', ODD_WHY: '節と印が合わない', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
@@ -1566,6 +1566,10 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual(ui.apCell({ pendingItems: [{}, {}], unverifiedItems: [x({ shelf: 'decide' }), x({ shelf: 'done' }), x({ shelf: 'done', looked: 5 })] }), '2 ⚠2', '棚に関わらず数え、「見た」を押したものは数えない');
     assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [x({})] }), '⚠1');
     assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [] }), '');
+    // 節と印が合わない行（承認待ちの節の外の [ ]）も数える。承認待ちの [ ]・記録のある [x] は数えない
+    assert.deepStrictEqual([['done', false], ['approved', false], ['other', false], ['pending', true], ['pending', false]].map(([section, checked]) => ui.apUnrec({ section, checked })), [true, true, true, true, false]);
+    assert.strictEqual(ui.apUnrec({ section: 'done', checked: true, approvedInHub: true }), false);
+    assert.strictEqual(ui.apCell({ pendingItems: [{}], unverifiedItems: [{ checked: false, section: 'done' }, { checked: false, section: 'done', looked: 5 }] }), '1 ⚠1');
     // 左の事業の一覧の印にも、数を出す
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
     const side = new Function('S', 'el', 'openCompany', `${/\nfunction bizCompanyBadge\(b\) \{[\s\S]*?\n\}\n/.exec(src)[0]}; return bizCompanyBadge;`)({ company: { by: { a: { pending: 2, unverified: 1, plans: 0 }, b: { pending: 0, unverified: 0, plans: 0 } } } }, (t, p) => p, () => {});
@@ -1582,6 +1586,10 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.ok(by.press.head.includes('1 件') && !by.press.head.includes('⚠'), by.press.head);
     assert.ok(by.decide.head.includes('決める1 件') && by.decide.head.includes('⚠ 見ておくもの 2 件'), by.decide.head);
     assert.ok(by.done.head.includes('4 件') && !by.done.head.includes('⚠'), by.done.head);
+    // ⚠ の説明は、出ている行の種類だけ
+    const why = (...x) => ui.apShelves(x.map((o) => r('decide', true, o)), 0, true)[0].text;
+    const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
+    assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
   });
   await checkAsync('会話での承認：端末の打鍵に、貼り付け・IME の確定・修飾キーつきの Enter の印を付ける', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
