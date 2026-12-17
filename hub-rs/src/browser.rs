@@ -83,15 +83,6 @@ pub fn pick_tab(tabs: &[TabInfo], business: &str, want: Option<&str>) -> Result<
         .ok_or_else(|| anyhow!("この事業のタブが開いていません（browser_open で開く）"))
 }
 
-/// ポップアップの窓の題：「ログイン － ホスト名」（名乗りの部分 user@ は除き、国際化ドメインは xn-- の形で出す）
-fn popup_title(url: &str) -> String {
-    match url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| (h.chars().take(80).collect::<String>(), u.port()))) {
-        Some((h, Some(p))) => format!("ログイン － {h}:{p}"),
-        Some((h, None)) => format!("ログイン － {h}"),
-        None => "ログイン".into(),
-    }
-}
-
 thread_local! {
     /// 画面の糸だけが触る：タブの webview と、プロファイルの文脈
     static TABS: RefCell<Vec<Tab>> = const { RefCell::new(Vec::new()) };
@@ -111,7 +102,7 @@ mod popup_window {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, SetWindowTextW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsWindow, PostMessageW, RegisterClassW, CW_USEDEFAULT, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW,
         WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
 
@@ -161,7 +152,7 @@ mod popup_window {
         ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
     }
     /// 窓を作る（owner：Hub の窓。visible：試験のときは出さない）
-    pub fn create(owner: isize, w: i32, h: i32, visible: bool, title: &str) -> Option<HWND> {
+    pub fn create(owner: isize, w: i32, h: i32, visible: bool) -> Option<HWND> {
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
             let class = wide(CLASS);
@@ -179,19 +170,13 @@ mod popup_window {
             };
             RegisterClassW(&wc); // 2 回目からは失敗するが、登録済みなのでよい
             let style = WS_OVERLAPPEDWINDOW | if visible { WS_VISIBLE } else { 0 };
-            let title = wide(title);
+            let title = wide("ログイン");
             let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, w, h, owner as HWND, std::ptr::null_mut(), hinst, std::ptr::null());
             if hwnd.is_null() {
                 None
             } else {
                 Some(hwnd)
             }
-        }
-    }
-    pub fn set_title(hwnd: isize, title: &str) {
-        let t = wide(title);
-        unsafe {
-            SetWindowTextW(hwnd as HWND, t.as_ptr());
         }
     }
     pub fn is_alive(hwnd: HWND) -> bool {
@@ -262,7 +247,7 @@ fn deny_download(emit: &Emit, url: &str) -> bool {
 
 /// ポップアップの webview を作る（タブと同じ守りを付ける）。作れなければ None（そのときは、開かない）
 #[cfg(windows)]
-fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment, profile: String, business: String, url: &str, features: &wry::NewWindowFeatures) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
+fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment, profile: String, business: String, features: &wry::NewWindowFeatures) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2> {
     use wry::WebViewBuilderExtWindows;
     struct BuildingGuard;
     impl BuildingGuard {
@@ -285,22 +270,14 @@ fn create_popup(me: Arc<Browser>, owner: isize, env: webview2_com::Microsoft::We
     let emit = me.emit.clone();
     let emit_w = me.emit.clone();
     let visible = std::env::var("BL_HUB_TEST").as_deref() != Ok("1");
-    let hwnd = popup_window::create(owner, w, h, visible, &popup_title(url))?;
-    let title_key = hwnd as isize;
+    let hwnd = popup_window::create(owner, w, h, visible)?;
     let (cw, ch) = popup_window::client_size(hwnd);
     let built = WebViewBuilder::new()
         .with_environment(env)
         .with_profile_name(profile)
         .with_bounds(Rect { position: dpi::PhysicalPosition::new(0, 0).into(), size: dpi::PhysicalSize::new(cw, ch).into() })
-        // タブと同じ守り：移動は http／https だけ・権限の要求は断る・ダウンロードは断る・さらに開く窓はタブにする（窓は開かない）。
-        // 窓の題には、いまのサイトのホスト名を出す（どのサイトの窓かを、人が見分けられるように）
-        .with_navigation_handler(move |u| {
-            let ok = is_allowed_url(&u) || u == "about:blank";
-            if ok {
-                popup_window::set_title(title_key, &popup_title(&u));
-            }
-            ok
-        })
+        // タブと同じ守り：移動は http／https だけ・権限の要求は断る・ダウンロードは断る・さらに開く窓はタブにする（窓は開かない）
+        .with_navigation_handler(|u| is_allowed_url(&u) || u == "about:blank")
         .with_permission_handler(|_kind| PermissionResponse::Deny)
         .with_download_started_handler(move |u, _p| deny_download(&emit, &u))
         .with_new_window_req_handler(move |u, _f| {
@@ -567,7 +544,7 @@ impl Browser {
                         if popup && ok {
                             // ログインのポップアップ：Hub が作る子ウィンドウ（同じ環境・同じプロファイル・タブと同じ守り）
                             let prof: String = format!("biz-{b}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-                            return match create_popup(m3.clone(), hwnd, features.opener.environment.clone(), prof, b, &u, &features) {
+                            return match create_popup(m3.clone(), hwnd, features.opener.environment.clone(), prof, b, &features) {
                                 Some(webview) => NewWindowResponse::Create { webview },
                                 None => NewWindowResponse::Deny,
                             };
@@ -870,19 +847,5 @@ mod tests {
         assert!(tab_room(MAX_TABS - 1).is_ok());
         assert!(tab_room(MAX_TABS).is_err());
         assert!(tab_room(MAX_TABS + 5).is_err());
-    }
-
-    #[test]
-    fn popup_titles() {
-        assert_eq!(popup_title("https://accounts.example.com/o/oauth2?x=1"), "ログイン － accounts.example.com");
-        // 名乗りの部分（user@）は出さず、本当の行き先を出す
-        assert_eq!(popup_title("https://accounts.example.com@evil.example/"), "ログイン － evil.example");
-        assert_eq!(popup_title("http://127.0.0.1:18123/auth"), "ログイン － 127.0.0.1:18123");
-        // 国際化ドメインは xn-- の形（見た目の似た文字で、別のサイトに見せかけられないように）
-        let idn = popup_title("https://例え.jp/");
-        assert!(idn.starts_with("ログイン － xn--") && idn.ends_with(".jp"), "{idn}");
-        assert_eq!(popup_title("about:blank"), "ログイン");
-        assert_eq!(popup_title(""), "ログイン");
-        assert!(popup_title(&format!("https://{}.example/", "a".repeat(200))).chars().count() < 100);
     }
 }

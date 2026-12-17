@@ -203,16 +203,17 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
 
   // ---- ブラウザ（Rust 版：使えるのは、Hub が確かめた呼び出し元の事業のタブだけ。共通の合言葉からは使えない）
   // 疑似の claude が受け取ったセッションごとの合言葉で、その事業の AI として呼ぶ。合言葉の無い版（V8）は、共通の合言葉のまま
+  const hubMajor = parseInt((client.getServerVersion() || {}).version || '', 10);
   const agentClient = async (business, name) => {
     const s = JSON.parse(txt(await call('session_create', { business, name })));
     const f = path.join(fakeBin, `tok-${s.id}.txt`);
     for (let i = 0; i < 60 && !fs.existsSync(f); i++) await sleep(250);
-    if (!fs.existsSync(f)) return { id: s.id, call: null };
+    if (!fs.existsSync(f)) return { id: s.id, call: null, why: '15 秒待っても、合言葉のファイルが現れない' };
     const tok = fs.readFileSync(f, 'utf8').trim();
     if (tok === token) {   // V8：共通の合言葉が渡る（呼び出し元を確かめられない版）。共通の合言葉のまま試す
       await call('session_stop', { id: s.id });
       await call('session_archive', { id: s.id });
-      return { id: s.id, call: null };
+      return { id: s.id, call: null, why: '共通の合言葉が渡っている' };
     }
     const c = new Client({ name: 'e2e-' + business, version: '1.0.0' });
     await c.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${tok}` } } }));
@@ -220,6 +221,8 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
   };
   const agB = await agentClient('beta', 'e2e ブラウザの AI（B）');
   const scoped = !!agB.call;
+  // Rust 版（版は 9 以上を名乗る）で合言葉が来ないのは、飛ばさずに失敗にする。飛ばしてよいのは V8（サーバーの版は 0.1.0 と名乗る）だけ
+  if (hubMajor >= 9) check('Hub が起動したセッションに、セッションごとの合言葉が渡る', scoped, agB.why || '');
   const bcall = scoped ? agB.call : call;
   if (scoped) {
     let cr = await call('browser_open', { url: 'http://127.0.0.1:18123/', business: 'beta' });
