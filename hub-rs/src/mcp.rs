@@ -955,6 +955,8 @@ mod tests {
             "company_acknowledge_goals",
             "company_decide",
             "company_acknowledge",
+            "company_mark_looked",
+            "company:looked",
             "company_add_task",
             "company_set_stop",
             "company_set_global_stop",
@@ -1022,7 +1024,7 @@ mod tests {
         assert_eq!(v10m, vec!["daily_report", "meeting_list", "meeting_record", "org_metrics", "org_proposals", "org_propose", "org_reports"]);
         for t in TOOLS.iter() {
             let n = t["name"].as_str().unwrap();
-            for bad in ["apply", "reject", "approve", "acknowledge", "revoke", "decide", "ledger"] {
+            for bad in ["apply", "reject", "approve", "acknowledge", "revoke", "decide", "ledger", "looked", "seen"] {
                 assert!(!n.contains(bad), "反映・却下・承認・記録・取り消しの道具を足さない：{n}");
             }
         }
@@ -1035,7 +1037,7 @@ mod tests {
         let mut it_props: Vec<&String> = it.as_object().unwrap().keys().collect();
         it_props.sort();
         assert_eq!(it_props, vec!["named", "no", "pick", "shelf", "summary", "to"]);
-        assert_eq!(it["shelf"]["enum"], json!(["press", "decide", "later", "done"]));
+        assert_eq!(it["shelf"]["enum"], json!(["press", "decide"]));
         assert_eq!(it["named"]["enum"], json!([true]), "名指しの印は、足せるだけ");
         let op = TOOLS.iter().find(|t| t["name"] == json!("org_propose")).unwrap();
         let mut op_props: Vec<&String> = op["inputSchema"]["properties"].as_object().unwrap().keys().collect();

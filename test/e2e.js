@@ -441,7 +441,7 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     const r1 = await rowsOf();
     const nos = r1.map((x) => x.no);
     check('決裁箱：承認の行に、Hub が番号（決-数字）を付ける', r1.length === 3 && nos.every((n) => /^決-[0-9]+$/.test(n)) && new Set(nos).size === 3, nos.join(' '));
-    check('決裁箱：お金の行に名指しの印が付き、社長が付けていない行は「決める」、実行済みの行は「済んだ」', r1[0].named.length === 0 && r1[1].named.includes('お金') && r1.map((x) => x.shelf).join(',') === 'decide,decide,done', JSON.stringify(r1.map((x) => [x.shelf, x.named])));
+    check('決裁箱：お金の行に名指しの印が付き、社長が付けていない行と、承認の記録の無い [x] は「決める」', r1[0].named.length === 0 && r1[1].named.includes('お金') && r1.map((x) => x.shelf).join(',') === 'decide,decide,decide', JSON.stringify(r1.map((x) => [x.shelf, x.named])));
     let nr = await call('inbox_note', { items: [{ no: nos[0], shelf: 'press', summary: 'e2e' }] });
     check('決裁箱：名乗り・未確認の inbox_note は断られる', nr.isError === true && /名乗り・未確認/.test(txt(nr)), txt(nr));
     nr = await call('inbox_note', { from: ORG.pres, items: [{ no: nos[0], shelf: 'done' }] });
@@ -452,7 +452,7 @@ fs.writeFileSync(path.join(ud, 'hub.json'), JSON.stringify({
     if (agN.call) { await agN.client.close(); await call('session_stop', { id: agN.id }); await call('session_archive', { id: agN.id }); }
     const r2 = await rowsOf();
     check('決裁箱：読み直しても番号は同じで、印・承認の記録・ファイルは変わらない', JSON.stringify(r2) === JSON.stringify(r1) && r2.every((x) => x.approvedInHub === false) && fs.readFileSync(ap, 'utf8') === apText, JSON.stringify(r2).slice(0, 200));
-    check('決裁箱：承認・却下・記録・取り消しの道具は無い', !tools.some((n) => /approve|reject|acknowledge|revoke|decide|apply|ledger/.test(n)), tools.join(',').slice(0, 120));
+    check('決裁箱：承認・却下・記録・取り消しの道具は無い', !tools.some((n) => /approve|reject|acknowledge|revoke|decide|apply|ledger|looked|seen/.test(n)), tools.join(',').slice(0, 120));
     fs.rmSync(path.join(WORK, 'company'), { recursive: true, force: true });
   } else {
     console.log('SKIP 決裁箱の番号と印（道具が無い版）');

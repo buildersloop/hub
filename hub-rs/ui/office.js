@@ -1898,7 +1898,7 @@
       el('div', { className: 'off-biz-list' }, ...(bizRows.length ? bizRows : [el('div', { className: 'off-empty', textContent: '事業なし' })])));
 
     // 経営の決裁（承認待ち・計画・記録の無い [x]）。承認は、人が「🏛 経営」の画面で行う（オフィスからは開くだけ）
-    const coTotal = cd.pending + cd.plans + cd.unverified;
+    const coTotal = cd.pending + cd.plans;   // ⚠（承認の記録の無い [x]）は、決めるものと分けて出す
     const coLines = [];
     if (cd.globalStop) coLines.push(el('div', { className: 'off-empty', style: 'color:#e0674d', textContent: '⏸ 全体の停止中' }));
     if (cd.pending) coLines.push(el('div', { className: 'off-empty', style: 'color:#e7d6a0', textContent: `承認待ち ${cd.pending} 件` }));
@@ -2648,8 +2648,8 @@
       let roomTitle = r.title;
       if (r.kind === 'exec') {
         const cd = companyDecisions();
-        const n = cd.pending + cd.plans + cd.unverified;
-        if (n) roomTitle = `${r.title}（決裁 ${n}）`;
+        const n = [...(cd.pending + cd.plans ? [`決裁 ${cd.pending + cd.plans}`] : []), ...(cd.unverified ? [`⚠${cd.unverified}`] : [])];
+        if (n.length) roomTitle = `${r.title}（${n.join('・')}）`;
       } else if (r.kind === 'meeting' && orgSum && orgSum.meeting) {
         roomTitle = `${r.title}（経営会議 #${orgSum.meeting.no} 中）`;
       }

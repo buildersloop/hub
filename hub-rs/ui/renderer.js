@@ -1101,18 +1101,12 @@ async function refreshCompanyBadge() {
   if (!r.ok) return;
   const changed = JSON.stringify(S.company) !== JSON.stringify(r.value);
   S.company = r.value;
-  const v = r.value, u = v.unverified;
-  // 決裁箱の種類ごと（短い名前・くわしい名前・数）。0 件の種類は出さない
-  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['会議', '会議の「持ち主が決めること」', v.asks]]
-    .filter((x) => Number(x[2]) > 0);
-  const total = kinds.reduce((n, x) => n + Number(x[2]), 0);
-  const parts = [...(v.globalStop ? ['⏸ 全体停止中'] : []), ...kinds.map((x) => `${x[0]} ${x[2]}`), ...(u ? ['⚠記録なし ' + u] : [])];
+  const t = coBadge(r.value);
   const b = $('#btnCompany');
-  b.textContent = '🏛 経営' + (total ? ` 📥${total}` : '') + (parts.length ? `（${parts.join('・')}）` : '');
-  b.title = '経営：組織・台帳・経営会議・事業・設定と、決裁箱（あなたが決めること）'
-    + (kinds.length ? `\n決裁箱 ${total} 件：${kinds.map((x) => `${x[1]} ${x[2]}`).join('・')}` : '\n決裁箱：いまは、ありません')
-    + (u ? `\n⚠ 画面の承認の記録が無い [x]：${u} 件（済んだもの・あとでのものは数えません）` : '') + (v.globalStop ? '\n⏸ 全体を停止しています' : '');
-  b.classList.toggle('attn', parts.length > 0);
+  b.textContent = t.text;
+  b.title = t.title;
+  b.classList.toggle('attn', t.attn);
+  b.classList.toggle('warnmark', t.warn);
   if (changed && $('#modal').classList.contains('hidden')) renderSide();
 }
 // 左の一覧の事業の行に出す、経営の印（計画・承認待ち・記録の無い [x]・停止）
@@ -1147,12 +1141,14 @@ function approvalRow(bid, bname, x, showBiz) {
 }
 const UNV_WHY = '[x] になっていますが、使える承認の記録がありません（手で [x] にした・以前からある・承認なしで実行済みにした・同じ承認を 2 回以上使った・使わないまま期限（14 日）が過ぎた・AI が書き換えた、のどれかです）。社長は、記録の無いものを実行しません。';
 function unverifiedRow(bid, bname, x, showBiz) {
-  return el('div', { className: 'coitem warn' },
+  return el('div', { className: 'coitem' + (x.looked ? '' : ' unrec') },
     el('div', { className: 'cotext' }, ...apText(x, bname, showBiz),
-      el('div', { className: 'codim', textContent: '⚠ [x] ですが、あなたの承認の記録がありません', title: UNV_WHY }),
+      x.looked ? el('div', { className: 'codim', textContent: `見ました（${fmtAt(x.looked)}）。承認の記録はありません`, title: UNV_WHY })
+        : el('div', { className: 'costop', textContent: '⚠ [x] ですが、あなたの承認の記録がありません', title: UNV_WHY }),
       x.invisible ? el('div', { className: 'costop', textContent: `⚠ 見えない文字があります（${INV_MARK} の所）。見た目と中身が違うおそれがあります。` }) : ''),
     el('div', { className: 'coacts' },
-      el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。${x.section === 'done' ? '（実行済みの記録が付くだけで、もう一度実行はされません）' : '社長は、これを実行してよくなります。'}\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } })));
+      el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。${x.section === 'done' ? '（実行済みの記録が付くだけで、もう一度実行はされません）' : '社長は、これを実行してよくなります。'}\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } }),
+      x.looked ? '' : el('button', { textContent: '見た', title: '⚠ の数から外すだけです。承認ではありません', onclick: () => { if (confirm(`次の行を「見た」にします。⚠ の数から外れます。承認ではありません（承認の記録は付かず、社長は、これを実行してよくはなりません）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:looked', [bid, x.key, x.place || ''], '「見た」にしました（承認ではありません）'); } })));
 }
 const runText = (who) => (who ? `${who.name}（${who.status === 'running' ? '動作中' : '停止中'}）` : '');
 function leadBtn(b) {
@@ -1331,7 +1327,7 @@ async function coBizTab(live) {
     ...(b.error ? [el('td', { colSpan: 6, className: 'cowarn', textContent: '読めません：' + b.error })]
       : !b.installed ? [el('td', { colSpan: 6, className: 'codim', textContent: 'まだ仕組みがありません（company/ なし）' })]
         : [el('td', { textContent: b.counts.doing }), el('td', { textContent: b.counts.todo }), el('td', { className: b.counts.blocked ? 'cowarn' : '', textContent: b.counts.blocked || '' }),
-          el('td', { className: b.pendingItems.length || b.unverifiedItems.some(apNeeds) ? 'coattn' : '', textContent: (b.pendingItems.length || '') + (b.unverifiedItems.some(apNeeds) ? ` ⚠${b.unverifiedItems.filter(apNeeds).length}` : '') }),
+          el('td', { className: apCell(b) ? 'coattn' : '', textContent: apCell(b), title: b.unverifiedItems.some(apWarn) ? '⚠：[x] になっているのに、画面の承認の記録が無い行（見ておくもの）' : '' }),
           el('td', { textContent: b.latestReport ? b.latestReport.replace(/\.md$/, '') : '—' }),
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
@@ -1823,8 +1819,8 @@ async function coBiz(id) {
   const pend = c.approvals.filter((x) => x.section === 'pending' && !x.checked);
   const unv = c.approvals.filter((x) => x.checked && !x.approvedInHub);
   const ok = c.approvals.filter((x) => x.checked && x.approvedInHub);
-  const unvOpen = unv.filter(apNeeds);   // 記録の無い [x] のうち、あなたの前に出す棚のもの
-  out.push(coSection(`承認待ち（${pend.length}）${unvOpen.length ? `・⚠ 記録なし ${unvOpen.length}` : ''}`, true,
+  const warn = unv.filter(apWarn).length;   // 記録の無い [x] のうち、まだ「見た」を押していないもの
+  out.push(coSection(`承認待ち（${pend.length}）${warn ? `　⚠ 見ておくもの ${warn} 件` : ''}`, true,
     ...(pend.length ? [] : [el('div', { className: 'codim', textContent: '承認待ちは、ありません。' })]),
     ...apShelves([...pend.map((x) => ({ b: c, x })), ...unv.map((x) => ({ b: c, x, unv: true }))], c.doneCount, false),
     ...(ok.length ? [el('div', { className: 'cosub', textContent: '画面で承認したもの（新しい 10 件）' })] : []),

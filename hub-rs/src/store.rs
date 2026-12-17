@@ -173,7 +173,7 @@ pub struct DecisionRow {
     pub at: i64,
     #[serde(default, deserialize_with = "lenient_ms")]
     pub seen: i64,
-    /// 社長が付けた棚（press・decide・later・done）・要約・推し・どこへ
+    /// 社長が付けた棚（press・decide）・要約・推し・どこへ
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub shelf: String,
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
@@ -189,6 +189,11 @@ pub struct DecisionRow {
     pub note_by: String,
     #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
     pub note_at: i64,
+    /// 持ち主が、画面で「見た」を押した時刻と、そのとき行があった節（承認ではない。人の画面だけが書く）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub looked_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub looked_in: String,
 }
 /// 番号の無いもの・番号が重なるもの・同じ行を指すものは、捨てる（先にあるほうを残す）
 fn lenient_decision_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<DecisionRow>, D::Error> {

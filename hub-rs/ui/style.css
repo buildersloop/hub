@@ -125,7 +125,7 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 
 /* 経営（全体・戦略部門・秘書と、事業ごとの管理） */
 .card.cowide { width:1000px; }
-#top button.attn { border-color:#dcdcaa; color:#dcdcaa; }
+#top button.attn { border-color:#dcdcaa; color:#dcdcaa; } #top button.warnmark { border-color:#f0a0a0; color:#f0a0a0; }
 .bizco { font-size:11px; color:#dcdcaa; cursor:pointer; }
 .cochips { display:flex; flex-wrap:wrap; gap:4px; margin:0 0 10px; }
 .cochip.on { background:var(--acc); color:#10231f; border-color:var(--acc); }
@@ -303,7 +303,7 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .ibsec.zero .ibname { color:var(--dim); font-weight:400; }
 .ibn { font-size:11px; padding:0 7px; border-radius:8px; background:#5a4a1e; color:#f0d58a; }
 .ibn.zero { background:#333; color:var(--dim); }
-.ibwarn { font-size:11px; color:#f0a0a0; }
+.ibwarn { font-size:11px; color:#f0a0a0; } .ibwarnbig { color:#f0a0a0; } .apwarnhead { color:#f0a0a0; font-weight:700; font-size:12px; margin:8px 0 2px; } .coitem.unrec { border-color:#a05a5a; } .apheadline { color:var(--dim); opacity:.8; } .apbody[open] > summary > .apheadline { display:none; }
 .ibhelp { margin:0 0 4px 18px; }
 .ibsec > .coitem, .ibsec > .cobox, .ibsec > .opwrap, .ibsec > .opdone, .ibsec > .codim:not(.ibhelp), .ibsec > .coh { margin-left:18px; }
 .ibmd .ibpath { word-break:break-all; overflow-wrap:anywhere; font-family:Consolas,monospace; font-size:11px; }
