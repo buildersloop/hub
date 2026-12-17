@@ -338,7 +338,10 @@ fn dir_key(cwd: &str) -> String {
 }
 /// 読み書きの決まり（リンク・ハードリンク・フォルダの外を断る）は company/ と同じ関数を使う。文の中の名前だけ、こちらに合わせる
 fn here(e: anyhow::Error) -> anyhow::Error {
-    anyhow!("{}（自分で作ったものでなければ、それを消してから、もう一度）", e.to_string().replace("company/ の ", "").replace("company/", "Hub のフォルダ"))
+    // ほかのプログラムが開いている（ERROR_SHARING_VIOLATION・ERROR_LOCK_VIOLATION）
+    let busy = cfg!(windows) && e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|x| matches!(x.raw_os_error(), Some(32 | 33))));
+    let how = if busy { "開いているプログラムを閉じてから、もう一度押してください" } else { "自分で作ったものでなければ、それを消してから、もう一度" };
+    anyhow!("{}（{how}）", e.to_string().replace("company/ の ", "").replace("company/", "Hub のフォルダ"))
 }
 /// ファイルの中身（無ければ None。リンク・フォルダ・大きすぎるものは Err）
 fn read_bytes(dir: &Path, key: &str, name: &str) -> Result<Option<Vec<u8>>> {
@@ -580,10 +583,7 @@ impl Hub {
         self.org_file_write(&b, rec.as_ref(), &rules)?;
         if let Some(r) = moved {
             if let Err(e) = self.org_file_delete(&b.id, r) {
-                // 確かめたあとに外せなくなった：見張りを、前の場所に戻す（もう一度押せば、続きから移す）
-                self.store.data.lock().org_rule_files.insert(b.id.clone(), r.clone());
-                self.store.save();
-                bail!("いまの作業フォルダには書きましたが、前の作業フォルダのものを外せませんでした：{e}");
+                return Err(self.org_file_unmove(&b, r, e));
             }
         }
         self.audit("人", "org-rules", &format!("「{}」の作業フォルダに、組織のルールのファイルを置きました", clean_label(&b.name, 60)));
@@ -592,6 +592,19 @@ impl Hub {
             self.org_file_only_ours(&b.cwd, "Hub のファイルは書き直しました。ただ、")?;
         }
         Ok(self.org_files())
+    }
+    /// 移すとき、確かめたあとに前の場所を外せなくなった（ほかのプログラムが開いているなど）：いま書いた 2 つも外して、押す前の形に戻す。
+    /// それも外せないときは、記録はいまの場所のまま（見張るのは、事業がふだん使う場所）にして、前の場所に残っていることを知らせる
+    fn org_file_unmove(&self, b: &Business, old: &OrgRuleFile, e: anyhow::Error) -> anyhow::Error {
+        let new = self.store.data.lock().org_rule_files.get(&b.id).cloned();
+        if new.map_or(Ok(()), |n| self.org_file_delete(&b.id, &n)).is_ok() {
+            self.store.data.lock().org_rule_files.insert(b.id.clone(), old.clone());
+            self.store.save();
+            return anyhow!("前の作業フォルダのものを外せなかったので、移していません：{e}");
+        }
+        let dir = DIRS.iter().fold(PathBuf::from(&old.dir), |p, d| p.join(d));
+        self.notice(&format!("⚠ 「{}」の前の作業フォルダに、組織のルールのファイルが残っています。中を見て、自分で消してください（Hub が見張るのは、いまの作業フォルダです）：{}", clean_label(&b.name, 60), dir.display()));
+        anyhow!("いまの作業フォルダに移しましたが、前の作業フォルダのものを外せませんでした。中を見て、自分で消してください：{e}")
     }
     fn org_file_write(&self, b: &Business, rec: Option<&OrgRuleFile>, rules: &str) -> Result<()> {
         let _g = self.org_file_lock.lock();
@@ -1474,7 +1487,34 @@ mod tests {
                 std::fs::remove_file(&p).unwrap();
             }
         }
-        // 人が片付けたあとは、移せる（前の場所の 2 つは外す）
+        // 確かめたあとに外せない（ほかのプログラムが開いている）：いま書いた 2 つも外して、押す前の形に戻す
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(own(&old)).unwrap(); // FILE_SHARE_READ だけ
+            let e = hub.org_file_place("alpha", By::Human).unwrap_err().to_string();
+            assert!(e.contains("移していません") && e.contains("閉じてから") && !e.contains("消して"), "{e}");
+            assert!(own(&old).exists() && !own(&new).exists() && !own(&new).parent().unwrap().exists(), "新しい場所に、見張りの外のものを残さない");
+            assert_eq!(dirs(&hub), old.to_string_lossy());
+            assert_eq!(state(&hub, "alpha"), "moved");
+            // いま書いた 2 つも外せないとき：いまの場所を見張り、前の場所に残っていることを知らせる
+            let (b, rec) = {
+                let d = hub.store.data.lock();
+                (d.businesses.iter().find(|b| b.id == "alpha").cloned().unwrap(), d.org_rule_files["alpha"].clone())
+            };
+            hub.org_file_write(&b, Some(&rec), RULES).unwrap();
+            let open2 = std::fs::OpenOptions::new().read(true).share_mode(1).open(own(&new)).unwrap();
+            let e = hub.org_file_unmove(&b, &rec, anyhow!("開いている")).to_string();
+            assert!(e.contains("いまの作業フォルダに移しました") && e.contains("外せませんでした"), "{e}");
+            assert_eq!(dirs(&hub), new.to_string_lossy(), "いまの場所を見張る");
+            assert_eq!(state(&hub, "alpha"), "ok");
+            assert!(own(&old).exists() && own(&new).exists());
+            drop((open, open2));
+            // 試験の続きのために、前の場所の記録に戻す
+            hub.org_file_unmove(&b, &rec, anyhow!("x"));
+            assert!(dirs(&hub) == old.to_string_lossy() && !own(&new).exists());
+        }
+        // 人が片付けた（閉じた）あとは、移せる（前の場所の 2 つは外す）
         hub.org_file_place("alpha", By::Human).unwrap();
         assert!(own(&new).exists() && !own(&old).exists() && !old_dir.exists());
         assert_eq!(dirs(&hub), new.to_string_lossy());
