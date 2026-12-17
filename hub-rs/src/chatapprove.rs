@@ -493,7 +493,11 @@ impl Hub {
         for n in &cmd.nos {
             let l = no_label(*n);
             let Some(biz) = self.store.data.lock().decision_rows.iter().find(|x| x.no == *n).map(|x| x.business.clone()) else { bail!("{l} は、ありません") };
-            let Some(row) = self.inbox_rows(&biz)?.remove(n) else { bail!("{l} の行は、いまのファイルにありません（文が変わると、番号も変わります。決裁箱で、いまの番号を見てください）") };
+            let Some(mut same) = self.inbox_rows(&biz)?.remove(n) else { bail!("{l} の行は、いまのファイルにありません（文が変わると、番号も変わります。決裁箱で、いまの番号を見てください）") };
+            if same.len() > 1 {
+                bail!("{l} と同じ文の行が、{} つあります。会話では決められません。決裁箱で見てください", same.len());
+            }
+            let row = same.remove(0);
             if row.tag.at <= 0 || row.tag.at > line.start {
                 bail!("{l} は、打ち始めたあとに出た番号です。決裁箱で中身を見てから、もう一度打ってください");
             }
@@ -1078,8 +1082,9 @@ mod tests {
             assert_eq!(ledger(&hub), n, "{why}");
             assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), before, "{why}");
         };
-        // 同じ文の行が、ほかの節にもある
-        same(&[a, b], &[], &[b], "承認待ちではありません", "承認");
+        // 同じ文の行が、ほかの節にもある（承認も却下も、会話ではしない）
+        same(&[a, b], &[], &[b], "同じ文の行が", "承認");
+        same(&[a, b], &[], &[b], "同じ文の行が", "却下");
         // 見えない文字
         let hidden = format!("{b}\u{200b}見えない");
         same(&[a, &hidden], &[], &[], "見えない文字", "承認");

@@ -1545,11 +1545,15 @@ impl Hub {
         }
         list
     }
-    /// いまのファイルの行（決裁箱の番号 → 行）。MCP の inbox_note が、番号と文を突き合わせるのに使う
-    pub(crate) fn inbox_rows(&self, business: &str) -> Result<HashMap<u64, ApprovalItem>> {
+    /// いまのファイルの行（決裁箱の番号 → 行）。同じ文の行が 2 つ以上あれば、同じ番号に並ぶ（ファイルの順）
+    pub(crate) fn inbox_rows(&self, business: &str) -> Result<HashMap<u64, Vec<ApprovalItem>>> {
         let b = self.company_biz(business)?;
         let raw = self.company_read_full(&b, &["APPROVALS.md"])?;
-        Ok(self.company_approvals(&b, raw.as_deref()).into_iter().filter(|x| x.tag.no > 0).map(|x| (x.tag.no, x)).collect())
+        let mut rows: HashMap<u64, Vec<ApprovalItem>> = HashMap::new();
+        for x in self.company_approvals(&b, raw.as_deref()).into_iter().filter(|x| x.tag.no > 0) {
+            rows.entry(x.tag.no).or_default().push(x);
+        }
+        Ok(rows)
     }
     /// 上の数（決裁箱）の覚えを捨てる
     pub(crate) fn company_badge_forget(&self) {
