@@ -1112,7 +1112,7 @@ async function refreshCompanyBadge() {
 // 左の一覧の事業の行に出す、経営の印（計画・承認待ち・記録の無い [x]・停止）
 function bizCompanyBadge(b) {
   const cb = S.company && S.company.by && S.company.by[b.id];
-  const t = cb ? `${cb.plans ? '📝' + cb.plans : ''}${cb.pending ? '📋' + cb.pending : ''}${cb.unverified ? '⚠' : ''}${cb.stopped ? '⏸' : ''}` : '';
+  const t = cb ? `${cb.plans ? '📝' + cb.plans : ''}${cb.pending ? '📋' + cb.pending : ''}${cb.unverified ? '⚠' + cb.unverified : ''}${cb.stopped ? '⏸' : ''}` : '';
   if (!t) return [];
   return [el('span', { className: 'bizco', textContent: t,
     title: `経営：${cb.plans ? `計画の承認待ち ${cb.plans} 件・` : ''}承認待ち ${cb.pending} 件${cb.unverified ? `・画面の承認の記録が無い [x] ${cb.unverified} 件` : ''}${cb.stopped ? '・停止中' : ''}（押すと「🏛 経営」）`,
@@ -1232,7 +1232,7 @@ async function openCompany(scope = coScope) {
   coScope = scope;
   const chip = (id, label, extra) => el('button', { className: 'cochip' + (scope === id ? ' on' : ''), onclick: () => openCompany(id) }, label, ...(extra ? [el('span', { className: 'cobadge', textContent: extra })] : []));
   const chips = el('div', { className: 'cochips' }, chip('all', '🏛 全体'),
-    ...ov.businesses.map((b) => chip(b.id, (b.hq ? '★ ' : '') + b.name, [(b.pendingItems || []).length ? `承認 ${b.pendingItems.length}` : '', b.stopped || b.globalStop ? '⏸' : ''].filter(Boolean).join(' '))));
+    ...ov.businesses.map((b) => chip(b.id, (b.hq ? '★ ' : '') + b.name, [(b.pendingItems || []).length ? `承認 ${b.pendingItems.length}` : '', (b.unverifiedItems || []).some(apWarn) ? `⚠${b.unverifiedItems.filter(apWarn).length}` : '', b.stopped || b.globalStop ? '⏸' : ''].filter(Boolean).join(' '))));
   const body = scope === 'all' ? await coAll(ov) : await coBiz(scope);
   modal([el('h3', { textContent: '🏛 経営' }), chips, ...body,
     el('div', { className: 'btns' }, el('button', { textContent: '更新', onclick: () => openCompany(coScope) }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))], true);

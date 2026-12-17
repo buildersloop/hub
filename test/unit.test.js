@@ -1566,6 +1566,11 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual(ui.apCell({ pendingItems: [{}, {}], unverifiedItems: [x({ shelf: 'decide' }), x({ shelf: 'done' }), x({ shelf: 'done', looked: 5 })] }), '2 ⚠2', '棚に関わらず数え、「見た」を押したものは数えない');
     assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [x({})] }), '⚠1');
     assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [] }), '');
+    // 左の事業の一覧の印にも、数を出す
+    const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+    const side = new Function('S', 'el', 'openCompany', `${/\nfunction bizCompanyBadge\(b\) \{[\s\S]*?\n\}\n/.exec(src)[0]}; return bizCompanyBadge;`)({ company: { by: { a: { pending: 2, unverified: 1, plans: 0 }, b: { pending: 0, unverified: 0, plans: 0 } } } }, (t, p) => p, () => {});
+    assert.strictEqual(side({ id: 'a' })[0].textContent, '📋2⚠1');
+    assert.deepStrictEqual(side({ id: 'b' }), []);
   });
   check('決裁箱：棚の見出しは、決めるものの数と ⚠ の数を分けて出す。済んだの棚だけ、たたむ', () => {
     const ui = inboxUi();
