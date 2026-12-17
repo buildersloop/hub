@@ -77,9 +77,10 @@ function renderSide() {
       el('button', { textContent: '＋ 事業', title: '事業を追加', onclick: openBizEditorNew }),
       el('button', { textContent: '🗂 事業の設定', title: '事業の名前・作業フォルダ・色・メモ・登録フォルダ・CLAUDE.md（「🏛 経営」の「事業」のタブを開きます）。AI からの CLAUDE.md の変更案は、「🏛 経営」の決裁箱にあります', onclick: () => openBizManager(S.current) }),
       el('button', { textContent: '⚙ セットアップ担当', title: '初期設定（事業・プリセット・リンク・初期ターミナルの構成）を、対話で行う Claude Code を起動', onclick: () => api('session:setupAgent') }),
-      el('button', { textContent: '📜 組織のルール', title: '全セッションに渡す、あなたの組織のルール（例：使うアカウント）', style: (S.settings.orgRules || '') ? '' : 'border-color:#dcdcaa;color:#dcdcaa', onclick: openOrgRules }),
+      el('button', { textContent: '📜 組織のルール' + (orgFiles.warn ? ` ⚠${orgFiles.warn}` : ''), title: '全セッションに渡す、あなたの組織のルール（例：使うアカウント）', style: (S.settings.orgRules || '') && !orgFiles.warn ? '' : 'border-color:#dcdcaa;color:#dcdcaa', onclick: openOrgRules }),
       ...(S.profiles || []).map((p) => el('button', { className: 'preset', textContent: `▶ ${p.by === 'agent' ? '🤖 ' : ''}${p.name}`, title: (p.description ? p.description + '\n' : '') + p.sessions.map((s) => `・${s.name}（${bizOf(s.business).name}）`).join('\n'),
         onclick: () => { if (confirm(`プロファイル「${p.name}」を実行します（${p.sessions.length} 件のセッションを一斉に起動／再開）。よいですか？`)) api('session:profileRun', p.name); } }))),
+    ...orgFileAlerts(),
     el('div', { className: 'sideview', title: '左の一覧の並び方' },
       vbtn('org', '組織', '組織で並べる：社長・秘書、部門ごとに部門長と課（課長・課員）。役の無いセッションは、いちばん下の「役なし」に事業ごと'),
       vbtn('biz', '事業', '事業ごとに並べる（いままでの並び。事業のプリセット・リンク・メモも、ここに出ます）')),
@@ -682,12 +683,13 @@ function openOrgRules() {
   modal([el('h3', { textContent: '📜 組織のルール' }),
     el('p', { textContent: 'ここに書いたルールは、Hub が起動するすべての Claude Code（自己紹介）・セットアップ担当・CLAUDE.md の雛形に入ります。エージェント（MCP）からは、読めますが、変えられません。' }),
     ta,
-    el('p', { style: 'color:#8a8a8a;font-size:12px', textContent: '変えたあとに起動・再開したセッションから効きます（動いているセッションには、届きません）。2000 文字まで。' }),
+    el('p', { style: 'color:#8a8a8a;font-size:12px', textContent: '変えたあとに起動・再開したセッションから効きます（動いているセッションには、下の「知らせる」を押したときだけ届きます）。2000 文字まで。' }),
     el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: closeModal }),
       el('button', { className: 'on', textContent: '保存', onclick: async () => {
         const r = await window.hub.invoke('settings:orgRules', ta.value);
         if (!r.ok) return toast(r.error);
-        S.settings = r.value; closeModal(); renderSide(); renderAcct(); toast('保存しました'); } }))]);
+        S.settings = r.value; renderSide(); renderAcct(); toast('保存しました'); refreshOrgFiles(); drawOrgFiles(); } })),
+    orgFileSection()], true);
   ta.focus();
 }
 
@@ -2147,10 +2149,12 @@ async function init() {
   $('.brand').style.cursor = 'pointer';
   $('.brand').onclick = () => openChangelog().catch(() => {});
   renderSide(); renderPanes(); renderDock();
+  refreshOrgFiles();   // 組織のルールのファイルを照らす（違えば、左の一覧に ⚠）
   // お知らせ（版の引き継ぎ・自己紹介や MCP を渡せなかったこと）：長めに出す
   const notice = (m) => { toast(m); clearTimeout(toast._t); toast._t = setTimeout(() => $('#toast').classList.add('hidden'), 12000); };
   if ((S.settings.notices || []).length) notice(S.settings.notices.join('　'));
   window.hub.on('ui:notice', notice);
+  window.hub.on('ui:orgFiles', applyOrgFiles);
   window.hub.on('pty:data', (id, d, end, gen) => {
     const t = terms.get(id);
     if (!t) return;

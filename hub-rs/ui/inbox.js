@@ -204,6 +204,13 @@ function ibRefresh(k) {
   openCompany('all');
 }
 
+// 消える行を、差分より先に並べる（決まりの行が、気づかれずに消えないように）。変わった行は、前の形がここに出る
+function goneBox(gone, title) {
+  if (!gone.length) return el('div', { className: 'codim ibcount', textContent: `${title}：ありません` });
+  return el('div', { className: 'cobox warn ibgone' }, el('b', { textContent: `⚠ ${title} ${gone.length} 行（先に見てください。書き直した行は、前の形がここに出ます）` }),
+    el('pre', { className: 'ibdiffpre' }, ...gone.map((s) => el('div', { className: 'ddel', textContent: `- ${s}` }))));
+}
+
 // CLAUDE.md の変更案の 1 件：差分を見る → 反映する（差分〔出せないときは案の全文〕を出しているあいだだけ押せる）・却下
 function claudePendRow(p) {
   const seen = ibSeen[p.id];
@@ -228,6 +235,7 @@ function claudePendRow(p) {
       diffBox.replaceChildren(
         el('div', { className: 'codim ibcount', textContent: `${head}足す行 ${add}・消す行 ${del}　緑が足す行、赤が消す行です。` }),
         ...where, ...(cur.invisible ? [markNote('この案の中身')] : []),
+        goneBox(goneLines(cur.currentShown, cur.contentShown), '消える行'),
         el('pre', { className: 'ibdiffpre' }, ...lines.map((l) => el('div', { className: l.t === '+' ? 'dadd' : l.t === '-' ? 'ddel' : 'dsame', textContent: `${l.t} ${l.s}` }))));
     } else {
       // 差分を出せないほど大きい：差分の代わりに、案の全文（反映すると、このとおりになる）を出す。全文を出すまでは、反映を押せない
@@ -235,6 +243,7 @@ function claudePendRow(p) {
       diffBox.replaceChildren(
         el('div', { className: 'cobox warn ibcount', textContent: `差分を出せません（全文を表示）　${head}行が多いため、差分を出せません。下は、案の全文（${n(cur.contentShown)} 行。反映すると、ファイルはこのとおりになります）です。いまのファイルは ${cur.current ? n(cur.currentShown) + ' 行' : 'ありません'}。` }),
         ...where, ...(cur.invisible ? [markNote('この案の中身')] : []),
+        goneBox(goneLines(cur.currentShown, cur.contentShown), '消える行'),
         el('pre', { className: 'ibdiffpre ibfull' }, ...String(cur.contentShown || '').split('\n').map((s) => el('div', { className: 'dsame', textContent: s }))));
     }
     diffBox.classList.remove('hidden');

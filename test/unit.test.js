@@ -1422,6 +1422,21 @@ check('CLAUDE.md の差分：前後の同じ行を除いてから比べる（大
   assert.deepStrictEqual(lineDiff('a\nb\nc', 'a\nx\nc'), [{ t: ' ', s: 'a' }, { t: '-', s: 'b' }, { t: '+', s: 'x' }, { t: ' ', s: 'c' }]);
   assert.deepStrictEqual(lineDiff('', '# 新しい'), [{ t: '-', s: '' }, { t: '+', s: '# 新しい' }]);
 });
+check('消える行：前にあって後ろに無い行だけを、順番どおりに出す（場所が変わっただけの行・空の行は入れない。大きくても出す）', () => {
+  const { goneLines } = require('../hub-rs/ui/linediff.js');
+  assert.deepStrictEqual(goneLines('a\nb\nc', 'c\na'), ['b']);
+  assert.deepStrictEqual(goneLines('a\na\n\nb', 'b\na'), ['a'], '同じ行が減った数だけ');
+  assert.deepStrictEqual(goneLines('1. 守る\n2. 変えない', '1. 守らない\n2. 変えない\n3. 足す'), ['1. 守る'], '書き直した行は、前の形が出る');
+  assert.deepStrictEqual(goneLines('a\r\nb', 'a\nb'), [], '改行の形の違いは、消えたとみなさない');
+  assert.deepStrictEqual(goneLines('', 'a'), []);
+  assert.deepStrictEqual(goneLines('a\nb', ''), ['a', 'b']);
+  const big = Array.from({ length: 5000 }, (_, i) => `行 ${i}`);
+  assert.deepStrictEqual(goneLines(big.join('\n'), big.slice().reverse().filter((x) => x !== '行 7').join('\n')), ['行 7']);
+  // 決裁箱（CLAUDE.md の変更案）は、差分でも全文でも、消える行を先に出す
+  const ib = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8').replace(/\r\n/g, '\n');
+  const first = ib.match(/goneBox\(goneLines\(cur\.currentShown, cur\.contentShown\), '消える行'\),\n\s*el\('pre', \{ className: 'ibdiffpre/g) || [];
+  assert.strictEqual(first.length, 2);
+});
 check('CLAUDE.md の差分：それでも大きすぎるときは null（画面は、差分の代わりに案の全文を出し、全文を出すまで反映を押せない）', () => {
   const { lineDiff, LINE_DIFF_MAX } = require('../hub-rs/ui/linediff.js');
   const cur = Array.from({ length: 1000 }, (_, i) => `いま ${i}`).join('\n');
@@ -1550,6 +1565,38 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
+  await checkAsync('組織のルールのファイル：起こすのが止まったら、人に聞き、よければ同じ操作をもう一度送る。やめたら、送らない', async () => {
+    const sent = [], asked = [];
+    let answers = [], replies = [];
+    const win = {};
+    const T = { event: { listen() {} }, core: { invoke: async (cmd, x) => { sent.push([cmd, x.ch, ...(x.args || [])]); return replies.shift(); } } };
+    win.__TAURI__ = T;
+    new Function('window', fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'shim.js'), 'utf8'))(win);
+    win.orgFileAsk = async (b) => { asked.push(b.business); return answers.shift(); };
+    const ng = (b) => ({ ok: false, error: 'ちがいます', orgFile: { business: b } });
+    replies = [ng('a'), ng('b'), { ok: true, value: 1 }]; answers = [true, true];
+    assert.deepStrictEqual(await win.hub.invoke('session:start', 's1'), { ok: true, value: 1 });
+    assert.deepStrictEqual(asked, ['a', 'b']);
+    assert.strictEqual(sent.filter((x) => x[1] === 'session:start' && x[2] === 's1').length, 3);
+    sent.length = 0; replies = [ng('a')]; answers = [false];
+    const r = await win.hub.invoke('session:start', 's1');
+    assert.ok(!r.ok && /やめました/.test(r.error) && sent.length === 1);
+    // ふつうの失敗は、そのまま返す
+    replies = [{ ok: false, error: 'だめ' }];
+    assert.strictEqual((await win.hub.invoke('session:start', 's1')).error, 'だめ');
+  });
+  check('組織のルールのファイル：左の一覧の ⚠ は、止めるものだけ。断ったセッションと「Hub の中身に戻す」を出す', () => {
+    const vm = require('vm');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
+    const ctx = vm.createContext({ el: mk, openOrgRules() {} });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'orgfile.js'), 'utf8') + '\n;Object.assign(globalThis, { orgFileAlerts, set: (v) => { orgFiles = v; } });', ctx);
+    const it = (o) => ({ id: 'a', name: '事業A', state: 'changed', warn: true, blocks: true, refused: [], passes: [], label: '', file: '', ...o });
+    ctx.set({ items: [it({ refused: [{ id: 's', name: '<b>課員</b>', at: 1 }] }), it({ id: 'b', state: 'missing', blocks: false }), it({ id: 'c', state: 'ok', warn: false, blocks: false })], warn: 2, running: 0 });
+    const out = ctx.orgFileAlerts();
+    assert.strictEqual(out.length, 1);
+    assert.ok(out[0].text.includes('「<b>課員</b>」') && out[0].text.includes('Hub の中身に戻す') && out[0].text.includes('中身を見る'), out[0].text);
+    assert.ok(!/innerHTML|insertAdjacentHTML/.test(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'orgfile.js'), 'utf8')), 'HTML にしない');
+  });
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
     const ui = inboxUi();
     const base = { pending: 0, plans: 0, proposals: 0, claudemd: 0, asks: 0, unverified: 0, globalStop: false };

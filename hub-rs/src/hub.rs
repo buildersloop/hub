@@ -220,6 +220,8 @@ pub struct Hub {
     /// 会話での承認を「入」にした時刻（0 なら「切」）と、起動のときに「切」に戻したわけ（chatapprove.rs）
     pub(crate) chat_on: std::sync::atomic::AtomicI64,
     pub(crate) chat_warn: Mutex<String>,
+    /// 組織のルールのファイル（orgfile.rs）：知らせたようす・「そのまま起こす」を押した中身（1 分だけ）・起こすのを断った AI の起動
+    pub(crate) org_files_seen: Mutex<crate::orgfile::Seen>,
     /// 計画（plan mode）の承認待ちのキャッシュ（ファイルの時刻と大きさで覚えておく）
     plan_cache: Mutex<HashMap<String, PlanCacheEntry>>,
     /// AI の枠（#62）：起動の途中の Claude Code（番号・セッション ID・事業 ID）。枠を数えてから、プロセスが動き出すまでのあいだも数える
@@ -320,6 +322,7 @@ impl Hub {
             company_decide_lock: Mutex::new(()),
             chat_on: std::sync::atomic::AtomicI64::new(0),
             chat_warn: Mutex::new(String::new()),
+            org_files_seen: Default::default(),
             plan_cache: Mutex::new(HashMap::new()),
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
@@ -431,6 +434,12 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn test_mark_stop_requested(&self, id: &str) {
         self.stop_req.lock().insert(id.to_string());
+    }
+    /// 試験用：この起動の中で休ませた状態を作る
+    #[cfg(test)]
+    pub(crate) fn test_mark_slept(&self, id: &str) {
+        self.slept_now.lock().insert(id.to_string());
+        self.with_session(id, |s| s.last_exit = Some(json!({ "reason": "slept", "at": now_ms() }))).unwrap();
     }
     pub(crate) fn emit_session_pub(&self, id: &str) {
         self.emit_session(id);
@@ -544,7 +553,7 @@ impl Hub {
     pub(crate) fn key(p: &str) -> String {
         Self::norm(&Self::real(p))
     }
-    fn is_unc_or_device(p: &str) -> bool {
+    pub(crate) fn is_unc_or_device(p: &str) -> bool {
         let t = p.trim().as_bytes();
         t.len() >= 2 && (t[0] == b'\\' || t[0] == b'/') && (t[1] == b'\\' || t[1] == b'/')
     }
@@ -890,6 +899,11 @@ impl Hub {
         let id = a.new_id.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // AI の枠（#62）：AI が起こす起動は、作る前に数えて、起動し終わるまで予約しておく（同時に来た起動で、枠を超えないように）
         let will_start = a.start.unwrap_or(true);
+        // 組織のルールのファイルが、Hub が書いたものと違えば、作る前に止める（人には聞き、AI は断る。orgfile.rs）
+        let cwd = a.cwd.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| b.cwd.clone());
+        if kind == "claude" && will_start {
+            self.org_file_gate(&id, a.name.as_deref().unwrap_or(&b.name), &cwd, by != By::Agent && !a.agent_start)?;
+        }
         let _slot = if kind == "claude" && will_start {
             Some(self.reserve_launch(&id, &a.business_id, by == By::Agent || a.agent_start)?)
         } else {
@@ -910,7 +924,7 @@ impl Hub {
                 business_id: a.business_id.clone(),
                 kind: kind.clone(),
                 name: if name.is_empty() { format!("{} {}", clean_label(&b.name, 40), n) } else { name },
-                cwd: a.cwd.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| b.cwd.clone()),
+                cwd,
                 command: a.command.clone().filter(|c| !c.is_empty()),
                 args: a.args.clone().unwrap_or_default(),
                 role: Some(clean_label(role_src, 40)),
@@ -939,7 +953,7 @@ impl Hub {
         self.store.save();
         self.sync_attached();
         if will_start {
-            self.start_session(&id, By::System)?; // 種類の検査・枠の検査は、上で済んでいる
+            self.start_session_checked(&id, By::System, None, false, true)?; // 種類の検査・枠の検査・組織のルールのファイルの確かめは、上で済んでいる
             // 人の操作（画面・人のプロファイル・人が起こしたセットアップ担当）なら、枠を超えたときに知らせる
             if by != By::Agent && !a.agent_start && kind == "claude" {
                 self.note_human_over_limit(&id, &a.business_id, &sess.name);
@@ -1003,6 +1017,10 @@ impl Hub {
     /// caller・verified：AI（By::Agent）からの起動・再開のとき、V10 の役の決まり（部門長・課長・課員は直属の上だけ）を確かめる呼び出し元。
     /// MCP の入口でも確かめるが、ここでも確かめる（二重。呼び出し元が分からない AI の起動は、役のある相手を起こさない）
     pub fn start_session_as(self: &Arc<Self>, id: &str, by: By, caller: Option<&str>, verified: bool) -> Result<Value> {
+        self.start_session_checked(id, by, caller, verified, false)
+    }
+    /// file_ok：組織のルールのファイルを、もう確かめた（create_session から）
+    fn start_session_checked(self: &Arc<Self>, id: &str, by: By, caller: Option<&str>, verified: bool, file_ok: bool) -> Result<Value> {
         let mut s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
         if by == By::Agent && s.kind != "claude" {
             bail!("「{}」は、シェル・コマンドのセッションです。エージェントからは起動できません。人が画面で起動してください", clean_label(&s.name, 80));
@@ -1028,6 +1046,10 @@ impl Hub {
         }
         if !Path::new(&s.cwd).is_dir() {
             bail!("作業フォルダには、フォルダを指定してください");
+        }
+        // 組織のルールのファイルが、Hub が書いたものと違えば、起こす前に止める（人には聞き、AI〔連絡で起こすときを含む〕は断る。orgfile.rs）
+        if s.kind == "claude" && !file_ok && (self.stop_req.lock().contains(id) || !self.ptys.is_running(id)) {
+            self.org_file_gate(id, &s.name, &s.cwd, by == By::Human)?;
         }
         // 停止の要求が出ていて、まだ終了していない：終わるのを待ってから、起動する
         if self.stop_req.lock().contains(id) && self.ptys.is_running(id) {
@@ -2716,6 +2738,7 @@ impl Hub {
         self.store.save();
         self.audit("人", "org-rules", "組織のルールを変更しました");
         self.chat_after_rules();
+        self.org_files_refresh();
         Ok(v)
     }
 
@@ -2853,7 +2876,10 @@ impl Hub {
                         self.audit("Hub", "wake", &format!("休ませていた「{}」に連絡が来たので、起こします", clean_label(&s.name, 80)));
                         match self.start_session(id, By::System) {
                             Ok(_) => r["woke"] = json!(true),
-                            Err(e) => self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80))),
+                            Err(e) => {
+                                self.audit("Hub", "wake", &format!("「{}」を起こせませんでした：{e}", clean_label(&s.name, 80)));
+                                r["wakeBlocked"] = json!(e.to_string());
+                            }
                         }
                     }
                     Err(e) => {

@@ -599,6 +599,63 @@ async function screen() {
     console.log('SKIP 決裁箱の番号と印（道具が無い版）');
   }
 
+  // ---- 組織のルールのファイル：人が「置く」を押した事業の作業フォルダにだけ書き、書き換えられていたら、起こす前に止める（画面が要る）
+  const ruleFile = path.join(WORK, '.claude', 'rules', 'buildersloop-hub', 'hub-org-rules.md');
+  if (rustNow) {
+    check('組織のルールのファイル：AI の道具は無く、押していない事業には書かない', !tools.some((n) => /org_?(file|rule)|notify/i.test(n)) && !fs.existsSync(path.join(WORK, '.claude')), tools.filter((n) => /rule|notify/i.test(n)).join(','));
+    const ui = ship ? null : await screen();
+    if (ship) console.log('SKIP 組織のルールのファイルを置く・止める（画面を使うので、試験用の版で確かめる）');
+    else if (ui) {
+      const inv = (ch, ...a) => ui.ev(`window.hub.invoke(${[ch, ...a].map((x) => JSON.stringify(x)).join(',')})`);
+      const until = async (f, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await sleep(200); } return false; };
+      const st = async () => ((await inv('settings:orgFiles')).value.items.find((x) => x.id === 'alpha') || {});
+      const rules0 = await ui.ev('S.settings.orgRules || ""');
+      await inv('settings:orgRules', 'e2e の決まり 1\ne2e の決まり 2');
+      const git = (...a) => require('child_process').spawnSync('git', ['-C', WORK, '-c', 'core.autocrlf=false', ...a], { encoding: 'utf8' });
+      const hasGit = git('init', '-q').status === 0;
+      await inv('settings:orgFilePlace', 'alpha');
+      const text = fs.existsSync(ruleFile) ? fs.readFileSync(ruleFile, 'utf8') : '';
+      check('組織のルールのファイル：「置く」で、ルールと .gitignore が作業フォルダに入る', /e2e の決まり 1\ne2e の決まり 2/.test(text) && fs.readFileSync(path.join(path.dirname(ruleFile), '.gitignore'), 'utf8') === '*\n' && (await st()).state === 'ok', text);
+      if (hasGit) {
+        fs.writeFileSync(path.join(WORK, '.gitignore'), '!.claude/**\n');   // 上の .gitignore が、入れるように書いてあっても
+        git('add', '-A');
+        const names = git('ls-files').stdout;
+        check('組織のルールのファイル：ふつうの git add では、git に入らない（本物の git で）', /^\.gitignore$/m.test(names) && !/hub-org-rules/.test(names), names.slice(0, 200));
+        git('add', '-f', ruleFile);
+        check('組織のルールのファイル：それでも git に入れたら、⚠ が出る（本物の git の index を読む）', (await st()).state === 'tracked', JSON.stringify(await st()).slice(0, 300));
+        fs.rmSync(path.join(WORK, '.git'), { recursive: true, force: true });
+        fs.rmSync(path.join(WORK, '.gitignore'), { force: true });
+      }
+      await inv('settings:orgRules', 'e2e の決まり 1\ne2e の決まり 3');
+      check('組織のルールのファイル：ルールを保存し直すと、Hub が書いたままのファイルは書き直す', /決まり 3/.test(fs.readFileSync(ruleFile, 'utf8')) && (await st()).state === 'ok');
+      // 書き換えられた：AI の起動は断り、画面に出す。人には聞く
+      const mine = fs.readFileSync(ruleFile, 'utf8').replace('e2e の決まり 1\n', '') + '足した行\n';
+      fs.writeFileSync(ruleFile, mine);
+      const n0 = JSON.parse(txt(await call('session_list'))).length;
+      const ng = await call('session_create', { business: 'alpha', name: 'e2e 止まる AI' });
+      check('組織のルールのファイル：書き換えられていたら、AI からの起動は断り、セッションも作らない', ng.isError === true && /組織のルールのファイルが、Hub が書いたものと違います/.test(txt(ng)) && JSON.parse(txt(await call('session_list'))).length === n0, txt(ng));
+      const alert = `(document.querySelector('.orgalert') || {}).textContent || ''`;
+      check('組織のルールのファイル：断ったセッションの名前が、左の一覧の ⚠ に出る', await until(async () => /「e2e 止まる AI」/.test(await ui.ev(alert))), await ui.ev(alert));
+      const askBox = `(document.querySelector('#orgask') || {}).textContent || ''`;
+      const press = (label) => ui.ev(`(() => { const b = [...document.querySelectorAll('#orgask button')].find((x) => x.textContent === ${JSON.stringify(label)}); if (!b) return false; b.click(); return true; })()`);
+      const start = () => ui.ev(`window.__r = null; window.hub.invoke('session:start', ${JSON.stringify(ORG.member)}).then((x) => { window.__r = x; }); 0`);
+      const live = async () => (JSON.parse(txt(await call('session_list'))).find((x) => x.id === ORG.member) || {}).status === 'running';
+      await start();
+      const asked = await until(async () => /Hub の中身から消えた行 1 行/.test(await ui.ev(askBox)));
+      check('組織のルールのファイル：人の起動は、起こす前に、消えた行と足された行を見せて聞く', asked && /- e2e の決まり 1/.test(await ui.ev(askBox)) && /足した行/.test(await ui.ev(askBox)) && !(await live()), (await ui.ev(askBox)).slice(0, 300));
+      await press('やめる');
+      check('組織のルールのファイル：「やめる」で、起こさない・ファイルも変えない', await until(() => ui.ev('!!window.__r && window.__r.ok === false')) && !(await live()) && fs.readFileSync(ruleFile, 'utf8') === mine);
+      await start(); await until(async () => !!(await ui.ev(askBox))); await press('Hub の中身に戻して起こす');
+      check('組織のルールのファイル：「Hub の中身に戻して起こす」で、ファイルが戻り、起きる（⚠ も消える）', await until(() => ui.ev('!!window.__r && window.__r.ok === true')) && await until(live) && /決まり 1\ne2e の決まり 3/.test(fs.readFileSync(ruleFile, 'utf8')) && await until(async () => !(await ui.ev(alert))), JSON.stringify(await ui.ev('window.__r')).slice(0, 200));
+      await inv('session:stop', ORG.member); await until(async () => !(await live()));
+      await inv('settings:orgFileRemove', 'alpha');
+      check('組織のルールのファイル：「外す」で、Hub のフォルダごと消える', !fs.existsSync(path.dirname(ruleFile)) && (await st()).state === 'none');
+      await inv('settings:orgRules', rules0);
+      ui.close();
+    } else check('組織のルールのファイル：試験の画面につながる', false);
+    fs.rmSync(path.join(WORK, '.claude'), { recursive: true, force: true });
+  }
+
   // ---- 共同作業：宣言と競合・ボード
   const c1 = JSON.parse(txt(await call('work_claim', { owner: 'セッションA', areas: ['G:\\p\\src\\app.js'], summary: 'app.js を直す' })));
   check('最初の宣言は、重なりなし', c1.warnings.length === 0, JSON.stringify(c1.warnings));

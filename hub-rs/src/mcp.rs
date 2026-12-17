@@ -1024,6 +1024,13 @@ mod tests {
             "proposalReject",
             "orgprop::ipc",
             "prop_apply_item",
+            // 組織のルールのファイル：置く・外す・そのまま起こす・知らせる は、人の画面（IPC の settings:orgFile*・settings:orgRulesNotify）だけ（不変条件 23）
+            "orgfile",
+            "org_file_",
+            "org_files",
+            "org_rules_notify",
+            "settings:org",
+            "set_org_rules",
         ] {
             assert!(!code.contains(bad), "mcp.rs に {bad} を呼ばない");
         }
