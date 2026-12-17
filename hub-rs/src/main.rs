@@ -26,6 +26,7 @@ mod org;
 mod orgprop;
 mod platform;
 mod pty;
+mod screenenv;
 mod store;
 mod util;
 
@@ -84,6 +85,8 @@ fn app_data() -> PathBuf {
 }
 
 fn main() {
+    // いちばん初めに：画面（WebView2）の起動の設定を、環境変数から受け取らないようにする（ほかの糸・画面を作る前）
+    let screen_told = screenenv::clean();
     let title = format!("BuildersLoop Hub {}", changelog::release_name(env!("CARGO_PKG_VERSION")));
     // データの置き場：版ごと（buildersloop-hub-v10）。試験では BL_HUB_USERDATA で指定する（そのときは引き継がない）。
     let custom = std::env::var_os("BL_HUB_USERDATA").map(PathBuf::from);
@@ -121,7 +124,7 @@ fn main() {
         }
     }
     // 版の初回：この版用のポートと合言葉を作り直す（前の版と同じにしない）
-    let mut notices: Vec<String> = Vec::new();
+    let mut notices: Vec<String> = screen_told;
     if first_run {
         let reset = {
             let mut d = store.data.lock();
@@ -183,6 +186,7 @@ fn main() {
         notices.push(format!("⚠ {chat_warn}"));
     }
     for m in &notices {
+        eprintln!("[hub] {m}");
         hub.audit("Hub", "version", m);
     }
     hub.audit("Hub", "chatlog", &format!("会話の記録の置き場：{}（{}）", hub.chatlog.dir().display(), hub.chatlog.source().label()));
@@ -256,7 +260,7 @@ fn main() {
                 println!("[hub] ready"); // 通しの試験が待つ合図（JS 版と同じ）
                 let _ = std::io::stdout().flush();
             }
-            // 試験専用（開発用のビルドだけ）：画面で JavaScript を実行する（JS 版の BL_HUB_SHOT_JS と同じ。配る exe では効かない）
+            // 試験専用（開発用のビルドと、--features test-hooks で作った版だけ）：画面で JavaScript を実行する（JS 版の BL_HUB_SHOT_JS と同じ。配る exe では効かない）
             if (cfg!(debug_assertions) || cfg!(feature = "test-hooks")) && test {
                 if let Ok(js_path) = std::env::var("BL_HUB_SHOT_JS") {
                     std::thread::spawn(move || {
