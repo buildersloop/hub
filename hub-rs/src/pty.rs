@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::chatapprove::{self, Line, LineBook, Mark};
-use crate::guard::{after_last_clear, clears_screen, looks_like_permission_prompt, no_prompt_trace, strip_ansi};
+use crate::guard::{after_last_clear, clears_screen, input_box_visible, looks_like_permission_prompt, no_prompt_trace, strip_ansi};
 use crate::store::Session;
 use crate::util::{now_ms, tail_utf16, transcript_path};
 
@@ -814,7 +814,8 @@ impl PtyManager {
     /// 控えの文字にだけ、確認の語が残っているとき：確認の画面は消えたと言えるなら、ここまでの文字を「もう見ない」とする（true を返す）。
     /// Claude Code は、確認を消すとき、画面全体でなく行ごとに消す。仕事が終わって出力が止まると、控えの末尾に、消えた確認の文字が残り続ける。
     /// 消えたと言えるのは、次の全部がそろうときだけ（1 つでも欠ければ false。呼ぶ側は、Claude Code 自身の状態が idle なのも確かめる）：
-    /// 端末の再現が壊れていない・見えている画面の全体に確認の跡が無い・出力も窓の大きさも 2 秒変わっていない。
+    /// 端末の再現が壊れていない・見えている画面の全体に確認の跡が無い・画面の下の方に入力欄が見えている（確認のあいだは描かれない）・
+    /// 出力も窓の大きさも 2 秒変わっていない。
     /// 消すのは、確かめたときまでの文字だけ。あとから出る確認は、必ずその後の出力に描かれるので、見落とさない。
     pub fn drop_stale_prompt(&self, id: &str) -> bool {
         #[cfg(test)]
@@ -824,7 +825,8 @@ impl PtyManager {
         let Some(r) = self.get(id) else { return false };
         // 控えの鍵の中で、画面 → 静かさ の順に見る（見ているあいだに届いた出力は、届いた時刻が新しくなるので、false になる）
         let b = r.buf.lock();
-        if r.screen_bad.load(Ordering::SeqCst) || !no_prompt_trace(&Self::screen_text_rec(&r)) {
+        let screen = Self::screen_text_rec(&r);
+        if r.screen_bad.load(Ordering::SeqCst) || !no_prompt_trace(&screen) || !input_box_visible(&screen) {
             return false;
         }
         let quiet = now_ms() - r.last_output_at.load(Ordering::SeqCst).max(r.resized_at.load(Ordering::SeqCst));

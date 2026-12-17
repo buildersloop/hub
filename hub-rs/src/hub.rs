@@ -177,8 +177,9 @@ pub enum By {
 
 type Emit = Box<dyn Fn(&str, Value) + Send + Sync>;
 
-/// 「消えた確認の文字を、見ないことにした」記録（Hub のデータのフォルダ。1 行に 1 つ。256KB を超えたら、初めから）
+/// 「消えた確認の文字を、見ないことにした」記録（Hub のデータのフォルダ。1 行に 1 つ。256KB を超えたら、1 世代だけ .1 に回す）
 const PROMPT_GONE_RECORD: &str = "prompt-gone.jsonl";
+const PROMPT_GONE_OLD: &str = "prompt-gone.1.jsonl";
 
 pub struct Hub {
     pub store: Arc<Store>,
@@ -1286,7 +1287,7 @@ impl Hub {
         self.audit("Hub", "確認の画面", &format!("消えた確認の文字を、見ないことにしました（出力の文字：あり／見えている画面：なし／Claude Code：idle）　セッション {id}"));
         let f = self.store.dir().join(PROMPT_GONE_RECORD);
         if std::fs::metadata(&f).is_ok_and(|m| m.len() > 256 * 1024) {
-            let _ = std::fs::remove_file(&f);
+            let _ = std::fs::rename(&f, self.store.dir().join(PROMPT_GONE_OLD));
         }
         let line = json!({ "t": now_ms(), "session": id, "text": true, "screen": false, "status": "idle" });
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
@@ -3672,7 +3673,10 @@ mod tests {
 
     const UI: &str = "\x1b[2J\x1b[m\x1b[H Claude\x1b[1CCode\r\n\r\n❯ メモを作って\r\n\r\n● Write(memo.txt)\x1b[K";
     const ASK: &str = "\x1b[7;1H────────\r\n Create\x1b[1Cfile\r\n memo.txt\r\n  1 hello\r\n Do\x1b[1Cyou want to create memo.txt?\r\n ❯ 1. Yes\r\n   2. Yes, and switch to accept edits\r\n   3. No\x1b[16;2HEsc to cancel · Tab to amend";
-    const GONE: &str = "\x1b[6;1H  ⎿  書きました\x1b[7;1H\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\x1b[18;1H────────\r\n❯ \r\n────────\r\n  ⏸ manual mode on";
+    // 確認を行ごとに消したあと、消した行の下に入力欄（罫線・❯・罫線）を描く
+    const ERASE: &str = "\x1b[6;1H  ⎿  書きました\x1b[7;1H\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K";
+    const BOX: &str = "\x1b[18;1H────────\r\n❯ \r\n────────\r\n  ⏸ manual mode on";
+    const GONE: &str = concat!("\x1b[6;1H  ⎿  書きました\x1b[7;1H\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K\n\x1b[K", "\x1b[18;1H────────\r\n❯ \r\n────────\r\n  ⏸ manual mode on");
 
     /// 端末の控えと再現を本当に持つセッションと、会話の状態のファイル（status。空なら置かない）
     fn prompt_hub(status: &str) -> (Arc<Hub>, PathBuf, String) {
@@ -3746,6 +3750,33 @@ mod tests {
         let rec = std::fs::read_to_string(d.join(PROMPT_GONE_RECORD)).unwrap();
         assert!(rec.lines().count() == 1 && rec.contains(&id) && !rec.contains("memo"), "{rec}");
         assert_eq!(hub.audit_tail(50).iter().filter(|x| x["tool"] == "確認の画面").count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn erased_prompt_needs_the_input_box_on_screen() {
+        // 確認の行は消えたが、入力欄がまだ描かれていない：状態が idle で静かでも、断る
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK, ERASE] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        assert!(!looks_like_permission_prompt(&hub.ptys.screen_text(&id)));
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        // 入力欄が描かれた：送れる
+        hub.ptys.test_output(&id, BOX, 9000);
+        assert!(!hub.prompt_visible(&id));
+        send(&hub, &id).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prompt_gone_record_keeps_one_old_generation() {
+        let (hub, d) = test_hub();
+        std::fs::write(d.join(PROMPT_GONE_RECORD), "x".repeat(300 * 1024)).unwrap();
+        hub.note_prompt_gone("s1");
+        assert_eq!(std::fs::metadata(d.join(PROMPT_GONE_OLD)).unwrap().len(), 300 * 1024);
+        let now = std::fs::read_to_string(d.join(PROMPT_GONE_RECORD)).unwrap();
+        assert!(now.lines().count() == 1 && now.contains("\"s1\""), "{now}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
