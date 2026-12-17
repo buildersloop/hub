@@ -782,6 +782,10 @@ impl Hub {
 
     /// 数字を読む（MCP の org_metrics・画面）。period：today（既定）・7d・30d。unit・dept で絞れる。お金には換算しない
     pub fn org_metrics(&self, a: &Value) -> Result<Value> {
+        self.org_metrics_at(a, now_ms())
+    }
+    /// now：いまの時刻（「今日」を決める。試験では、決まった時刻を渡す）
+    fn org_metrics_at(&self, a: &Value, now: i64) -> Result<Value> {
         let period = a.get("period").and_then(|v| v.as_str()).unwrap_or("today");
         let n: i64 = match period {
             "today" | "" => 1,
@@ -796,7 +800,7 @@ impl Hub {
                 bail!("dept は {} のどれか", ORG_DEPTS.join("・"));
             }
         }
-        let to = local_day(now_ms());
+        let to = local_day(now);
         let from = day_minus(&to, n - 1);
         let days: Vec<String> = (0..n).map(|i| day_minus(&to, n - 1 - i)).collect();
         let mut months: BTreeMap<String, Month> = BTreeMap::new();
@@ -1116,14 +1120,14 @@ pub(crate) mod tests {
         hub.test_transcripts.lock().insert(a.clone(), main.clone());
         let files = hub.metric_files(&hub.session(&a).unwrap());
         assert_eq!(files, vec![(main.clone(), false), (sub.clone(), true)]);
-        let t0 = now_ms();
+        let t0 = noon();
         hub.org_metrics_tick(t0).unwrap();
         let ts = crate::util::format_local_iso(t0 + 1000);
         // 本体はサブエージェントを呼ぶ（Task）。サブエージェントの返事は別のファイル
         append(&main, &format!(r#"{{"type":"assistant","timestamp":"{ts}","message":{{"id":"p1","model":"claude-opus-4-5","content":[{{"type":"tool_use","name":"Task","input":{{}}}}],"usage":{{"input_tokens":5,"output_tokens":1}}}}}}"#));
         append(&sub, &line("s1", "claude-haiku-4-5", &ts, [2, 3, 0, 0], ""));
         hub.org_metrics_tick(t0 + 60_000).unwrap();
-        let m = hub.org_metrics(&json!({})).unwrap();
+        let m = hub.org_metrics_at(&json!({}), t0).unwrap();
         assert_eq!(m["all"]["subagents"], json!("counted"), "{m}");
         assert_eq!(m["all"]["total"]["replies"], json!(2), "{m}");
         assert!(m["all"]["usage"].as_array().unwrap().iter().any(|u| u["model"] == "claude-haiku-4-5"), "{m}");
@@ -1137,7 +1141,7 @@ pub(crate) mod tests {
         let f = d.join("a.jsonl");
         std::fs::write(&f, "").unwrap();
         hub.test_transcripts.lock().insert(a.clone(), f.clone());
-        let t0 = now_ms();
+        let t0 = noon();
         hub.org_metrics_tick(t0).unwrap();
         let ts = crate::util::format_local_iso(t0 + 1000);
         append(&f, &line("m1", "claude-opus-4-5", &ts, [10, 1, 0, 0], ""));
@@ -1145,7 +1149,7 @@ pub(crate) mod tests {
         let month_path = hub.metrics_month_path(&local_day(t0)[..7]);
         // 壊れた月のファイル：読むときは知らせる（空と見せない）。書くときは控えに移してから
         std::fs::write(&month_path, "{ 壊れた").unwrap();
-        let m = hub.org_metrics(&json!({})).unwrap();
+        let m = hub.org_metrics_at(&json!({}), t0).unwrap();
         assert!(m["warnings"][0].as_str().unwrap().contains("壊れて"), "{m}");
         append(&f, &line("m2", "claude-opus-4-5", &ts, [20, 2, 0, 0], ""));
         hub.org_metrics_tick(t0 + 120_000).unwrap();
@@ -1153,7 +1157,7 @@ pub(crate) mod tests {
         let aside: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".broken-")).collect();
         assert_eq!(aside.len(), 1, "{aside:?}");
         assert_eq!(std::fs::read_to_string(dir.join(&aside[0])).unwrap(), "{ 壊れた", "控えは、中身を変えない");
-        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(20));
+        assert_eq!(hub.org_metrics_at(&json!({}), t0).unwrap()["all"]["total"]["input"], json!(20));
         // 読めない（ここではフォルダにして再現）：書かない・読んだ位置も進めない（次の回に、同じ分を数える）
         std::fs::remove_file(&month_path).unwrap();
         std::fs::create_dir_all(&month_path).unwrap();
@@ -1165,7 +1169,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(hub.metrics_state_path()).unwrap(), state_before, "読んだ位置を進めない");
         std::fs::remove_dir(&month_path).unwrap();
         hub.org_metrics_tick(t0 + 240_000).unwrap();
-        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(7), "読めるようになったら、その分を数える");
+        assert_eq!(hub.org_metrics_at(&json!({}), t0).unwrap()["all"]["total"]["input"], json!(7), "読めるようになったら、その分を数える");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1179,7 +1183,7 @@ pub(crate) mod tests {
         std::fs::write(&fb, "").unwrap();
         hub.test_transcripts.lock().insert(a.clone(), fa.clone());
         hub.test_transcripts.lock().insert(b.clone(), fb.clone());
-        let t0 = now_ms();
+        let t0 = noon();
         hub.org_metrics_tick(t0).unwrap();
         let sp = hub.metrics_state_path();
         // 変わらない回は書かない（印を足しておき、残っているかで見る）
@@ -1193,14 +1197,14 @@ pub(crate) mod tests {
         let ts = crate::util::format_local_iso(t0 + 1000);
         append(&fa, &line("x1", "claude-opus-4-5", &ts, [1, 1, 0, 0], ""));
         hub.org_metrics_tick(t0 + 120_000).unwrap();
-        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(1));
+        assert_eq!(hub.org_metrics_at(&json!({}), t0).unwrap()["all"]["total"]["input"], json!(1));
         let st: MetricsState = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
         assert_eq!(st.files[&fa.to_string_lossy().to_string()].ids.len(), 1, "片付けても、覚えは消さない（8MB の切れ目をまたいでも二重に数えない）");
         append(&fa, &line("x2", "claude-opus-4-5", &ts, [2, 1, 0, 0], ""));
         hub.org_metrics_tick(t0 + 180_000).unwrap();
-        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(1), "1 時間たつまでは見ない");
+        assert_eq!(hub.org_metrics_at(&json!({}), t0).unwrap()["all"]["total"]["input"], json!(1), "1 時間たつまでは見ない");
         hub.org_metrics_tick(t0 + 120_000 + ARCHIVED_EVERY_MS).unwrap();
-        assert_eq!(hub.org_metrics(&json!({})).unwrap()["all"]["total"]["input"], json!(3));
+        assert_eq!(hub.org_metrics_at(&json!({}), t0).unwrap()["all"]["total"]["input"], json!(3));
         // 消えたセッションの覚えは捨てる
         hub.store.data.lock().sessions.retain(|s| s.id != b);
         hub.org_metrics_tick(t0 + 240_000 + ARCHIVED_EVERY_MS).unwrap();
@@ -1224,7 +1228,7 @@ pub(crate) mod tests {
                 s.unit = "u1".into();
             }
         }
-        let t0 = now_ms();
+        let t0 = noon();
         hub.org_metrics_tick(t0).unwrap();
         let ev = |at: i64, what: &str| OrderEvent { at, who: chief.clone(), what: what.into(), note: "メモは読まない".into() };
         {
@@ -1252,7 +1256,7 @@ pub(crate) mod tests {
         hub.org_metrics_tick(t0 + 130_000).unwrap();
         // 次の回：同じ履歴を二重に数えない。止まりの時間は、前の回のあとの分だけ足す
         hub.org_metrics_tick(t0 + 190_000).unwrap();
-        let m = hub.org_metrics(&json!({})).unwrap();
+        let m = hub.org_metrics_at(&json!({}), t0).unwrap();
         assert_eq!(m["all"]["returns"], json!(2), "{m}");
         assert_eq!(m["all"]["done"], json!(2), "{m}");
         assert_eq!(m["all"]["stalledMinutes"], json!(3), "止まりの印から 180 秒：{m}");
@@ -1277,10 +1281,10 @@ pub(crate) mod tests {
     fn stalled_time_counts_only_while_the_hub_was_running() {
         use crate::store::Order;
         let (hub, d) = mk_hub("awake");
-        let t0 = now_ms();
+        let t0 = noon();
         hub.org_metrics_tick(t0).unwrap();
         hub.store.data.lock().orders.push(Order { id: 1, kind: "child".into(), to: "gone-session".into(), unit: "u1".into(), business: "alpha".into(), state: "started".into(), stall: "long".into(), stall_since: t0 + 10_000, ..Default::default() });
-        let stalled = |hub: &Arc<Hub>| hub.org_metrics(&json!({ "period": "7d" })).unwrap()["all"]["stalledMinutes"].as_i64().unwrap();
+        let stalled = |hub: &Arc<Hub>| hub.org_metrics_at(&json!({ "period": "7d" }), t0).unwrap()["all"]["stalledMinutes"].as_i64().unwrap();
         // 前の見回りから 10 分空いた（眠っていた）：1 分前から
         hub.org_metrics_tick(t0 + 600_000).unwrap();
         assert_eq!(stalled(&hub), 1);
@@ -1292,6 +1296,13 @@ pub(crate) mod tests {
         hub.org_metrics_tick(t0 + 900_000).unwrap();
         assert_eq!(stalled(&hub), 3);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 今日の昼の 12 時（試験で、見回りの時刻を何分か先へ進めても、日をまたがないように）
+    fn noon() -> i64 {
+        let now = now_ms();
+        let off = local_offset_ms();
+        (now + off).div_euclid(DAY_MS) * DAY_MS + DAY_MS / 2 - off
     }
 
     pub(crate) fn mk_hub(prefix: &str) -> (Arc<Hub>, PathBuf) {
@@ -1344,10 +1355,10 @@ pub(crate) mod tests {
         let f = d.join("a.jsonl");
         std::fs::write(&f, line("m0", "claude-opus-4-5", "2020-01-01T00:00:00.000Z", [5, 5, 0, 0], "") + "\n").unwrap();
         hub.test_transcripts.lock().insert(a.clone(), f.clone());
-        let t0 = now_ms();
+        let t0 = noon();
         // 1 回目：数え始め（いまある記録は数えない）
         hub.org_metrics_tick(t0).unwrap();
-        let m = hub.org_metrics(&json!({})).unwrap();
+        let m = hub.org_metrics_at(&json!({}), t0).unwrap();
         assert_eq!(m["all"]["total"]["replies"], json!(0), "{m}");
         // 返事が来た → 課員の付け先で残る
         let ts = crate::util::format_local_iso(t0 + 1000);
@@ -1356,7 +1367,7 @@ pub(crate) mod tests {
             writeln!(fh, "{}", line("m1", "claude-opus-4-5", &ts, [100, 20, 0, 0], "")).unwrap();
         }).unwrap();
         hub.org_metrics_tick(t0 + 60_000).unwrap();
-        let m = hub.org_metrics(&json!({ "period": "7d" })).unwrap();
+        let m = hub.org_metrics_at(&json!({ "period": "7d" }), t0).unwrap();
         let u = m["units"].as_array().unwrap().iter().find(|x| x["key"] == "u1").cloned().unwrap();
         assert_eq!(u["total"]["input"], json!(100));
         assert_eq!(u["label"], json!("開発一課"));
@@ -1369,16 +1380,16 @@ pub(crate) mod tests {
             writeln!(fh, "{}", line("m2", "claude-opus-4-5", &ts, [7, 1, 0, 0], "")).unwrap();
         }).unwrap();
         hub.org_metrics_tick(t0 + 120_000).unwrap();
-        let m = hub.org_metrics(&json!({ "period": "7d" })).unwrap();
+        let m = hub.org_metrics_at(&json!({ "period": "7d" }), t0).unwrap();
         let u = m["units"].as_array().unwrap().iter().find(|x| x["key"] == "u1").cloned().unwrap();
         assert_eq!(u["total"]["input"], json!(100), "過去は動かない：{m}");
         let dev = m["depts"].as_array().unwrap().iter().find(|x| x["key"] == "dev").cloned().unwrap();
         assert_eq!(dev["total"]["input"], json!(107), "部門のみとして部門には足る：{m}");
         assert_eq!(m["all"]["total"]["input"], json!(107));
         // 絞り込み
-        let only = hub.org_metrics(&json!({ "period": "7d", "unit": "u1" })).unwrap();
+        let only = hub.org_metrics_at(&json!({ "period": "7d", "unit": "u1" }), t0).unwrap();
         assert_eq!(only["all"]["total"]["input"], json!(100));
-        assert!(hub.org_metrics(&json!({ "period": "1y" })).is_err());
+        assert!(hub.org_metrics_at(&json!({ "period": "1y" }), t0).is_err());
         // 日ごとの箱に残るのは、数字と id・役の種類だけ
         let month = std::fs::read_to_string(hub.metrics_month_path(&local_day(t0)[..7])).unwrap();
         assert!(!month.contains("秘密") && !month.contains("開発の人"), "{month}");
@@ -1387,13 +1398,13 @@ pub(crate) mod tests {
         hub.store.data.lock().sessions.iter_mut().find(|s| s.id == a).unwrap().last_exit = Some(json!({ "at": t0 + 150_000, "ms": 600_000, "reason": "stopped" }));
         hub.org_metrics_tick(t0 + 180_000).unwrap();
         hub.org_metrics_tick(t0 + 240_000).unwrap();
-        let m = hub.org_metrics(&json!({ "period": "7d" })).unwrap();
+        let m = hub.org_metrics_at(&json!({ "period": "7d" }), t0).unwrap();
         let run: i64 = m["all"]["runMinutes"].as_i64().unwrap();
         assert_eq!(run, 2, "数え始め（t0）から終わり（t0+150 秒）まで：{m}");
         // 動いている（同時に動いた数）
         hub.ptys.mock.lock().as_mut().unwrap().running.insert(a.clone());
         hub.org_metrics_tick(t0 + 300_000).unwrap();
-        let m = hub.org_metrics(&json!({})).unwrap();
+        let m = hub.org_metrics_at(&json!({}), t0).unwrap();
         assert!(m["all"]["peak"].as_u64().unwrap() >= 1, "{m}");
         // 作った AI：課長が作った課員（madeBy）だけ。AI が部門だけ付けて作ったもの・人が作ったものは数えない
         let agent_made = mk("AI が作った人", By::Agent, Some("dev"));
@@ -1402,7 +1413,7 @@ pub(crate) mod tests {
         assert!(!agent_made.is_empty());
         hub.org_metrics_tick(t0 + 360_000).unwrap();
         hub.org_metrics_tick(t0 + 420_000).unwrap();
-        let m = hub.org_metrics(&json!({})).unwrap();
+        let m = hub.org_metrics_at(&json!({}), t0).unwrap();
         assert_eq!(m["all"]["made"], json!(1), "1 回だけ数える・madeBy の印だけ：{m}");
         let month = std::fs::read_to_string(hub.metrics_month_path(&local_day(t0)[..7])).unwrap();
         assert!(month.contains("\"by\": \"chief-1x\""), "作った人は id の形だけ：{month}");
