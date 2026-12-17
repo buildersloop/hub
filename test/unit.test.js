@@ -1615,6 +1615,9 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const t = all({ no: '決-1', text, summary: '短い要約', named: [] });
     assert.ok(t.includes('社長の要約（AI の文）') && t.includes('：' + 'あ'.repeat(80) + '…'), t);
     assert.ok(all({ no: '決-1', text, to: '山田監査事務所', named: [] }).includes('AI の文'), 'どこへだけのときも');
+    // 名指しの行の「どこへ」は、会話でそのまま打てる形で出す（Hub が付けた toForm）
+    assert.ok(all({ no: '決-1', text, to: '山田監査事務所', toForm: '先:山田監査事務所', named: ['お金'] }).includes('どこへ：先:山田監査事務所'));
+    assert.ok(all({ no: '決-1', text, to: '山田監査事務所', named: [] }).includes('どこへ：山田監査事務所'));
   });
   check('会話での承認の「入・切」：文が無ければ「入」を押せず、確かめには組織のルールの文を出す', () => {
     const ui = inboxUi();

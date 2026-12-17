@@ -487,7 +487,7 @@ async function screen() {
   if (tools.includes('inbox_note')) {
     const ap = path.join(WORK, 'company', 'APPROVALS.md');
     fs.mkdirSync(path.dirname(ap), { recursive: true });
-    const apText = '# APPROVALS.md\n\n## 承認待ち\n- [ ] 2026-12-17 一覧の並びを新しい順にする — 見やすい\n- [ ] 2026-12-17 監査を頼む（お金がかかる） — 安心のため\n\n## 承認済み（実行待ち）\n\n## 実行済み\n- [x] 2026-12-01 色をそろえた\n';
+    const apText = '# APPROVALS.md\n\n## 承認待ち\n- [ ] 2026-12-17 一覧の並びを新しい順にする — 見やすい\n- [ ] 2026-12-17 監査を山田監査事務所に頼む（お金がかかる。様子見でもよい） — 安心のため\n\n## 承認済み（実行待ち）\n\n## 実行済み\n- [x] 2026-12-01 色をそろえた\n';
     fs.writeFileSync(ap, apText);
     const rowsOf = async () => JSON.parse(txt(await call('company_get', { business: 'orgapp' }))).approvals;
     const r1 = await rowsOf();
@@ -560,11 +560,27 @@ async function screen() {
           // 承認待ちの最後に戻る（ほかの行は変わらない）。記録は、取り消しが最後
           && fs.readFileSync(ap, 'utf8').split('\n').sort().join('\n') === apText.split('\n').sort().join('\n')
           && await until(() => (st().companyLedger || []).map((e) => e.action).join(',') === 'approved,rejected,revoked'), fs.readFileSync(ap, 'utf8').replace(/\n/g, '⏎').slice(0, 300));
+        // 名指しの行の「どこへ」：社長が付けた名前は、決裁箱に「先:」つきで出て、その形のまま打ったときだけ効く
+        const pc = new Client({ name: 'e2e-pres', version: '1.0.0' });
+        await pc.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${fs.readFileSync(path.join(fakeBin, `tok-${ORG.pres}.txt`), 'utf8').trim()}` } } }));
+        const note = (to) => pc.callTool({ name: 'inbox_note', arguments: { items: [{ no: b, to }] } });
+        const ng = await note('様子見'), okn = await note('山田監査事務所');
+        check('会話での承認：社長は、返事の語を「どこへ」に付けられず、宛先の名前は付けられる', ng.isError === true && /宛先の名前/.test(txt(ng)) && !okn.isError && (await row(b)).toForm === '先:山田監査事務所', txt(ng) + txt(okn));
+        await focus();
+        await ui.ime('決'); await ui.keys(b.slice(1) + ' '); await ui.ime('承認'); await ui.keys(' '); await ui.ime('山田監査事務所'); await ui.enter(); await sleep(1200);
+        await ui.ime('決'); await ui.keys(b.slice(1) + ' '); await ui.ime('承認'); await ui.keys(' '); await ui.ime('先：様子見'); await ui.enter(); await sleep(1200);
+        const before = (await row(b)).approvedInHub;
+        await ui.ime('決'); await ui.keys(b.slice(1) + ' '); await ui.ime('承認'); await ui.keys(' '); await ui.ime('先：山田監査事務所'); await ui.enter();
+        const named = await until(async () => (await row(b)).approvedInHub === true);
+        await until(() => (st().companyLedger || []).length === 4);
+        const led2 = (st().companyLedger || []).slice(-1)[0] || {};
+        check('会話での承認：名指しの行は、「先:」を付けた宛先を打ったときだけ承認される', before === false && named && led2.to === '山田監査事務所' && led2.words === `${b} 承認 先：山田監査事務所` && led2.named.includes('お金'), JSON.stringify([before, led2, await ui.ev('window.__n.slice(-3)')]));
+        await pc.close();
         // 「切」に戻すと、また効かない。記録のファイルに、入・切が残る
         await chat(false); await focus();
         await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認'); await ui.enter(); await sleep(1500);
         const recs = fs.readFileSync(path.join(ud, 'chat-approve.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).on);
-        check('会話での承認：「切」に戻すと承認されず、入・切が記録に残る', (await row(a)).approvedInHub === false && (st().companyLedger || []).length === 3 && JSON.stringify(recs) === '[true,false]', JSON.stringify(recs));
+        check('会話での承認：「切」に戻すと承認されず、入・切が記録に残る', (await row(a)).approvedInHub === false && (st().companyLedger || []).length === 4 && JSON.stringify(recs) === '[true,false]', JSON.stringify(recs));
         await ui.ev(`window.hub.invoke('settings:orgRules', ${JSON.stringify(rules0)})`);
         await ui.ev(`window.hub.invoke('session:stop', ${JSON.stringify(ORG.pres)})`);
         ui.close();

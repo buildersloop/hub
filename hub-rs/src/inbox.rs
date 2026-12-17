@@ -217,20 +217,26 @@ const NOT_TO_JA: &[&str] = &[
     "待", "保留", "後で", "あとで", "後ほど", "のちほど", "後日", "後回", "明日", "明後日", "来週", "来月", "今度", "今日は", "今は", "いまは", "まだ", "マダ", "やめ", "ヤメ", "辞め", "止", "不要", "不可", "不明", "不安",
     "不採用", "不許可", "不同意", "不賛成", "無し", "なし", "ナシ", "ない", "無い", "ません", "だめ", "ダメ", "駄目", "いや", "イヤ", "嫌", "否", "違", "ちがう", "ちょっと", "却下", "取消", "取り消", "取下", "取り下",
     "承認", "許可", "何", "なに", "ナニ", "なぜ", "ナゼ", "なんで", "どう", "どれ", "どこ", "どの", "いつ", "だれ", "誰", "理由", "延期", "延ば", "見送", "差し戻", "差戻", "戻", "やり直", "未定", "未確認", "検討", "考え",
-    "再考", "再確認", "要確認", "確認中", "確認し", "相談", "質問", "疑問", "反対", "拒否", "撤回", "白紙", "中断", "凍結", "キャンセル", "ストップ", "ウェイト", "ペンディング", "マッテ", "ですか", "ますか", "でしょう",
+    "様子見", "スキップ", "ホールド", "ウエイト", "リジェクト", "エヌジー", "ノーサンキュー", "無理", "尚早", "不適切", "不十分", "現状維持", "来年", "次回", "次第", "持ち帰", "要注意", "判断", "再考", "再確認", "要確認", "確認中", "確認し", "相談", "質問", "疑問", "反対", "拒否", "撤回", "白紙", "中断", "凍結", "キャンセル", "ストップ", "ウェイト", "ペンディング", "マッテ", "ですか", "ますか", "でしょう",
     "のか", "って", "けど", "かも",
 ];
 const NOT_TO_EN: &[&str] = &[
     "no", "not", "ng", "nope", "never", "none", "wait", "waiting", "hold", "stop", "cancel", "later", "pending", "pause", "postpone", "defer", "reject", "rejected", "deny", "denied", "decline", "abort", "undo", "revoke",
-    "dont", "nogo", "maybe", "tbd", "tba", "why", "what", "how", "when", "who", "which", "approve", "approved",
+    "dont", "nogo", "maybe", "tbd", "tba", "nah", "nay", "skip", "veto", "halt", "freeze", "tomorrow", "soon", "pass", "rethink", "reconsider", "unsure", "hmm", "why", "what", "how", "when", "who", "which", "approve", "approved",
 ];
+
+/// 機械の形（全体）。1：スキームかアドレスの名前・2：ホスト・3：/ から後ろ
+static MACHINE_HOST_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(https?://|[a-z0-9._%+\-]+@)?((?:[a-z0-9](?:[a-z0-9\-]*[a-z0-9])?\.)+(?:xn--[a-z0-9\-]+|[a-z]{2,24}))((?::[0-9]{1,5})?/[!-~]*)?$").unwrap());
+static MACHINE_REPO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([a-z0-9][a-z0-9_.\-]*)/([a-z0-9_.\-]+)$").unwrap());
 
 /// 「どこへ」の形か：宛先の名前（3 字から。ドメイン・URL・owner/repo・アドレス・漢字・カタカナ・英数字）だけ。
 /// 問い・感嘆の記号、ひらがなで始まる・終わるもの（文の切れはし。「さん」「さま」で終わるのは可）、止める・問う語は使えない。
 /// 社長（AI）が付けるときと、持ち主が打った行の、両方で通す（付ける語を選んで、ふつうの返事を承認に見せられないように）
 pub(crate) fn is_destination(to: &str) -> bool {
     let n = narrow(to).replace(['\'', '’'], "");
-    if n.contains(['?', '!', '؟', '‽', '¿', '¡']) {
+    // 「先:」は、Hub が付ける印（名前に含めない）
+    if after_to_mark(to.trim()).is_some() || n.contains(['?', '!', '؟', '‽', '¿', '¡']) {
         return false;
     }
     let a: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
@@ -244,6 +250,35 @@ pub(crate) fn is_destination(to: &str) -> bool {
         let address = !s.contains(char::is_whitespace) && s.contains(['.', '/', '@']);
         s.split(|c: char| !c.is_alphanumeric() && !(address && "-_".contains(c))).all(|w| !NOT_TO_EN.contains(&w))
     })
+}
+
+/// 機械の形の宛先か：全体が、URL・ドメイン・メールのアドレス・owner/repo のどれか（ふつうの返事とまぎれない形）。ほかの名前は、会話では「先:」を付けて打つ
+pub(crate) fn is_machine_to(to: &str) -> bool {
+    let n = narrow(to);
+    let t = n.trim().trim_end_matches(['。', '.', '、', ',']);
+    let ext = |d: &str| d.rsplit('.').next().is_some_and(|e| FILE_EXT.contains(&e));
+    let letters = |s: &str| s.chars().any(|c| c.is_ascii_alphabetic());
+    if let Some(c) = MACHINE_HOST_RE.captures(t) {
+        // スキームも @ も / も無い「README.md」は、ファイルの名前とみなす
+        return c.get(1).is_some() || c.get(3).is_some() || !ext(&c[2]);
+    }
+    MACHINE_REPO_RE.captures(t).is_some_and(|c| letters(&c[1]) && letters(&c[2]))
+}
+/// 会話で打つときの「どこへ」の形：機械の形はそのまま、ほかの名前は「先:」を付ける（決裁箱にも、この形で出す）
+pub(crate) fn to_form(to: &str) -> String {
+    if is_machine_to(to) { to.to_string() } else { format!("先:{to}") }
+}
+/// 打った「どこへ」から、宛先を取り出す：「先:〜」か、機械の形。どちらでもなければ None
+pub(crate) fn typed_destination(typed: &str) -> Option<String> {
+    let t = typed.trim();
+    if let Some(rest) = after_to_mark(t) {
+        return Some(rest.to_string()).filter(|r| !r.is_empty());
+    }
+    is_machine_to(t).then(|| t.to_string())
+}
+/// 頭の「先:」（全角の「：」も可）のうしろ
+fn after_to_mark(t: &str) -> Option<&str> {
+    t.strip_prefix('先').map(str::trim_start).and_then(|r| r.strip_prefix([':', '：'])).map(str::trim)
 }
 
 /// 「決-12」の形があるか（全角・半角・空白の有無・横棒の種類は、同じとみなす）
@@ -385,6 +420,10 @@ impl Hub {
             if !v.is_empty() {
                 o.insert(k.into(), json!(line(v, max)));
             }
+        }
+        // 会話で打つときの形（「決-21 承認 先:〜」の「先:〜」）。名指しの行にだけ
+        if !t.named.is_empty() && is_destination(&t.to) {
+            o.insert("toForm".into(), json!(line(&to_form(&t.to), TO_MAX * 2)));
         }
         o
     }
@@ -534,7 +573,7 @@ impl Note {
         }
         if let Some(to) = self.to.as_deref().filter(|t| !t.is_empty()) {
             if !is_destination(to) {
-                bail!("{l}：to（どこへ）は、宛先の名前だけ（{TO_MIN} 字から。ドメイン・URL・owner/repo・アドレス・会社や人の名前。問いの記号・ひらがなで始まる文・「待って」「保留」などの語は使えない）");
+                bail!("{l}：to（どこへ）は、宛先の名前だけ（{TO_MIN} 字から。ドメイン・URL・owner/repo・アドレス・会社や人の名前。問いの記号・ひらがなで始まる文・「待って」「保留」などの語・頭の「先:」は使えない）");
             }
             if !to_in_text(&row.text, to) {
                 bail!("{l}：to（どこへ）は、その行の本文に、同じ文字で書いてあるものだけ（{TO_MIN} 字から。ドメイン・URL・owner/repo は、途中までではなく全体を書く）");
@@ -766,6 +805,39 @@ pub(crate) mod tests {
         assert!(!to_in_text("公開先は example.com/日本語", "example.com"));
     }
 
+    /// 品質保証の見直しで見つかった、断る語の一覧に無かった返事
+    pub(crate) const QA_WORDS: &[&str] = &[
+        "様子見", "様子見中", "スキップ", "ホールド", "ウエイト", "リジェクト", "エヌジー", "ノーサンキュー", "絶対無理", "時期尚早", "不適切", "不十分", "現状維持", "来年度", "次回以降", "持ち帰り", "要注意", "内容次第", "社長判断", "nah",
+        "nay", "skip", "veto", "halt", "freeze", "tomorrow", "soon", "pass", "rethink", "reconsider", "unsure", "hmm",
+    ];
+
+    /// 会話で打つ「どこへ」：機械の形はそのまま、ほかの名前は「先:」を付けたときだけ
+    #[test]
+    fn names_need_the_mark_and_machine_forms_do_not() {
+        for m in [
+            "example.com", "docs.example.co.jp", "https://docs.example.com/a?b=1#c", "http://example.com", "example.com/a/b", "example.com:8080/x", "info@example.com", "no-reply@mail.example.com", "owner-a/repo.b", "ＥＸＡＭＰＬＥ．ｃｏｍ", "example.com。",
+            "https://example.com/README.md", "xn--eckwd4c7c.xn--zckzah",
+        ] {
+            assert!(is_machine_to(m), "{m}");
+            assert_eq!(to_form(m), m);
+            assert_eq!(typed_destination(m).as_deref(), Some(m));
+        }
+        for x in [
+            "", "山田監査事務所", "山田監査事務所.com", "Example Inc", "owner/repo の Release", "https://", "https://example", "example", "a b.com", "README.md", "main.rs", "12/24", "1/2", "a/b/c", "/repo", "owner/", "@example.com", "様子見/保留", "192.0.2.1", "example.com へ", "example .com",
+        ] {
+            assert!(!is_machine_to(x), "{x}");
+            assert!(typed_destination(x).is_none(), "{x}");
+        }
+        assert_eq!(to_form("山田監査事務所"), "先:山田監査事務所");
+        for t in ["先:山田監査事務所", "先：山田監査事務所", " 先 ： 山田監査事務所 ", "先: 山田監査事務所"] {
+            assert_eq!(typed_destination(t).as_deref(), Some("山田監査事務所"), "{t}");
+        }
+        for t in ["先:", "先：　", "先", "先 山田監査事務所", "宛先:山田監査事務所", "山田監査事務所 先:", "では先:山田監査事務所"] {
+            assert!(typed_destination(t).is_none(), "{t}");
+        }
+        assert_eq!(typed_destination("先:example.com").as_deref(), Some("example.com"));
+    }
+
     /// 「どこへ」は、宛先の名前の形だけ（問い・止める・打ち消す語・文の切れはしは使えない）
     #[test]
     fn destination_is_a_name_not_a_phrase() {
@@ -775,8 +847,17 @@ pub(crate) mod tests {
         ] {
             assert!(is_destination(ok), "{ok}");
         }
+        // 機械の形に見える返事
+        for w in ["n/a", "yes/no", "not/now", "wait/hold", "no.way", "stop.now", "tbd/tba"] {
+            assert!(!is_destination(w), "{w}");
+        }
+        // 断る語の一覧に足りないものがあっても、機械の形でなければ「先:」が要る
+        for w in QA_WORDS {
+            assert!(!is_destination(w), "{w}");
+            assert!(!is_machine_to(w) && typed_destination(w).is_none(), "{w}");
+        }
         for bad in [
-            "", "。", "A社", "保留", "保 留", "待って", "待ってください", "少し待つ", "って何", "って何？", "何？", "やめて", "ヤメテ", "？", "?", "example.com?", "本当！", "不要", "不要です", "中止", "一旦停止", "却下", "後で", "明日", "来週実行", "まだ早い",
+            "先:山田監査事務所", "先：山田監査事務所", "", "。", "A社", "保留", "保 留", "待って", "待ってください", "少し待つ", "って何", "って何？", "何？", "やめて", "ヤメテ", "？", "?", "example.com?", "本当！", "不要", "不要です", "中止", "一旦停止", "却下", "後で", "明日", "来週実行", "まだ早い",
             "だめ", "ダメです", "いやだな", "否決", "違う", "検討中", "承認しない", "要確認", "キャンセル", "ｷｬﾝｾﾙ希望", "ストップ", "は山田監査事務所", "に公開", "公開する", "公開するの", "本当か", "no", "NO!", "not now", "w a i t", "wait", "please wait", "stop.", "hold on",
             "don't", "no-go", "cancel/stop", "ｗａｉｔ", "later", "why",
         ] {
