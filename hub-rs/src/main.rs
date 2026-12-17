@@ -177,6 +177,11 @@ fn main() {
         }
     });
     let (hub, rx) = Hub::new(store.clone(), emit);
+    // 会話での承認の「入」が、記録と合わずに「切」に戻したとき
+    let chat_warn = hub.chat_warn.lock().clone();
+    if !chat_warn.is_empty() {
+        notices.push(format!("⚠ {chat_warn}"));
+    }
     for m in &notices {
         hub.audit("Hub", "version", m);
     }

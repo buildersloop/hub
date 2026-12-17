@@ -3,17 +3,22 @@
 //    使えるのは、1 文字ずつの打鍵・IME の確定（画面が印を付けたもの）・Backspace・Ctrl+U・Enter だけ。ほかの入力・貼り付け・AI や Hub の入力・確認の画面のあいだの打鍵が入った行は、使わない。
 //  - 読み取り（parse）：1 行の全体が、決まった形のときだけ。前後の文・問い・2 つ目の語があれば、承認ではない。
 //  - 会話の記録のファイル・AI の文・預かりの文は、使わない（ここに来るのは、人の入口の打鍵だけ）。
-use anyhow::{bail, Result};
+//  - 入・切：はじめは「切」。「入」にできるのは、人の画面（IPC の company:chatApprove）だけ。「切」と全体の停止のあいだは、ふつうの会話の文として扱う。
+use anyhow::{anyhow, bail, Result};
 use regex::Regex;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::sync::atomic::Ordering;
 use std::sync::LazyLock;
 
-use crate::company::{one_line, ApprovalItem, Say};
+use crate::company::{one_line, revoke_line, ApprovalItem, Say};
 use crate::guard::mark_invisible;
-use crate::hub::Hub;
-use crate::inbox::{has_number_form, narrow, no_label, to_in_text};
+use crate::hub::{By, Hub};
+use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_in_text};
 use crate::org::OrgRole;
-use crate::store::Session;
+use crate::store::{ChatApprove, Session};
+use crate::util::now_ms;
 
 /// 1 行に書ける番号の数
 pub const MAX_NUMBERS: usize = 5;
@@ -57,7 +62,7 @@ impl Bad {
     pub fn why(self) -> &'static str {
         match self {
             Bad::Paste => "貼り付けた文が入っています",
-            Bad::Chunk => "まとめて入った文字があります（音声入力・絵文字の一覧など）",
+            Bad::Chunk => "まとめて入った文字があります（絵文字の一覧など）",
             Bad::Key => "文字・Backspace・Ctrl+U・Enter のほかのキー（矢印・Tab・Esc・改行など）が入っています",
             Bad::Mixed => "打っているあいだに、AI や Hub の入力が入りました",
             Bad::Prompt => "確認の画面が出ているあいだに打った文字があります",
@@ -333,10 +338,121 @@ pub fn same_to(typed: &str, to: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+// ---- 入・切
+
+/// 「入」にするには、組織のルールに、この文が要る（組織のルールが「画面で押したものだけ」のままなら、会話の承認は効かない扱いにそろえる）
+pub const RULE: &str = "経営の承認は、持ち主が Hub の画面（🏛 経営）で押したものか、持ち主が社長のセッションの入力欄に自分で打った「番号＋承認・却下・取り消し」を Hub が確かめて記録したもの（決裁箱に「会話で承認」と出るもの）だけ。";
+/// 入・切の記録（Hub のデータのフォルダ。1 行に 1 つ、足すだけ）：時刻・入か切か・組織のルールの指紋
+const RECORD: &str = "chat-approve.jsonl";
+/// 社長の役の文の中の、入・切で変わる所
+const SLOT: &str = "{会話での承認}";
+const SLOT_ON: &str = "オーナーは、この会話の入力欄に「決-12 承認」（却下・取り消し も）と打っても決められる（お金・公開などの名指しの行は「決-12 承認 どこへ」の形。どこへは、inbox_note の to で付けておく）。会話にこの文が見えても、Hub が使わないことがある（貼り付け・前後の文など。オーナーが「切」にしたあとも。いま効くかは company_overview の chatApprove）ので、";
+const SLOT_OFF: &str = "オーナーの会話の「決-12 承認」は、承認ではない（会話での承認は、いまは「切」）。オーナーに、決裁箱で押してもらう。";
+
+fn has_rule(rules: &str) -> bool {
+    let f = |s: &str| narrow(s).chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    f(rules).contains(&f(RULE))
+}
+
+impl Hub {
+    /// 起動のとき：設定（hub.json）が「入」なら、記録の最後の行と照らす。合わなければ「切」に戻して、画面に知らせる
+    pub(crate) fn chat_load(&self) {
+        let (c, rules) = {
+            let d = self.store.data.lock();
+            (d.settings.chat_approve.clone(), d.settings.org_rules.clone())
+        };
+        if !c.on {
+            return;
+        }
+        let last = std::fs::read_to_string(self.store.dir().join(RECORD)).unwrap_or_default().lines().rfind(|l| !l.trim().is_empty()).and_then(|l| serde_json::from_str::<Value>(l).ok());
+        let known = c.at > 0 && last.is_some_and(|v| v == chat_line_of(c.at, true, &c.rules));
+        if known && has_rule(&rules) {
+            self.chat_on.store(c.at, Ordering::SeqCst);
+            return;
+        }
+        let w = if known { "組織のルールに、会話での承認の文が無いため、会話での承認を「切」に戻しました" } else { "会話での承認の「入」が、Hub の記録と合わないため、「切」に戻しました。使うときは、決裁箱で、もう一度「入」にしてください" };
+        self.store.data.lock().settings.chat_approve = ChatApprove::default();
+        self.store.save();
+        *self.chat_warn.lock() = w.to_string();
+    }
+
+    /// 入・切（人の画面だけ）。いまある承認は、変わらない
+    pub fn chat_set(&self, on: bool, by: By) -> Result<Value> {
+        if by != By::Human {
+            bail!("会話での承認の「入・切」は、人が画面で行います");
+        }
+        let rules = self.store.data.lock().settings.org_rules.clone();
+        if on && !has_rule(&rules) {
+            bail!("組織のルールに、会話での承認の文がありません。先に「📜 組織のルール」に次の文を入れてください：{RULE}");
+        }
+        let (now, print) = (now_ms(), crate::company::sha(&rules));
+        if !on {
+            self.chat_on.store(0, Ordering::SeqCst);
+        }
+        // 記録を残せなければ、「入」にしない（「切」は、残せなくても効く）
+        let wrote = self.chat_record(now, on, &print);
+        if on {
+            wrote.as_ref().map_err(|e| anyhow!("記録を残せないため、「入」にできません：{e}"))?;
+        }
+        self.store.data.lock().settings.chat_approve = if on { ChatApprove { on, at: now, rules: print.clone() } } else { ChatApprove::default() };
+        self.store.save();
+        if on {
+            self.chat_on.store(now, Ordering::SeqCst);
+        }
+        self.chat_warn.lock().clear();
+        self.audit("人", "company", &format!("会話での承認を「{}」にしました（組織のルールの指紋 {}）", if on { "入" } else { "切" }, &print[..12]));
+        wrote.map_err(|e| anyhow!("「切」にしましたが、記録を残せませんでした：{e}"))?;
+        Ok(self.chat_info())
+    }
+    fn chat_record(&self, at: i64, on: bool, print: &str) -> Result<()> {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.store.dir().join(RECORD))?;
+        // 前の行が途中で切れていても、つながらないように、改行から始める
+        f.write_all(format!("\n{}\n", chat_line_of(at, on, print)).as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    }
+    /// 組織のルールを保存したあと：会話での承認の文が無くなっていたら、「切」にする
+    pub(crate) fn chat_after_rules(&self) {
+        let rules = self.store.data.lock().settings.org_rules.clone();
+        if self.chat_on.load(Ordering::SeqCst) > 0 && !has_rule(&rules) {
+            let _ = self.chat_set(false, By::Human);
+            self.notice("組織のルールから会話での承認の文が無くなったため、会話での承認を「切」にしました");
+        }
+    }
+
+    /// 会話での承認が効かないわけ（効くなら None）
+    pub(crate) fn chat_off(&self) -> Option<&'static str> {
+        if self.chat_on.load(Ordering::SeqCst) == 0 {
+            return Some("会話での承認は「切」です。決裁箱で押してください");
+        }
+        self.store.data.lock().company_global_stop.is_some().then_some("全体の停止中は、会話での承認は効きません。決裁箱で押してください")
+    }
+    /// 画面に出す、入・切のようす
+    pub(crate) fn chat_info(&self) -> Value {
+        let at = self.chat_on.load(Ordering::SeqCst);
+        let ready = has_rule(&self.store.data.lock().settings.org_rules);
+        json!({ "on": at > 0, "at": at, "ready": ready, "rule": RULE, "warn": self.chat_warn.lock().clone() })
+    }
+    /// 社長の役の文に、いまの入・切を入れる
+    pub(crate) fn chat_rules(&self, rules: &str) -> String {
+        rules.replace(SLOT, if self.chat_on.load(Ordering::SeqCst) > 0 { SLOT_ON } else { SLOT_OFF })
+    }
+}
+fn chat_line_of(at: i64, on: bool, print: &str) -> Value {
+    json!({ "t": at, "on": on, "rules": print })
+}
+
 impl Hub {
     /// 人が画面で打って Enter で送った 1 行（端末の帳面から届いた、承認のつもりの形のもの）。結果は、画面の知らせで出す（社長の端末には、何も打たない）
     pub(crate) fn chat_line(&self, id: &str, line: &Line) {
         let Some(s) = self.session(id) else { return };
+        // 「切」・全体の停止中：ふつうの会話の文。決まった形の 1 行なら、画面にだけ知らせる
+        if let Some(w) = self.chat_off() {
+            if self.org_role(&s) == OrgRole::President && parse(&line.text).is_some() {
+                self.notice(&format!("{w}。何も変わっていません"));
+            }
+            return;
+        }
         if self.org_role(&s) != OrgRole::President {
             if line.bad.is_none() && parse(&line.text).is_some() {
                 self.notice("会話での承認が使えるのは、社長のセッションの入力欄だけです。何も変わっていません");
@@ -351,8 +467,14 @@ impl Hub {
 
     /// 1 行を確かめて、画面のボタンと同じ関数で、承認・却下・取り消しにする（先にすべて確かめ、1 つでも合わなければ何もしない）
     pub(crate) fn chat_decide(&self, s: &Session, line: &Line) -> Result<String> {
+        if let Some(w) = self.chat_off() {
+            bail!("{w}");
+        }
         if let Some(b) = line.bad {
-            bail!("{}。はじめから自分で打ち直すか、決裁箱で押してください", b.why());
+            bail!("{}。もう一度はじめから自分で打てば使えます（決裁箱で押すこともできます）", b.why());
+        }
+        if line.start < self.chat_on.load(Ordering::SeqCst) {
+            bail!("会話での承認を「入」にする前に、打ち始めた行です。もう一度打ってください");
         }
         let Some(cmd) = parse(&line.text) else {
             bail!("1 行の全体が「決-12 承認」の形のときだけ使えます（前後の文・問い・2 つ目の語があると使いません。語は 承認・却下・取り消し）");
@@ -364,7 +486,10 @@ impl Hub {
         if let Some(n) = cmd.nos.iter().find(|n| !seen.insert(**n)) {
             bail!("{} が、2 回書かれています", no_label(*n));
         }
+        // 先に、すべての行を、画面のボタンと同じ検査まで通す（書くのは、そのあと。1 つでも合わなければ、何もしない）
+        let _g = self.company_decide_lock.lock();
         let mut rows: Vec<(String, ApprovalItem)> = Vec::new();
+        let mut files: HashMap<String, String> = HashMap::new();
         for n in &cmd.nos {
             let l = no_label(*n);
             let Some(biz) = self.store.data.lock().decision_rows.iter().find(|x| x.no == *n).map(|x| x.business.clone()) else { bail!("{l} は、ありません") };
@@ -372,16 +497,26 @@ impl Hub {
             if row.tag.at <= 0 || row.tag.at > line.start {
                 bail!("{l} は、打ち始めたあとに出た番号です。決裁箱で中身を見てから、もう一度打ってください");
             }
-            Self::chat_check(&cmd, &row, &l)?;
+            Self::chat_check(&cmd, &row, &l, line.start)?;
+            let b = self.company_biz(&biz)?;
+            let cur = match files.remove(&biz) {
+                Some(t) => t,
+                None => self.company_approvals_file(&b)?,
+            };
+            let next = match cmd.word {
+                Word::Revoke => self.company_revoke_check(&b, &cur, &row.key).and_then(|_| if cmd.nos.len() > 1 { revoke_line(&cur, &row.key) } else { Ok(cur) }),
+                w => self.company_decide_check(&b, &cur, &row.key, w == Word::Approve),
+            };
+            files.insert(biz.clone(), next.map_err(|e| anyhow!("{l}：{e}"))?);
             rows.push((biz, row));
         }
         let say = Say { via: "chat", words: one_line(&line.text, 200), session: s.id.clone(), to: one_line(&cmd.to, 200), ..Default::default() };
         let mut done: Vec<String> = Vec::new();
         for (biz, row) in &rows {
             let r = match cmd.word {
-                Word::Approve => self.company_decide_by(biz, &row.key, true, &say),
-                Word::Reject => self.company_decide_by(biz, &row.key, false, &say),
-                Word::Revoke => self.company_revoke_by(biz, &row.key, &say),
+                Word::Approve => self.company_decide_locked(biz, &row.key, true, &say),
+                Word::Reject => self.company_decide_locked(biz, &row.key, false, &say),
+                Word::Revoke => self.company_revoke_locked(biz, &row.key, &say),
             };
             if let Err(e) = r {
                 let before = if done.is_empty() { String::new() } else { format!("（{} は、{}にしました）", done.join("・"), cmd.word.label()) };
@@ -397,8 +532,8 @@ impl Hub {
         })
     }
 
-    /// 1 つの行に、その語が使えるか
-    fn chat_check(cmd: &Cmd, row: &ApprovalItem, l: &str) -> Result<()> {
+    /// 1 つの行に、その語が使えるか（start：打ち始めた時刻）
+    fn chat_check(cmd: &Cmd, row: &ApprovalItem, l: &str, start: i64) -> Result<()> {
         let pending = row.section == "pending" && !row.checked;
         if cmd.word == Word::Revoke {
             if row.section == "done" {
@@ -419,14 +554,14 @@ impl Hub {
             return Ok(());
         }
         if row.tag.named.is_empty() {
-            // 名指しでない行：後ろの文は、その行の「どこへ」と同じときだけ（「決-12 承認 は待って」を承認にしない）
-            if !cmd.to.is_empty() && !same_to(&cmd.to, &row.tag.to) {
+            // 名指しでない行：「決-12 承認」だけ。後ろに何か書いてあれば、どんな文でも使わない
+            if !cmd.to.is_empty() {
                 bail!("「承認」のあとに文があります（承認するときは「{l} 承認」だけを打ちます）");
             }
             return Ok(());
         }
         let why = row.tag.named.join("・");
-        if row.tag.to.is_empty() || !to_in_text(&row.text, &row.tag.to) {
+        if row.tag.to.is_empty() || !to_in_text(&row.text, &row.tag.to) || !is_destination(&row.tag.to) {
             bail!("{l} は名指しの行（{why}）で、「どこへ」が付いていません。決裁箱で本文を見て、押してください");
         }
         if cmd.nos.len() > 1 {
@@ -435,8 +570,14 @@ impl Hub {
         if cmd.to.is_empty() {
             bail!("{l} は名指しの行（{why}）です。決裁箱に出ている「どこへ」も、同じ 1 行に打ってください（「{l} 承認 どこへ」の形）");
         }
+        if !is_destination(&cmd.to) {
+            bail!("「承認」のあとの文が、宛先の名前ではありません（{l} は名指しの行です。決裁箱に出ている「どこへ」だけを打ちます）");
+        }
         if !same_to(&cmd.to, &row.tag.to) {
             bail!("{l} の「どこへ」が、決裁箱に出ているものと違います");
+        }
+        if row.tag.to_at > start {
+            bail!("{l} の「どこへ」が、打ち始めたあとに変わりました。決裁箱で見直してから、もう一度打ってください");
         }
         Ok(())
     }
@@ -692,11 +833,24 @@ mod tests {
     }
 
     // ---- Hub の側（番号と行を確かめて、画面のボタンと同じ関数で決める）
-    use crate::inbox::tests::{file, key_of, row, setup, write, MONEY, OLD, PLAIN};
+    use crate::inbox::tests::{file, key_of, row, setup as setup_off, write, MONEY, OLD, PLAIN};
     use serde_json::json;
 
     fn said(hub: &Hub, id: &str, text: &str) -> Result<String> {
         hub.chat_decide(&hub.session(id).unwrap(), &Line { text: text.into(), bad: None, start: crate::util::now_ms() })
+    }
+    /// 会話での承認を「入」にした Hub（組織のルールに、その文がある）
+    fn setup(prefix: &str) -> (std::sync::Arc<Hub>, std::path::PathBuf, [String; 6]) {
+        let x = setup_off(prefix);
+        x.0.set_org_rules(&format!("使うアカウントは 1 つだけ。\n{RULE}")).unwrap();
+        x.0.chat_set(true, By::Human).unwrap();
+        x
+    }
+    /// 1 行を送って、画面に出た知らせ
+    fn told(hub: &Hub, id: &str, text: &str) -> String {
+        let n = hub.audit_tail(1000).len();
+        hub.chat_line(id, &Line { text: text.into(), bad: None, start: now_ms() });
+        hub.audit_tail(1000)[n..].iter().filter(|e| e["tool"] == json!("notice")).map(|e| e["summary"].as_str().unwrap().to_string()).collect::<Vec<_>>().join("｜")
     }
     fn no(hub: &Hub, part: &str) -> String {
         row(hub, "alpha", part)["no"].as_str().unwrap().to_string()
@@ -780,7 +934,7 @@ mod tests {
         let (n, plain) = (no(&hub, "監査"), no(&hub, "新しい順"));
         assert!(said(&hub, &pres, &format!("{n} 承認 山田監査事務所")).unwrap_err().to_string().contains("付いていません"));
         hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "to": "山田監査事務所" }] })).unwrap();
-        for (t, why) in [(format!("{n} 承認"), "名指しの行"), (format!("{n} 承認 山田"), "違います"), (format!("{n} 承認 佐藤監査事務所"), "違います"), (format!("{plain} {n} 承認"), "1 行に 1 つ"), (format!("{n} {plain} 承認 山田監査事務所"), "1 行に 1 つ")] {
+        for (t, why) in [(format!("{n} 承認"), "名指しの行"), (format!("{n} 承認 山田"), "宛先の名前"), (format!("{n} 承認 山田監査"), "違います"), (format!("{n} 承認 佐藤監査事務所"), "違います"), (format!("{plain} {n} 承認"), "1 行に 1 つ"), (format!("{n} {plain} 承認 山田監査事務所"), "1 行に 1 つ")] {
             assert!(said(&hub, &pres, &t).unwrap_err().to_string().contains(why), "{t}");
         }
         assert_eq!(ledger(&hub), 0, "1 つでも合わなければ、どれも承認しない");
@@ -813,6 +967,262 @@ mod tests {
         for w in ["承認", "却下", "取り消し"] {
             assert!(said(&hub, &pres, &format!("{x} {w}")).is_err(), "{w}");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // T19：「承認」のあとの文は、社長（AI）が「どこへ」に何を付けても、承認にならない（宛先の名前の形だけ。名指しでない行では、宛先でも使わない）
+    #[test]
+    fn words_after_approval_never_count_whatever_the_president_sets() {
+        let (hub, d, [pres, ..]) = setup("chf");
+        let words = ["保留", "待って", "って何", "って何？", "やめて", "？", "何？", "NG", "wait", "w a i t", "no", "本当？", "本当に公開するの", "保 留 中", "中止して", "ＳＴＯＰ", "不要です", "明日まで", "承認しない", "検討中"];
+        let body = words.join("／");
+        let (p, m) = (format!("2026-12-13 並べ方の案／{body}／山田監査事務所 に見せる"), format!("2026-12-14 監査にお金を払う／{body}／山田監査事務所"));
+        write(&hub, "alpha", &[&p, &m], &[], &[]);
+        let (p, m) = (no(&hub, "並べ方の案"), no(&hub, "監査にお金"));
+        assert!(row(&hub, "alpha", "監査にお金")["named"].as_array().unwrap().contains(&json!("お金")));
+        for w in words {
+            for n in [&p, &m] {
+                // 社長は、付けられない
+                assert!(hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "to": w }] })).is_err(), "{n} {w}");
+                // データに入っていても（前の版・手で書いたもの）、使わない
+                for x in hub.store.data.lock().decision_rows.iter_mut() {
+                    x.to = w.into();
+                }
+                for t in [format!("{n} 承認 {w}"), format!("{n} 承認　{w}"), format!("{n} 承認 {w}。"), format!("{n} 承認 {}", w.replace(' ', ""))] {
+                    assert!(said(&hub, &pres, &t).is_err(), "{t}");
+                    hub.chat_line(&pres, &Line { text: t, bad: None, start: now_ms() });
+                }
+            }
+        }
+        assert_eq!(ledger(&hub), 0);
+        // 宛先の名前を付けた、名指しでない行：後ろに宛先を打っても使わない（「決-N 承認」だけ）
+        for n in [&p, &m] {
+            hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "to": "山田監査事務所" }] })).unwrap();
+        }
+        if row(&hub, "alpha", "並べ方の案")["named"] == json!([]) {
+            assert!(said(&hub, &pres, &format!("{p} 承認 山田監査事務所")).unwrap_err().to_string().contains("だけを打ちます"));
+            said(&hub, &pres, &format!("{p} 承認")).unwrap();
+        }
+        said(&hub, &pres, &format!("{m} 承認 山田監査事務所")).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 社長（AI）が「どこへ」を、持ち主が打つ前・打っているあいだ・打ったあとに書き換える
+    #[test]
+    fn destination_changed_around_typing_never_approves_another_one() {
+        let (hub, d, [pres, ..]) = setup("chg");
+        write(&hub, "alpha", &["2026-12-14 監査にお金を払う。山田監査事務所 か 鈴木監査事務所"], &[], &[]);
+        let n = no(&hub, "監査に");
+        let to = |t: &str| hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": n, "to": t }] }));
+        let line = |t: &str, start: i64| hub.chat_decide(&hub.session(&pres).unwrap(), &Line { text: format!("{n} 承認 {t}"), bad: None, start });
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(5));
+        to("山田監査事務所").unwrap();
+        // 打つ前に変わった：画面で見たほう（前の宛先）を打っても、合わない
+        to("鈴木監査事務所").unwrap();
+        tick();
+        assert!(line("山田監査事務所", now_ms()).unwrap_err().to_string().contains("違います"));
+        // 打っているあいだに変わった：いまの「どこへ」と同じ文でも、使わない
+        let start = now_ms();
+        tick();
+        to("山田監査事務所").unwrap();
+        assert!(line("山田監査事務所", start).unwrap_err().to_string().contains("打ち始めたあとに変わりました"));
+        // 同じ「どこへ」を付け直しただけなら、変わったことにしない
+        tick();
+        let start = now_ms();
+        tick();
+        to("山田監査事務所").unwrap();
+        assert_eq!(ledger(&hub), 0);
+        line("山田監査事務所", start).unwrap();
+        // 打ったあと：付け直せない。記録は、打ったまま
+        assert!(to("鈴木監査事務所").unwrap_err().to_string().contains("もうオーナーが承認"));
+        hub.store.data.lock().decision_rows.iter_mut().for_each(|x| x.to = "鈴木監査事務所".into());
+        let r = row(&hub, "alpha", "監査に");
+        assert_eq!((&r["approvedInHub"], &r["approval"]["to"]), (&json!(true), &json!("山田監査事務所")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 番号を並べた行：画面のボタンの検査（重ね・流用・写し・見えない文字）で 1 つでも断られるなら、どれも変わらない
+    #[test]
+    fn several_numbers_change_nothing_when_one_is_refused() {
+        let (hub, d, [pres, ..]) = setup("chh");
+        let (a, b) = ("2026-12-10 一つ目を試す", "2026-12-10 二つ目を試す");
+        let same = |pending: &[&str], waiting: &[&str], done: &[&str], why: &str, w: &str| {
+            write(&hub, "alpha", pending, waiting, done);
+            let before = std::fs::read_to_string(file(&hub, "alpha")).unwrap();
+            let (x, y) = (no(&hub, "一つ目"), no(&hub, "二つ目"));
+            let n = ledger(&hub);
+            for t in [format!("{x} {y} {w}"), format!("{y} {x} {w}")] {
+                let e = said(&hub, &pres, &t).unwrap_err().to_string();
+                assert!(e.contains(why), "{t}：{e}");
+            }
+            assert_eq!(ledger(&hub), n, "{why}");
+            assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), before, "{why}");
+        };
+        // 同じ文の行が、ほかの節にもある
+        same(&[a, b], &[], &[b], "承認待ちではありません", "承認");
+        // 見えない文字
+        let hidden = format!("{b}\u{200b}見えない");
+        same(&[a, &hidden], &[], &[], "見えない文字", "承認");
+        // 使い終わった承認の流用・使われずに残っている承認の重ね
+        write(&hub, "alpha", &[b], &[], &[]);
+        said(&hub, &pres, &format!("{} 承認", no(&hub, "二つ目"))).unwrap();
+        same(&[a, b], &[], &[], "承認", "承認");
+        // 取り消し：承認の無い行が混ざれば、どれも取り消さない
+        write(&hub, "alpha", &[a], &[b], &[]);
+        assert!(approved(&hub, "二つ目"));
+        same(&[a], &[b], &[], "取り消す承認がありません", "取り消し");
+        assert!(approved(&hub, "二つ目"));
+        // 合っていれば、まとめて効く
+        said(&hub, &pres, &format!("{} 承認", no(&hub, "一つ目"))).unwrap();
+        let n = ledger(&hub);
+        said(&hub, &pres, &format!("{} {} 取り消し", no(&hub, "一つ目"), no(&hub, "二つ目"))).unwrap();
+        assert_eq!(ledger(&hub), n + 4);
+        assert!(!approved(&hub, "一つ目") && !approved(&hub, "二つ目"));
+        said(&hub, &pres, &format!("{} {} 承認", no(&hub, "一つ目"), no(&hub, "二つ目"))).unwrap();
+        assert!(approved(&hub, "一つ目") && approved(&hub, "二つ目"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 入・切：はじめは「切」。組織のルールに文があるときだけ、人の画面だけが「入」にできる
+    #[test]
+    fn chat_approval_is_off_until_the_owner_turns_it_on() {
+        let (hub, d, [pres, _, _, chief, ..]) = setup_off("chs");
+        let n = no(&hub, "新しい順");
+        let line = format!("{n} 承認");
+        let file_of = |hub: &Hub| hub.store.dir().join(RECORD);
+        // 切：ふつうの会話の文。画面にだけ知らせ、記録も、社長への文も無い
+        assert_eq!(hub.company_overview(false)["chatApprove"], json!(false));
+        assert!(hub.company_overview(false).get("chatApproveInfo").is_none());
+        hub.ptys.mock.lock().as_mut().unwrap().running.insert(pres.clone());
+        let t = told(&hub, &pres, &line);
+        assert!(t.contains("「切」です") && t.contains("決裁箱で押してください"), "{t}");
+        assert_eq!(told(&hub, &pres, "今日の予定は？"), "");
+        assert_eq!(told(&hub, &chief, &line), "");
+        assert!(said(&hub, &pres, &line).is_err());
+        assert!(hub.ptys.mock.lock().as_ref().unwrap().writes.is_empty(), "社長の端末には打たない");
+        assert!(!approved(&hub, "新しい順") && ledger(&hub) == 0);
+        // 組織のルールに文が無ければ、「入」にできない。AI からは、どちらもできない
+        assert!(hub.chat_set(true, By::Human).unwrap_err().to_string().contains("組織のルール"));
+        assert!(!file_of(&hub).exists());
+        hub.set_org_rules(&format!("一つ目の決まり。\n{}\n別の決まり。", RULE.replace("」を Hub が", "」を\nHub が"))).unwrap();
+        assert!(hub.chat_set(true, By::Agent).is_err() && hub.chat_set(false, By::Agent).is_err());
+        assert!(!said(&hub, &pres, &line).is_ok(), "文を入れただけでは「切」のまま");
+        // 入にする前の承認は、変わらない
+        let money = key_of(&hub, "監査");
+        hub.company_decide("alpha", &money, true).unwrap();
+        let before = now_ms() - 1;
+        let v = hub.chat_set(true, By::Human).unwrap();
+        assert_eq!((&v["on"], &v["ready"], &v["rule"]), (&json!(true), &json!(true), &json!(RULE)));
+        assert_eq!((ledger(&hub), approved(&hub, "監査"), hub.company_overview(false)["chatApprove"].clone()), (1, true, json!(true)));
+        // 記録：時刻・入・組織のルールの指紋
+        let rec = std::fs::read_to_string(file_of(&hub)).unwrap();
+        let last: Value = serde_json::from_str(rec.lines().last().unwrap()).unwrap();
+        assert_eq!((&last["on"], &last["t"], &last["rules"]), (&json!(true), &v["at"], &json!(crate::company::sha(&hub.store.data.lock().settings.org_rules))));
+        assert!(hub.audit_tail(50).iter().any(|e| e["summary"].as_str().unwrap().contains("会話での承認を「入」にしました")));
+        // 入にする前に打ち始めた行は、使わない
+        let early = hub.chat_decide(&hub.session(&pres).unwrap(), &Line { text: line.clone(), bad: None, start: before });
+        assert!(early.unwrap_err().to_string().contains("「入」にする前"));
+        // 全体の停止のあいだは、効かない
+        hub.company_set_global_stop(true, false);
+        assert!(told(&hub, &pres, &line).contains("全体の停止中"));
+        assert!(said(&hub, &pres, &line).is_err() && !approved(&hub, "新しい順"));
+        assert_eq!(hub.company_overview(true)["chatApprove"], json!(false));
+        hub.company_set_global_stop(false, false);
+        said(&hub, &pres, &line).unwrap();
+        // 切に戻す：取り消しの行も効かない。いまある承認は、変わらない
+        hub.chat_set(false, By::Human).unwrap();
+        assert!(said(&hub, &pres, &format!("{n} 取り消し")).is_err() && approved(&hub, "新しい順"));
+        assert_eq!(std::fs::read_to_string(file_of(&hub)).unwrap().lines().filter(|l| !l.is_empty()).count(), 2);
+        // 組織のルールから文が無くなったら、切に戻る
+        hub.chat_set(true, By::Human).unwrap();
+        hub.set_org_rules("一つ目の決まり。").unwrap();
+        assert!(hub.chat_off().is_some() && !hub.store.data.lock().settings.chat_approve.on);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 起動のとき：設定だけが「入」・記録だけが「入」・記録の最後が「切」・指紋や時刻が違う・文が無い なら「切」。画面に知らせる
+    #[test]
+    fn switch_survives_restart_only_when_the_record_agrees() {
+        let (hub, d, _) = setup("chr");
+        let dir = hub.store.dir().to_path_buf();
+        let good = hub.store.data.lock().settings.chat_approve.clone();
+        let rules = hub.store.data.lock().settings.org_rules.clone();
+        let rec = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        // 起動し直した形
+        let boot = |c: &ChatApprove, rec: &str, rules: &str| {
+            let (store, _) = crate::store::Store::open(d.join("boot").join(format!("{}", now_ms())).join("hub.json"), Some(d.join("work-default"))).unwrap();
+            std::fs::create_dir_all(store.dir()).unwrap();
+            let f = store.dir().join(RECORD);
+            let _ = std::fs::remove_file(&f);
+            if !rec.is_empty() {
+                std::fs::write(&f, rec).unwrap();
+            }
+            store.data.lock().settings.chat_approve = c.clone();
+            store.data.lock().settings.org_rules = rules.into();
+            let (h, _rx) = Hub::new(store, Box::new(|_, _| {}));
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let on = h.chat_off().is_none();
+            assert_eq!(h.store.data.lock().settings.chat_approve.on, on);
+            let w = h.chat_warn.lock().clone();
+            (on, w)
+        };
+        assert_eq!(boot(&good, &rec, &rules), (true, String::new()));
+        assert_eq!(boot(&ChatApprove::default(), &rec, &rules), (false, String::new()), "記録だけが入");
+        let off = format!("{rec}{}\n", chat_line_of(good.at + 1, false, &good.rules));
+        let wrong = ChatApprove { at: good.at + 1, ..good.clone() };
+        let print = ChatApprove { rules: "x".into(), ..good.clone() };
+        for (c, r, why) in [(&good, "", "記録が無い"), (&good, "こわれた行\n", "読めない"), (&good, off.as_str(), "最後が切"), (&wrong, rec.as_str(), "時刻"), (&print, rec.as_str(), "指紋")] {
+            let (on, w) = boot(c, r, &rules);
+            assert!(!on && w.contains("記録と合わない"), "{why}：{w}");
+        }
+        let (on, w) = boot(&good, &rec, "別の決まり");
+        assert!(!on && w.contains("文が無い"), "{w}");
+        // 新しい版へ引き継いだときは、「切」から
+        assert!(hub.store.data.lock().settings.chat_approve.on);
+        crate::store::apply_first_run(&mut hub.store.data.lock(), 11, "V10");
+        assert!(!hub.store.data.lock().settings.chat_approve.on);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 社長の役の文は、いまの入・切にそろえる
+    #[test]
+    fn president_rules_follow_the_switch() {
+        let (hub, d, [pres, ..]) = setup_off("cht");
+        let text = || hub.identity_text(&hub.session(&pres).unwrap());
+        let off = text();
+        assert!(off.contains("「決-12 承認」は、承認ではない（会話での承認は、いまは「切」）") && !off.contains("と打っても決められる") && !off.contains(SLOT), "{off}");
+        hub.set_org_rules(RULE).unwrap();
+        hub.chat_set(true, By::Human).unwrap();
+        let on = text();
+        assert!(on.contains("と打っても決められる") && !on.contains("いまは「切」") && !on.contains(SLOT), "{on}");
+        for t in [SLOT_ON, SLOT_OFF, RULE] {
+            assert!(crate::guard::permission_words_in(t).is_empty(), "{t}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 会話での承認は、経営の承認の行だけ：組織の変更案・CLAUDE.md の変更案には効かない
+    #[test]
+    fn chat_approval_reaches_only_approval_rows() {
+        let (hub, d, [pres, ..]) = setup("chu");
+        no(&hub, "新しい順"); // 番号を付ける（打つ前に、画面で見ている）
+        let r = hub.claude_md_propose("alpha", None, "# 案\n", "試す", By::Agent).unwrap();
+        let md = r["id"].as_str().unwrap_or("").to_string();
+        let op = hub.org_propose(Some(&pres), &json!({ "title": "事業A の目標", "reason": "試す", "items": [{ "type": "goals", "business": "alpha", "text": "# 目標\n- 試す" }] }));
+        let props = || hub.org_proposals_ui();
+        let (before, pend) = (props(), hub.claude_pending_list(None));
+        assert!(op.is_ok() && hub.org_proposals_open() == 1, "{op:?}");
+        assert_eq!(pend.as_array().unwrap().len(), 1);
+        let last = hub.store.data.lock().decision_seq;
+        let mut lines: Vec<String> = (1..=last + 3).map(|n| format!("決-{n} 承認")).collect();
+        lines.extend([format!("決-{md} 承認"), "案-1 承認".into(), "1 承認".into(), "変更案 承認".into()]);
+        for t in lines {
+            hub.chat_line(&pres, &Line { text: t, bad: None, start: now_ms() });
+        }
+        assert!(approved(&hub, "新しい順"), "承認の行には効いている");
+        assert_eq!(props(), before);
+        assert_eq!(hub.claude_pending_list(None), pend);
+        assert!(!d.join("work-alpha").join("CLAUDE.md").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

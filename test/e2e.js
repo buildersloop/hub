@@ -115,7 +115,7 @@ async function screen() {
     enter: async () => { await sleep(150); await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }); await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }); await sleep(150); },
     // IME：変換の途中 → 確定
     ime: async (s) => { await cdp('Input.imeSetComposition', { text: s, selectionStart: s.length, selectionEnd: s.length }); await sleep(60); await cdp('Input.insertText', { text: s }); await sleep(150); },
-    // 変換を通らない、まとまった文字（音声入力など）
+    // 変換を通らない、まとまった文字
     text: async (s) => { await cdp('Input.insertText', { text: s }); await sleep(150); },
     close: () => ws.close(),
   };
@@ -502,16 +502,30 @@ async function screen() {
         check('会話での承認：社長の入力欄を選べる', await until(focus));
         const a = nos[0], b = nos[1];
         const num = a.slice(1);   // 「-12」
-        // AI の文（連絡）では、承認されない
+        await focus();
+        // はじめは「切」：人が打った決まった形の 1 行でも、承認されず、画面にだけ知らせる。「入」は、組織のルールに文があるときだけ
+        await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認'); await ui.enter(); await sleep(1500);
+        check('会話での承認：はじめは「切」で、決まった形の 1 行でも承認されない', (await row(a)).approvedInHub === false && (st().companyLedger || []).length === 0 && /「切」です/.test(await ui.ev('window.__n.join("|")')), await ui.ev('window.__n.join("|")'));
+        const chat = (on) => ui.ev(`window.hub.invoke('company:chatApprove', ${on})`);
+        const ov = () => ui.ev(`window.hub.invoke('company:overview')`);
+        const no1 = await chat(true);
+        const info = (await ov()).value.chatApproveInfo;
+        const rules0 = await ui.ev('S.settings.orgRules || ""');
+        await ui.ev(`window.hub.invoke('settings:orgRules', ${JSON.stringify(info.rule)})`);
+        const yes = await chat(true);
+        check('会話での承認：組織のルールに文が無ければ「入」にできず、文を入れて「入」にすると効く', no1.ok === false && /組織のルール/.test(no1.error) && info.on === false && info.ready === false && yes.ok === true && (await ov()).value.chatApprove === true, JSON.stringify([no1, info, yes]));
+        await focus();
+        // ここから「入」。AI の文（連絡）では、承認されない
         const sr = await call('session_send', { id: ORG.pres, text: `${a} 承認` });
         await sleep(2500);
         check('会話での承認：AI から送った同じ文では、承認されない', (await row(a)).approvedInHub === false, txt(sr));
         // 前後に文のある行
         await focus(); await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認していいの？'); await ui.enter(); await sleep(1200);
-        check('会話での承認：問いの行では、承認されない', (await row(a)).approvedInHub === false);
+        await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認'); await ui.keys(' '); await ui.ime('保留'); await ui.enter(); await sleep(1200);
+        check('会話での承認：問いの行・後ろに文のある行では、承認されない', (await row(a)).approvedInHub === false);
         // まとめて入った文字（貼り付け・IME でない塊）
         await ui.text(`${a} 承認`); await ui.enter(); await sleep(1200);
-        check('会話での承認：まとめて入った文字では、承認されない', (await row(a)).approvedInHub === false);
+        check('会話での承認：まとめて入った文字では、承認されない', (await row(a)).approvedInHub === false && (st().companyLedger || []).length === 0);
         // 人の打鍵と IME の確定
         await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認'); await ui.enter();
         const okd = await until(async () => (await row(a)).approvedInHub === true);
@@ -527,6 +541,12 @@ async function screen() {
           // 承認待ちの最後に戻る（ほかの行は変わらない）。記録は、取り消しが最後
           && fs.readFileSync(ap, 'utf8').split('\n').sort().join('\n') === apText.split('\n').sort().join('\n')
           && await until(() => (st().companyLedger || []).map((e) => e.action).join(',') === 'approved,rejected,revoked'), fs.readFileSync(ap, 'utf8').replace(/\n/g, '⏎').slice(0, 300));
+        // 「切」に戻すと、また効かない。記録のファイルに、入・切が残る
+        await chat(false); await focus();
+        await ui.ime('決'); await ui.keys(num + ' '); await ui.ime('承認'); await ui.enter(); await sleep(1500);
+        const recs = fs.readFileSync(path.join(ud, 'chat-approve.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).on);
+        check('会話での承認：「切」に戻すと承認されず、入・切が記録に残る', (await row(a)).approvedInHub === false && (st().companyLedger || []).length === 3 && JSON.stringify(recs) === '[true,false]', JSON.stringify(recs));
+        await ui.ev(`window.hub.invoke('settings:orgRules', ${JSON.stringify(rules0)})`);
         await ui.ev(`window.hub.invoke('session:stop', ${JSON.stringify(ORG.pres)})`);
         ui.close();
       }

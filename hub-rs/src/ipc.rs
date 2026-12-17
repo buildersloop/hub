@@ -361,6 +361,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "company:looked" => hub.company_mark_looked(&s(a, 0)?, &opt_s(a, 1), &opt_s(a, 2))?,
         // 取り消し（まだ使われていない承認。不変条件 16）
         "company:revoke" => hub.company_revoke(&s(a, 0)?, &opt_s(a, 1))?,
+        // 会話での承認の「入・切」（人の画面だけ。不変条件 16・21）
+        "company:chatApprove" => hub.chat_set(a.first().and_then(|v| v.as_bool()).unwrap_or(false), By::Human)?,
         "company:addTask" => {
             let o = obj(a, 1);
             hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?

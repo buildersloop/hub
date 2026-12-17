@@ -22,7 +22,7 @@ pub const SUMMARY_MAX: usize = 60;
 pub const PICK_MAX: usize = 40;
 pub const TO_MAX: usize = 120;
 /// 「どこへ」の最短（1 文字だと、宛先を特定しない）
-const TO_MIN: usize = 2;
+const TO_MIN: usize = 3;
 /// inbox_note の 1 回で付けられる数
 pub const NOTES_PER_CALL: usize = 50;
 /// 1 つの事業で、番号を付ける行の数（承認待ちを先に。これを超えた行には番号が付かないが、行そのものは出す）
@@ -51,6 +51,8 @@ pub struct Tag {
     pub summary: String,
     pub pick: String,
     pub to: String,
+    /// 「どこへ」を最後に変えた時刻
+    pub to_at: i64,
     /// 名指しの印の理由（Hub が見つけた語・社長の印）。空なら、名指しではない
     pub named: Vec<String>,
 }
@@ -210,6 +212,40 @@ pub(crate) fn to_in_text(text: &str, to: &str) -> bool {
     })
 }
 
+/// 「どこへ」に使えない語（止める・待つ・打ち消す・問う・答えの語）。字の間の空白・記号は除いて比べる
+const NOT_TO_JA: &[&str] = &[
+    "待", "保留", "後で", "あとで", "後ほど", "のちほど", "後日", "後回", "明日", "明後日", "来週", "来月", "今度", "今日は", "今は", "いまは", "まだ", "マダ", "やめ", "ヤメ", "辞め", "止", "不要", "不可", "不明", "不安",
+    "不採用", "不許可", "不同意", "不賛成", "無し", "なし", "ナシ", "ない", "無い", "ません", "だめ", "ダメ", "駄目", "いや", "イヤ", "嫌", "否", "違", "ちがう", "ちょっと", "却下", "取消", "取り消", "取下", "取り下",
+    "承認", "許可", "何", "なに", "ナニ", "なぜ", "ナゼ", "なんで", "どう", "どれ", "どこ", "どの", "いつ", "だれ", "誰", "理由", "延期", "延ば", "見送", "差し戻", "差戻", "戻", "やり直", "未定", "未確認", "検討", "考え",
+    "再考", "再確認", "要確認", "確認中", "確認し", "相談", "質問", "疑問", "反対", "拒否", "撤回", "白紙", "中断", "凍結", "キャンセル", "ストップ", "ウェイト", "ペンディング", "マッテ", "ですか", "ますか", "でしょう",
+    "のか", "って", "けど", "かも",
+];
+const NOT_TO_EN: &[&str] = &[
+    "no", "not", "ng", "nope", "never", "none", "wait", "waiting", "hold", "stop", "cancel", "later", "pending", "pause", "postpone", "defer", "reject", "rejected", "deny", "denied", "decline", "abort", "undo", "revoke",
+    "dont", "nogo", "maybe", "tbd", "tba", "why", "what", "how", "when", "who", "which", "approve", "approved",
+];
+
+/// 「どこへ」の形か：宛先の名前（3 字から。ドメイン・URL・owner/repo・アドレス・漢字・カタカナ・英数字）だけ。
+/// 問い・感嘆の記号、ひらがなで始まる・終わるもの（文の切れはし。「さん」「さま」で終わるのは可）、止める・問う語は使えない。
+/// 社長（AI）が付けるときと、持ち主が打った行の、両方で通す（付ける語を選んで、ふつうの返事を承認に見せられないように）
+pub(crate) fn is_destination(to: &str) -> bool {
+    let n = narrow(to).replace(['\'', '’'], "");
+    if n.contains(['?', '!', '؟', '‽', '¿', '¡']) {
+        return false;
+    }
+    let a: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
+    let hira = |c: char| ('\u{3041}'..='\u{309F}').contains(&c);
+    let (Some(first), Some(last)) = (a.chars().next(), a.chars().last()) else { return false };
+    if a.chars().count() < TO_MIN || hira(first) || (hira(last) && !a.ends_with("さん") && !a.ends_with("さま")) || NOT_TO_JA.iter().any(|w| a.contains(w)) {
+        return false;
+    }
+    // 英語は、語ごとに見る（空白を除いた形も）。ドメイン・アドレス・owner/repo の中の「-」「_」は、語の区切りとみなさない（no-reply@example.com）
+    [n.trim().to_string(), no_space(&n)].iter().all(|s| {
+        let address = !s.contains(char::is_whitespace) && s.contains(['.', '/', '@']);
+        s.split(|c: char| !c.is_alphanumeric() && !(address && "-_".contains(c))).all(|w| !NOT_TO_EN.contains(&w))
+    })
+}
+
 /// 「決-12」の形があるか（全角・半角・空白の有無・横棒の種類は、同じとみなす）
 pub(crate) fn has_number_form(s: &str) -> bool {
     NUMBER_RE.is_match(&no_space(&narrow(s)))
@@ -308,6 +344,7 @@ impl Hub {
                 summary: it.summary.clone(),
                 pick: it.pick.clone(),
                 to: it.to.clone(),
+                to_at: it.to_at,
                 named,
             };
             list[i].tag = tag;
@@ -397,7 +434,7 @@ impl Hub {
             for n in &notes {
                 let Some(it) = d.decision_rows.iter_mut().find(|x| x.no == n.no) else { bail!("{} は、ありません", no_label(n.no)) };
                 let row = &rows[&it.business][&n.no];
-                n.apply(it);
+                n.apply(it, now);
                 it.note_by = c.id.clone();
                 it.note_at = now;
                 // 一度付いた名指しの印は、あとから文を直しても外れない
@@ -496,13 +533,19 @@ impl Note {
             bail!("{l} は、もうオーナーが見ています（印は付けられません）");
         }
         if let Some(to) = self.to.as_deref().filter(|t| !t.is_empty()) {
+            if !is_destination(to) {
+                bail!("{l}：to（どこへ）は、宛先の名前だけ（{TO_MIN} 字から。ドメイン・URL・owner/repo・アドレス・会社や人の名前。問いの記号・ひらがなで始まる文・「待って」「保留」などの語は使えない）");
+            }
             if !to_in_text(&row.text, to) {
                 bail!("{l}：to（どこへ）は、その行の本文に、同じ文字で書いてあるものだけ（{TO_MIN} 字から。ドメイン・URL・owner/repo は、途中までではなく全体を書く）");
             }
         }
         Ok(())
     }
-    fn apply(&self, it: &mut DecisionRow) {
+    fn apply(&self, it: &mut DecisionRow, now: i64) {
+        if self.to.as_ref().is_some_and(|t| *t != it.to) {
+            it.to_at = now;
+        }
         if let Some(s) = self.shelf {
             it.shelf = s.into();
         }
@@ -723,6 +766,24 @@ pub(crate) mod tests {
         assert!(!to_in_text("公開先は example.com/日本語", "example.com"));
     }
 
+    /// 「どこへ」は、宛先の名前の形だけ（問い・止める・打ち消す語・文の切れはしは使えない）
+    #[test]
+    fn destination_is_a_name_not_a_phrase() {
+        for ok in [
+            "山田監査事務所", "山田さん", "株式会社サンプル", "サンプル商店", "example.com", "https://docs.example.com/a", "owner-a/repo.b", "owner/repo の Release", "info@example.com", "no-reply@example.com", "acme/no-code", "Example Inc",
+            "ｅｘａｍｐｌｅ．ｃｏｍ", "notion.so", "Knowledge Base",
+        ] {
+            assert!(is_destination(ok), "{ok}");
+        }
+        for bad in [
+            "", "。", "A社", "保留", "保 留", "待って", "待ってください", "少し待つ", "って何", "って何？", "何？", "やめて", "ヤメテ", "？", "?", "example.com?", "本当！", "不要", "不要です", "中止", "一旦停止", "却下", "後で", "明日", "来週実行", "まだ早い",
+            "だめ", "ダメです", "いやだな", "否決", "違う", "検討中", "承認しない", "要確認", "キャンセル", "ｷｬﾝｾﾙ希望", "ストップ", "は山田監査事務所", "に公開", "公開する", "公開するの", "本当か", "no", "NO!", "not now", "w a i t", "wait", "please wait", "stop.", "hold on",
+            "don't", "no-go", "cancel/stop", "ｗａｉｔ", "later", "why",
+        ] {
+            assert!(!is_destination(bad), "{bad}");
+        }
+    }
+
     /// 承認待ちと、承認の記録の無い [x] は、どの節でも、いつも開いた棚（押すだけ・決める）に出す
     #[test]
     fn open_rows_stay_on_open_shelves() {
@@ -859,9 +920,9 @@ pub(crate) mod tests {
         }
         // 本文に無い「どこへ」・短すぎる「どこへ」・日付は付けられない
         assert!(refuse(&hub, &pres, json!({ "no": money, "to": "佐藤監査事務所" })).contains("本文"));
-        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "山" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "山" })).contains("宛先の名前"));
         assert!(refuse(&hub, &pres, json!({ "no": money, "to": "2026-12-11" })).contains("本文"));
-        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "する" })).contains("本文"));
+        assert!(refuse(&hub, &pres, json!({ "no": money, "to": "する" })).contains("宛先の名前"));
         // 名指しの印は外せない
         assert!(refuse(&hub, &pres, json!({ "no": money, "named": false })).contains("外せません"));
         // 番号の形は書けない

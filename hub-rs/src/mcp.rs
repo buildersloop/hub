@@ -960,6 +960,9 @@ mod tests {
             // 会話での承認・取り消しも、人の入口だけ
             "company_revoke",
             "company:revoke",
+            "company:chatApprove",
+            "chat_set",
+            "chat_approve",
             "chat_line",
             "chat_decide",
             "chatapprove",

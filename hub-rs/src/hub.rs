@@ -217,6 +217,9 @@ pub struct Hub {
     pub(crate) company_badge_cache: Mutex<Option<(i64, Value)>>,
     /// 承認・却下・承認として記録・取り消しは、1 つずつ行う（画面のボタンと、会話の 1 行が重ならないように）
     pub(crate) company_decide_lock: Mutex<()>,
+    /// 会話での承認を「入」にした時刻（0 なら「切」）と、起動のときに「切」に戻したわけ（chatapprove.rs）
+    pub(crate) chat_on: std::sync::atomic::AtomicI64,
+    pub(crate) chat_warn: Mutex<String>,
     /// 計画（plan mode）の承認待ちのキャッシュ（ファイルの時刻と大きさで覚えておく）
     plan_cache: Mutex<HashMap<String, PlanCacheEntry>>,
     /// AI の枠（#62）：起動の途中の Claude Code（番号・セッション ID・事業 ID）。枠を数えてから、プロセスが動き出すまでのあいだも数える
@@ -315,6 +318,8 @@ impl Hub {
             touched: Mutex::new(HashSet::new()),
             company_badge_cache: Mutex::new(None),
             company_decide_lock: Mutex::new(()),
+            chat_on: std::sync::atomic::AtomicI64::new(0),
+            chat_warn: Mutex::new(String::new()),
             plan_cache: Mutex::new(HashMap::new()),
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
@@ -329,6 +334,7 @@ impl Hub {
             test_send_opts: Mutex::new(None),
         });
         hub.sync_attached();
+        hub.chat_load();
         (hub, rx)
     }
 
@@ -1945,7 +1951,7 @@ impl Hub {
     }
     /// 最初の指示に入れる部門の決まり（自己紹介を渡せないとき。セッションがまだ無い）：決まりの本文だけ
     fn rules_text(&self, dept: &str, business_id: &str) -> String {
-        self.rules_head(dept, business_id, false).map(|(h, d)| format!("{h}{}", d.rules)).unwrap_or_default()
+        self.rules_head(dept, business_id, false).map(|(h, d)| format!("{h}{}", self.chat_rules(&d.rules))).unwrap_or_default()
     }
     /// names=false（最初の指示に入れる形）では、事業の名前（AI も business_upsert で変えられる）を入れず、事業 id だけを書く
     fn rules_head(&self, dept: &str, business_id: &str, names: bool) -> Option<(String, &'static crate::company::DeptDef)> {
@@ -1965,7 +1971,7 @@ impl Hub {
         // 前の版の社長（lead）は、どの事業にいても、前の版の社長の文（役なし・新しい仕事を始めない）を渡す
         let dept = if s.dept == "lead" && s.kind == "claude" { "lead" } else { self.dept_of(s) };
         let Some((head, d)) = self.rules_head(dept, &s.business_id, names) else { return String::new() };
-        format!("{head}{}{}{}", d.rules, self.org_role_block(s, names), self.org_ledger_block(s))
+        format!("{head}{}{}{}", self.chat_rules(&d.rules), self.org_role_block(s, names), self.org_ledger_block(s))
     }
 
     pub fn identity_text(&self, s: &Session) -> String {
@@ -2709,6 +2715,7 @@ impl Hub {
         self.store.data.lock().settings.org_rules = v.clone();
         self.store.save();
         self.audit("人", "org-rules", "組織のルールを変更しました");
+        self.chat_after_rules();
         Ok(v)
     }
 

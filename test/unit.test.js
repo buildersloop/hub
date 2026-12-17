@@ -1547,7 +1547,7 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
     const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apCell, coBadge });', ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apCell, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
@@ -1615,6 +1615,21 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const t = all({ no: '決-1', text, summary: '短い要約', named: [] });
     assert.ok(t.includes('社長の要約（AI の文）') && t.includes('：' + 'あ'.repeat(80) + '…'), t);
     assert.ok(all({ no: '決-1', text, to: '山田監査事務所', named: [] }).includes('AI の文'), 'どこへだけのときも');
+  });
+  check('会話での承認の「入・切」：文が無ければ「入」を押せず、確かめには組織のルールの文を出す', () => {
+    const ui = inboxUi();
+    const c = { on: false, ready: false, rule: '経営の承認は、試験の文だけ。', warn: '' };
+    assert.strictEqual(ui.chatSwitch(undefined, false).length, 0, '前の版のデータでは、何も出さない');
+    const btn = (x, stop) => { const r = ui.chatSwitch(x, stop); const f = (n) => (n.tag === 'button' ? n : (n.kids || []).map(f).find(Boolean)); return [f(r[0]), r.map((n) => JSON.stringify(n)).join('|')]; };
+    let [b, t] = btn(c);
+    assert.ok(b.disabled === true && t.includes('：切') && t.includes(c.rule), t);
+    [b, t] = btn({ ...c, ready: true, warn: '切に戻しました' });
+    assert.ok(b.disabled === false && b.textContent.includes('「入」にする') && t.includes('⚠ 切に戻しました'), t);
+    const ask = ui.chatAsk(c);
+    assert.ok(ask.includes(c.rule) && ask.includes('入にしても、いまある承認は変わりません'));
+    [b, t] = btn({ ...c, ready: true, on: true });
+    assert.ok(b.textContent.includes('「切」にする') && t.includes('：入"'), t);
+    assert.ok(btn({ ...c, ready: true, on: true }, true)[1].includes('全体の停止中は効きません'));
   });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
