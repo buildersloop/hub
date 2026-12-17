@@ -1636,6 +1636,37 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.ok(b.textContent.includes('「切」にする') && t.includes('：入"'), t);
     assert.ok(btn({ ...c, ready: true, on: true }, true)[1].includes('全体の停止中は効きません'));
   });
+  // ---- ポートの確かめ（0 番で待ち受けて、OS に番号を選ばせる）
+  const net = require('net');
+  const { busyPorts } = require('./ports');
+  const listenOn = (port = 0) => new Promise((res, rej) => { const s = net.createServer(); s.once('error', rej); s.listen(port, '127.0.0.1', () => res(s)); });
+  const closeSrv = (s) => new Promise((res) => s.close(res));
+  await checkAsync('ポートの確かめ：待ち受けている番号を渡すと、その番号が返る', async () => {
+    const s = await listenOn();
+    try {
+      const port = s.address().port;
+      assert.deepStrictEqual(await busyPorts([port]), [port]);
+    } finally { await closeSrv(s); }
+  });
+  await checkAsync('ポートの確かめ：閉じたあとは空の配列（2 回続けて呼んでも、確かめたあとに閉じ忘れない）', async () => {
+    const s = await listenOn();
+    const port = s.address().port;
+    await closeSrv(s);
+    assert.deepStrictEqual(await busyPorts([port]), []);
+    assert.deepStrictEqual(await busyPorts([port]), [], '1 回目の確かめが、ポートを掴んだままにしない');
+    const again = await listenOn(port);   // 確かめたあとに、同じ番号を、ほかが使える
+    await closeSrv(again);
+  });
+  await checkAsync('ポートの確かめ：いくつか渡したとき、使われているものだけを、渡した順で返す', async () => {
+    const a = await listenOn(), b = await listenOn(), free = await listenOn();
+    const pa = a.address().port, pb = b.address().port, pf = free.address().port;
+    await closeSrv(free);
+    try {
+      assert.deepStrictEqual(await busyPorts([pb, pf, pa]), [pb, pa]);
+      assert.deepStrictEqual(await busyPorts([pa, pf, pb]), [pa, pb]);
+      assert.deepStrictEqual(await busyPorts([]), []);
+    } finally { await closeSrv(a); await closeSrv(b); }
+  });
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();
