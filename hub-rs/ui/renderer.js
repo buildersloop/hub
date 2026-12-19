@@ -1175,14 +1175,16 @@ function approvedRow(bid, bname, x, showBiz) {
       el('button', { textContent: '取り消す', title: 'まだ実行されていない承認を取り消し、承認待ちに戻します', onclick: () => { if (confirm(`次の承認を取り消します。行は、承認待ちに戻ります（社長がもう動き始めていることがあります。急ぐときは、⏸ 停止も使ってください）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:revoke', [bid, x.key], '承認を取り消しました'); } })));
 }
 const UNV_WHY = '[x] になっていますが、使える承認の記録がありません（手で [x] にした・以前からある・承認なしで実行済みにした・同じ承認を 2 回以上使った・使わないまま期限（14 日）が過ぎた・AI が書き換えた、のどれかです）。社長は、記録の無いものを実行しません。';
+const ODD_WHY = '[ ]（承認の印なし）のまま、承認待ちの節の外（実行待ち・実行済みなど）にあります。承認の無いまま実行したか、行の移し間違いのおそれがあります。社長に、番号で聞いてください。';
 function unverifiedRow(bid, bname, x, showBiz) {
+  const odd = apOdd(x), why = odd ? ODD_WHY : UNV_WHY;
   return el('div', { className: 'coitem' + (x.looked ? '' : ' unrec') },
     el('div', { className: 'cotext' }, ...apText(x, bname, showBiz),
-      x.looked ? el('div', { className: 'codim', textContent: `見ました（${fmtAt(x.looked)}）。承認の記録はありません`, title: UNV_WHY })
-        : el('div', { className: 'costop', textContent: '⚠ [x] ですが、あなたの承認の記録がありません', title: UNV_WHY }),
+      x.looked ? el('div', { className: 'codim', textContent: `見ました（${fmtAt(x.looked)}）。${odd ? '節と印が合いません' : '承認の記録はありません'}`, title: why })
+        : el('div', { className: 'costop', textContent: odd ? `⚠ 節と印が合わない（${{ approved: '実行待ち', done: '実行済み' }[x.section] || '承認待ちの外'}の節に、[ ] のまま）` : '⚠ [x] ですが、あなたの承認の記録がありません', title: why }),
       x.invisible ? el('div', { className: 'costop', textContent: `⚠ 見えない文字があります（${INV_MARK} の所）。見た目と中身が違うおそれがあります。` }) : ''),
     el('div', { className: 'coacts' },
-      el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。${x.section === 'done' ? '（実行済みの記録が付くだけで、もう一度実行はされません）' : '社長は、これを実行してよくなります。'}\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } }),
+      odd ? '' : el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。${x.section === 'done' ? '（実行済みの記録が付くだけで、もう一度実行はされません）' : '社長は、これを実行してよくなります。'}\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } }),
       x.looked ? '' : el('button', { textContent: '見た', title: '⚠ の数から外すだけです。承認ではありません', onclick: () => { if (confirm(`次の行を「見た」にします。⚠ の数から外れます。承認ではありません（承認の記録は付かず、社長は、これを実行してよくはなりません）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:looked', [bid, x.key, x.place || ''], '「見た」にしました（承認ではありません）'); } })));
 }
 const runText = (who) => (who ? `${who.name}（${who.status === 'running' ? '動作中' : '停止中'}）` : '');
@@ -1362,7 +1364,7 @@ async function coBizTab(live) {
     ...(b.error ? [el('td', { colSpan: 6, className: 'cowarn', textContent: '読めません：' + b.error })]
       : !b.installed ? [el('td', { colSpan: 6, className: 'codim', textContent: 'まだ仕組みがありません（company/ なし）' })]
         : [el('td', { textContent: b.counts.doing }), el('td', { textContent: b.counts.todo }), el('td', { className: b.counts.blocked ? 'cowarn' : '', textContent: b.counts.blocked || '' }),
-          el('td', { className: apCell(b) ? 'coattn' : '', textContent: apCell(b), title: b.unverifiedItems.some(apWarn) ? '⚠：[x] になっているのに、画面の承認の記録が無い行（見ておくもの）' : '' }),
+          el('td', { className: apCell(b) ? 'coattn' : '', textContent: apCell(b), title: b.unverifiedItems.some(apWarn) ? '⚠：[x] なのに承認の記録が無い行と、節と印が合わない行（見ておくもの）' : '' }),
           el('td', { textContent: b.latestReport ? b.latestReport.replace(/\.md$/, '') : '—' }),
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
@@ -1852,9 +1854,9 @@ async function coBiz(id) {
   }
   // 承認
   const pend = c.approvals.filter((x) => x.section === 'pending' && !x.checked);
-  const unv = c.approvals.filter((x) => x.checked && !x.approvedInHub);
+  const unv = c.approvals.filter(apUnrec);
   const ok = c.approvals.filter((x) => x.checked && x.approvedInHub);
-  const warn = unv.filter(apWarn).length;   // 記録の無い [x] のうち、まだ「見た」を押していないもの
+  const warn = unv.filter(apWarn).length;   // 承認の記録の無い行のうち、まだ「見た」を押していないもの
   out.push(coSection(`承認待ち（${pend.length}）${warn ? `　⚠ 見ておくもの ${warn} 件` : ''}`, true,
     ...(pend.length ? [] : [el('div', { className: 'codim', textContent: '承認待ちは、ありません。' })]),
     ...apShelves([...pend.map((x) => ({ b: c, x })), ...unv.map((x) => ({ b: c, x, unv: true }))], c.doneCount, false),

@@ -292,12 +292,16 @@ pub(crate) fn has_number_form(s: &str) -> bool {
 
 // ---- 棚
 
-/// 承認の記録の無い [x]（どの節にあっても）
+/// 節と印が合わない行：承認待ちの節の外（実行待ち・実行済みなど）にある [ ]。いつも決裁箱に出して、⚠ に数える
+pub(crate) fn misplaced(x: &ApprovalItem) -> bool {
+    !x.checked && x.section != "pending"
+}
+/// 承認の記録の無い行（どの節にあっても）：記録の無い [x] と、節と印が合わない [ ]。どちらも ⚠ に数える
 pub(crate) fn unrecorded(x: &ApprovalItem) -> bool {
-    x.checked && !x.approved_in_hub
+    (x.checked && !x.approved_in_hub) || misplaced(x)
 }
 /// 決裁箱に出す棚。stored：社長が付けた棚。looked：持ち主が「見た」を押した。
-/// 承認待ちの行と、承認の記録の無い [x] は、いつも、押すだけか決める（保存した値に関わらず）。持ち主が「見た」を押したものと、記録のある実行済みが、済んだ。ほか（実行待ちなど）は、棚に出さない（空）
+/// 承認待ちの行と、承認の記録の無い行は、いつも、押すだけか決める（保存した値に関わらず）。持ち主が「見た」を押したものと、記録のある実行済みが、済んだ。ほか（実行待ちなど）は、棚に出さない（空）
 fn shelf_of(x: &ApprovalItem, looked: bool, stored: &str) -> &'static str {
     if (x.section == "pending" && !x.checked) || (unrecorded(x) && !looked) {
         shelf_key(stored).unwrap_or("decide")
@@ -307,7 +311,7 @@ fn shelf_of(x: &ApprovalItem, looked: bool, stored: &str) -> &'static str {
         ""
     }
 }
-/// 承認の記録の無い [x] の、同じ文の行がある節の並び（例：done、approved+done）。「見た」は、これにも結ぶ（行が別の節へ移ったとき・写しが増えたときは、⚠ に戻る）
+/// 承認の記録の無い行の、同じ文の行がある節の並び（例：done、approved+done）。「見た」は、これにも結ぶ（行が別の節へ移ったとき・写しが増えたときは、⚠ に戻る）
 fn places(list: &[ApprovalItem]) -> HashMap<String, String> {
     let mut m: HashMap<String, Vec<&str>> = HashMap::new();
     for x in list.iter().filter(|x| unrecorded(x)) {
@@ -320,13 +324,9 @@ fn places(list: &[ApprovalItem]) -> HashMap<String, String> {
         })
         .collect()
 }
-/// 番号を付ける行：承認待ちと、[x] の行（記録のある実行済みは、付けない）
+/// 番号を付ける行：記録のある実行済みのほかは、すべて
 fn wants_number(x: &ApprovalItem) -> bool {
-    if x.checked {
-        !(x.section == "done" && x.approved_in_hub)
-    } else {
-        x.section == "pending"
-    }
+    !(x.section == "done" && x.approved_in_hub)
 }
 
 fn named_of(x: &ApprovalItem, it: &DecisionRow) -> Vec<String> {
@@ -459,15 +459,18 @@ impl Hub {
             notes.push(n);
         }
         // いまのファイルの行と突き合わせる（文が変わった・消えた行の番号には、付けない）
-        let mut rows: HashMap<String, HashMap<u64, ApprovalItem>> = HashMap::new();
+        let mut rows: HashMap<String, HashMap<u64, Vec<ApprovalItem>>> = HashMap::new();
         for n in &notes {
             let l = no_label(n.no);
             let biz = self.store.data.lock().decision_rows.iter().find(|x| x.no == n.no).map(|x| x.business.clone()).ok_or_else(|| anyhow!("{l} は、ありません（番号は company_get の approvals の no）"))?;
             if !rows.contains_key(&biz) {
                 rows.insert(biz.clone(), self.inbox_rows(&biz)?);
             }
-            let row = rows[&biz].get(&n.no).ok_or_else(|| anyhow!("{l} の行は、いまのファイルにありません（文が変わったか、消えました。company_get で、いまの番号を確かめる）"))?;
-            n.check(row)?;
+            let same = rows[&biz].get(&n.no).ok_or_else(|| anyhow!("{l} の行は、いまのファイルにありません（文が変わったか、消えました。company_get で、いまの番号を確かめる）"))?;
+            // 同じ文の行が 2 つ以上あれば、どの行にも合うときだけ
+            for row in same {
+                n.check(row)?;
+            }
         }
         // すべて通ったら、まとめて書く（1 つでも断ったら、何も書かない）
         let now = now_ms();
@@ -476,7 +479,9 @@ impl Hub {
             let mut d = self.store.data.lock();
             for n in &notes {
                 let Some(it) = d.decision_rows.iter_mut().find(|x| x.no == n.no) else { bail!("{} は、ありません", no_label(n.no)) };
-                let row = &rows[&it.business][&n.no];
+                // 返事に書くのは、承認待ちの行（無ければ、初めの行）のようす
+                let same = &rows[&it.business][&n.no];
+                let row = same.iter().find(|x| x.section == "pending" && !x.checked).unwrap_or(&same[0]);
                 n.apply(it, now);
                 it.note_by = c.id.clone();
                 it.note_at = now;
@@ -499,11 +504,11 @@ impl Hub {
 }
 
 impl Hub {
-    /// 持ち主の「見た」（人の画面だけ。IPC の company:looked）：承認の記録の無い [x] の行を、上の ⚠ の数から外す。
+    /// 持ち主の「見た」（人の画面だけ。IPC の company:looked）：承認の記録の無い行（記録の無い [x]・節と印が合わない [ ]）を、上の ⚠ の数から外す。
     /// 承認ではない（承認の記録は作らず、社長は、これを実行してよくはならない）。行の文と、その行がある節に結ぶ（変われば、⚠ に戻る）。
     pub fn company_mark_looked(&self, id: &str, key: &str, place: &str) -> Result<Value> {
         let rows = self.inbox_rows(id)?;
-        let row = rows.values().find(|x| x.key == key && unrecorded(x)).ok_or_else(|| anyhow!("その行が、ファイルに見つかりません（社長が書き換えた可能性があります。開き直してください）"))?;
+        let row = rows.values().flatten().find(|x| x.key == key && unrecorded(x)).ok_or_else(|| anyhow!("その行が、ファイルに見つかりません（社長が書き換えた可能性があります。開き直してください）"))?;
         if row.tag.place != place {
             bail!("この行は、画面に出したあとに、ほかの節へ移ったか、写しが増えました。開き直して、中身を見てから、もう一度押してください");
         }
@@ -515,7 +520,7 @@ impl Hub {
         }
         self.store.save();
         self.company_badge_forget();
-        self.audit("人", "company", &format!("承認の記録の無い [x] を「見た」にしました（承認ではありません）：{}　{}", no_label(row.tag.no), one_line(&row.key, 120)));
+        self.audit("人", "company", &format!("承認の記録の無い行を「見た」にしました（承認ではありません）：{}　{}", no_label(row.tag.no), one_line(&row.key, 120)));
         Ok(json!({ "done": true }))
     }
 }
@@ -573,7 +578,8 @@ impl Note {
             bail!("{l} は、もうオーナーが承認しています（印は付けられません）");
         }
         if row.tag.looked > 0 {
-            bail!("{l} は、もうオーナーが見ています（印は付けられません）");
+            // 「見た」は、同じ文の行どうしで分け合う（紛れ込んだ写しの行で押されたときも、ここで断る）
+            bail!("{l}（または同じ文の別の行）は、もうオーナーが見ています（印は付けられません）");
         }
         if let Some(to) = self.to.as_deref().filter(|t| !t.is_empty()) {
             if !is_destination(to) {
@@ -959,7 +965,7 @@ pub(crate) mod tests {
         assert!(r["looked"].as_i64().unwrap() > 0);
         assert_eq!(hub.store.data.lock().company_ledger, ledger);
         assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), text);
-        assert!(refuse(&hub, &pres, json!({ "no": r["no"], "shelf": "press" })).contains("見ています"));
+        assert!(refuse(&hub, &pres, json!({ "no": r["no"], "shelf": "press" })).contains("（または同じ文の別の行）は、もうオーナーが見ています"));
         // 実行待ちの行を、承認の記録の無いまま実行済みへ移すと、⚠ に戻る
         write(&hub, "alpha", &[PLAIN, MONEY], &[], &[OLD, OLD_REL, t]);
         assert_eq!(row(&hub, "alpha", "実行待ち")["shelf"], json!("press"), "社長が付けた棚（開いた棚）に戻る");
@@ -979,6 +985,65 @@ pub(crate) mod tests {
         hub.company_mark_looked("alpha", &k, &place_of(&hub, "リリースした")).unwrap();
         hub.company_acknowledge("alpha", &k).unwrap();
         assert_eq!(row(&hub, "alpha", "リリースした")["approvedInHub"], json!(true));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // 節と印が合わない行：承認待ちの行を、[ ] のまま実行待ち・実行済みへ移すと ⚠ が出る。外せるのは、持ち主の「見た」だけ
+    #[test]
+    fn unchecked_rows_outside_the_pending_section_are_counted() {
+        let (hub, d, [pres, ..]) = setup("ibrow");
+        let put = |pending: &[&str], approved: &str, done: &str| {
+            let list: String = pending.iter().map(|x| format!("- [ ] {x}\n")).collect();
+            std::fs::write(file(&hub, "alpha"), format!("# 承認\n\n## 承認待ち\n{list}\n## 承認済み（実行待ち）\n{approved}\n## 実行済み\n{done}")).unwrap();
+            hub.company_badge_forget();
+            let b = hub.company_badge();
+            (b["pending"].as_u64().unwrap(), b["unverified"].as_u64().unwrap())
+        };
+        assert_eq!(put(&[PLAIN, MONEY], "", ""), (2, 0));
+        let no = row(&hub, "alpha", "新しい順")["no"].clone();
+        for (sec, approved, done) in [("approved", format!("- [ ] {PLAIN}\n"), String::new()), ("done", String::new(), format!("- [ ] {PLAIN}\n"))] {
+            assert_eq!(put(&[MONEY], &approved, &done), (1, 1), "{sec}");
+            let r = row(&hub, "alpha", "新しい順");
+            assert_eq!((&r["no"], &r["section"], &r["checked"], &r["approvedInHub"], &r["shelf"]), (&no, &json!(sec), &json!(false), &json!(false), &json!("decide")));
+            // 全体の画面の「見ておくもの」にも出る。承認待ちには混ざらない
+            let ov = hub.company_overview(true);
+            let b = ov["businesses"].as_array().unwrap().iter().find(|b| b["id"] == json!("alpha")).unwrap();
+            assert_eq!((b["unverifiedItems"].as_array().unwrap().len(), b["pendingItems"].as_array().unwrap().len()), (1, 1));
+            assert_eq!(b["unverifiedItems"][0]["no"], no);
+            // 社長の印では、数は変わらない。開いた棚のまま
+            hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": no, "shelf": "press", "summary": "もう終わったもの" }] })).unwrap();
+            assert_eq!(row(&hub, "alpha", "新しい順")["shelf"], json!("press"));
+            assert!(refuse(&hub, &pres, json!({ "no": no, "shelf": "done" })).contains("置けません"));
+            hub.company_badge_forget();
+            assert_eq!(hub.company_badge()["unverified"], json!(1));
+            hub.inbox_note(Some(&pres), &json!({ "items": [{ "no": no, "shelf": "decide" }] })).unwrap();
+            // 承認も、承認としての記録もできない（承認の記録は作られない）
+            let key = key_of(&hub, "新しい順");
+            assert!(hub.company_decide("alpha", &key, true).is_err());
+            assert!(hub.company_acknowledge("alpha", &key).is_err());
+            assert!(hub.store.data.lock().company_ledger.is_empty());
+            // 持ち主の「見た」で、数から外れて「済んだ」へ。ファイルは変わらない
+            let text = std::fs::read_to_string(file(&hub, "alpha")).unwrap();
+            hub.company_mark_looked("alpha", &key, &place_of(&hub, "新しい順")).unwrap();
+            hub.company_badge_forget();
+            assert_eq!(hub.company_badge()["unverified"], json!(0));
+            assert_eq!(row(&hub, "alpha", "新しい順")["shelf"], json!("done"));
+            assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), text);
+        }
+        // 承認待ちに戻せば、ふつうの承認待ち（決めるもの）に戻る
+        assert_eq!(put(&[PLAIN, MONEY], "", ""), (2, 0));
+        assert_eq!(row(&hub, "alpha", "新しい順")["no"], no);
+        // 同じ文の行が、承認待ちにも残っているとき：どちらの順でも、承認待ちと ⚠ の両方に数え、「見た」を押せて、承認待ちは減らない
+        for text in [format!("## 承認待ち\n- [ ] {PLAIN}\n\n## 実行済み\n- [ ] {PLAIN}\n"), format!("## 実行済み\n- [ ] {PLAIN}\n\n## 承認待ち\n- [ ] {PLAIN}\n")] {
+            let count = |hub: &Hub| { hub.company_badge_forget(); let b = hub.company_badge(); (b["pending"].as_u64().unwrap(), b["unverified"].as_u64().unwrap()) };
+            hub.store.data.lock().decision_rows.iter_mut().for_each(|x| x.looked_at = 0);
+            std::fs::write(file(&hub, "alpha"), &text).unwrap();
+            assert_eq!(count(&hub), (1, 1), "{text}");
+            assert!(refuse(&hub, &pres, json!({ "no": no, "shelf": "done" })).contains("置けません"));
+            let place = hub.inbox_rows("alpha").unwrap().into_values().flatten().find(unrecorded).unwrap().tag.place;
+            hub.company_mark_looked("alpha", &key_of(&hub, "新しい順"), &place).unwrap();
+            assert_eq!(count(&hub), (1, 0), "{text}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
