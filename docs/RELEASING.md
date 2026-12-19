@@ -25,15 +25,17 @@
 
 ## Rust 版（V9 以降）のビルド
 V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/main.rs` の `HUB_VERSION`・`VER_N`、版の番号は `hub-rs/Cargo.toml` と `hub-rs/tauri.conf.json` の `version`。
-1. リポジトリの直下で `npm install`（画面の xterm を `node_modules` から写すため）。
-2. `cd hub-rs` → `cargo test`（単体）→ `cargo build --release`。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
+1. リポジトリの直下で `npm ci`（`package-lock.json` のとおりの部品だけを入れるため。画面の xterm を `node_modules` から写すため）。
+2. `cd hub-rs` → `cargo test --locked`（単体）→ `cargo build --release --locked`（`Cargo.lock` のとおりの部品だけで組み立てるため。`cargo test` にも付ける：付けないと、`Cargo.toml` とずれているときに `Cargo.lock` を黙って書き換え、そのあとの `--locked` の組み立てが通ってしまう）。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
    - **配る exe は、`--features test-hooks` を付けずに作る**（付けると、試験用のしかけ〔画面で JavaScript を動かす〕が入る。付けた版は、計測などの手元の試験だけに使う）。
    - 先に、公開の接尾辞の一覧（部品 `psl`。一覧は部品の版に入っている）を新しくする：`hub-rs/Cargo.toml` の `psl = "=…"` を、crates.io のいちばん新しい版に書き換え、`cargo test` を流して、`Cargo.lock` と一緒に PR で入れる。この部品は、自動で数日ごとに版が出るので、上げるたびに前の版と比べて確かめ、PR に書く：① 持ち主が同じ ② `build = false` と `#![forbid(unsafe_code)]` のまま ③ 依存が `psl-types` だけ ④ 変わったのが `data/rules.txt` と `src/list.rs`（と版の番号）だけ。違えば、上げずに中を見る。
    - 画面（WebView2）の起動の設定の環境変数（`WEBVIEW2_…`）を使うのも、試験用の版だけ。配る exe は、起動のときに外す。
+   - `npm ci` か `--locked` が失敗したら、記録（lock のファイル）を書き換えて通さず、止めて、何が違うかを確かめる。
 3. 通しの試験は、2 つの exe に流す。
-   - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
+   - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --locked --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
    - **配る exe**（同じ試験から、画面に打鍵を送るものを除く。画面の起動の設定を環境から受け取らないことも確かめる）：`E2E_EXE=<配る exe> E2E_SHIP=1 node test/e2e.js`
    - 試験用の版を、配るフォルダに写さない（試験用の版は、起動のたびに「試験用に作った版」と画面に出す）。
+   - 2 つの exe を組み立てたら、リポジトリの直下で `git diff --exit-code HEAD -- package-lock.json hub-rs/Cargo.lock` を流し、lock のファイルが 1 バイトも変わっていないことを見る（`HEAD` を付けて、`git add` 済みの変更も見る）（変わっていれば止める。どの手順が書き換えても、ここで気づける）。
 4. 版ごとのフォルダ（例：`<出力先>\V9\`）に exe を写す。起動中の exe は上書きできない。
 
 ## 入れ替えのしくみ

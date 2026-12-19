@@ -1545,11 +1545,15 @@ impl Hub {
         }
         list
     }
-    /// いまのファイルの行（決裁箱の番号 → 行）。MCP の inbox_note が、番号と文を突き合わせるのに使う
-    pub(crate) fn inbox_rows(&self, business: &str) -> Result<HashMap<u64, ApprovalItem>> {
+    /// いまのファイルの行（決裁箱の番号 → 行）。同じ文の行が 2 つ以上あれば、同じ番号に並ぶ（ファイルの順）
+    pub(crate) fn inbox_rows(&self, business: &str) -> Result<HashMap<u64, Vec<ApprovalItem>>> {
         let b = self.company_biz(business)?;
         let raw = self.company_read_full(&b, &["APPROVALS.md"])?;
-        Ok(self.company_approvals(&b, raw.as_deref()).into_iter().filter(|x| x.tag.no > 0).map(|x| (x.tag.no, x)).collect())
+        let mut rows: HashMap<u64, Vec<ApprovalItem>> = HashMap::new();
+        for x in self.company_approvals(&b, raw.as_deref()).into_iter().filter(|x| x.tag.no > 0) {
+            rows.entry(x.tag.no).or_default().push(x);
+        }
+        Ok(rows)
     }
     /// 上の数（決裁箱）の覚えを捨てる
     pub(crate) fn company_badge_forget(&self) {
@@ -1674,9 +1678,11 @@ impl Hub {
             let blocked: Vec<Value> = bl.blocked.iter().take(3).map(|x| Self::clean_backlog_item(x, None, ui)).collect();
             s.insert("blocked".into(), Value::Array(blocked));
             let chat = self.chat_off().is_none();
-            let ap: Vec<Value> = self.company_approvals(b, appr.as_deref()).iter().map(|x| Self::ap_out(x, ui, chat)).collect();
+            let items = self.company_approvals(b, appr.as_deref());
+            let ap: Vec<Value> = items.iter().map(|x| Self::ap_out(x, ui, chat)).collect();
             let pending: Vec<Value> = ap.iter().filter(|x| x["section"] == "pending" && x["checked"] == false).cloned().collect();
-            let unverified: Vec<Value> = ap.iter().filter(|x| x["checked"] == true && x["approvedInHub"] == false).cloned().collect();
+            // 承認の記録の無い行（記録の無い [x] と、節と印が合わない [ ]）
+            let unverified: Vec<Value> = items.iter().zip(&ap).filter(|(x, _)| crate::inbox::unrecorded(x)).map(|(_, v)| v.clone()).collect();
             s.insert("pendingItems".into(), Value::Array(pending));
             s.insert("unverifiedItems".into(), Value::Array(unverified));
             // 承認して、まだ実行済みに移っていないもの（取り消しの元）
@@ -1901,7 +1907,7 @@ impl Hub {
             if let Ok(raw) = self.company_read_full(b, &["APPROVALS.md"]) {
                 let ap = self.company_approvals(b, raw.as_deref());
                 pending = ap.iter().filter(|x| x.section == "pending" && !x.checked).count();
-                // 承認の記録の無い [x] は、節にも棚にも関わらず、すべて数える。外せるのは、持ち主が画面で「見た」を押した行だけ
+                // 承認の記録の無い行（節と印が合わない [ ] も）は、節にも棚にも関わらず、すべて数える。外せるのは、持ち主が画面で「見た」を押した行だけ
                 unverified = ap.iter().filter(|x| crate::inbox::unrecorded(x) && x.tag.looked == 0).count();
             }
             total_pending += pending;

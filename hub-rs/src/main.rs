@@ -41,6 +41,8 @@ use crate::ipc::UiInfo;
 /// 版の名前（データの置き場・MCP のポート・ウィンドウの題名に使う）
 const HUB_VERSION: &str = "V10";
 const VER_N: u32 = 10;
+// 端末の部品（xterm）の無い exe を作らない：build.rs が写したものが、この作業場所に無ければ、組み立てがここで止まる
+const _: &[u8] = include_bytes!("../ui/vendor/xterm.js");
 
 pub static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 

@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use crate::company::{one_line, revoke_line, ApprovalItem, Say};
 use crate::guard::mark_invisible;
 use crate::hub::{By, Hub};
-use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_form, to_in_text, typed_destination};
+use crate::inbox::{has_number_form, is_destination, narrow, no_label, to_in_text, typed_destination};
 use crate::org::OrgRole;
 use crate::store::{ChatApprove, Session};
 use crate::util::now_ms;
@@ -493,7 +493,15 @@ impl Hub {
         for n in &cmd.nos {
             let l = no_label(*n);
             let Some(biz) = self.store.data.lock().decision_rows.iter().find(|x| x.no == *n).map(|x| x.business.clone()) else { bail!("{l} は、ありません") };
-            let Some(row) = self.inbox_rows(&biz)?.remove(n) else { bail!("{l} の行は、いまのファイルにありません（文が変わると、番号も変わります。決裁箱で、いまの番号を見てください）") };
+            let Some(mut same) = self.inbox_rows(&biz)?.remove(n) else { bail!("{l} の行は、いまのファイルにありません（文が変わると、番号も変わります。決裁箱で、いまの番号を見てください）") };
+            if same.len() > 1 {
+                if cmd.word == Word::Revoke {
+                    // 取り消せたと思い込まないように、まだであることと、すぐ次にすることを先に書く
+                    bail!("{l} は、まだ取り消していません。決裁箱の「取り消す」を、いま押してください（同じ文の行が {} つあり、会話では決められません）", same.len());
+                }
+                bail!("{l} と同じ文の行が、{} つあります。会話では決められません。決裁箱で見てください", same.len());
+            }
+            let row = same.remove(0);
             if row.tag.at <= 0 || row.tag.at > line.start {
                 bail!("{l} は、打ち始めたあとに出た番号です。決裁箱で中身を見てから、もう一度打ってください");
             }
@@ -548,7 +556,7 @@ impl Hub {
             bail!("{l} は、もう承認しています（1 つの承認は 1 回だけ）");
         }
         if !pending {
-            bail!("{l} は、承認待ちではありません（承認の記録の無い [x] です）。決裁箱で、中身を見て決めてください");
+            bail!("{l} は、承認待ちではありません（承認の記録の無い行です）。決裁箱で、中身を見て決めてください");
         }
         if cmd.word != Word::Approve {
             return Ok(());
@@ -1078,8 +1086,9 @@ mod tests {
             assert_eq!(ledger(&hub), n, "{why}");
             assert_eq!(std::fs::read_to_string(file(&hub, "alpha")).unwrap(), before, "{why}");
         };
-        // 同じ文の行が、ほかの節にもある
-        same(&[a, b], &[], &[b], "承認待ちではありません", "承認");
+        // 同じ文の行が、ほかの節にもある（承認も却下も、会話ではしない）
+        same(&[a, b], &[], &[b], "同じ文の行が", "承認");
+        same(&[a, b], &[], &[b], "同じ文の行が", "却下");
         // 見えない文字
         let hidden = format!("{b}\u{200b}見えない");
         same(&[a, &hidden], &[], &[], "見えない文字", "承認");
@@ -1092,6 +1101,10 @@ mod tests {
         assert!(approved(&hub, "二つ目"));
         same(&[a], &[b], &[], "取り消す承認がありません", "取り消し");
         assert!(approved(&hub, "二つ目"));
+        // 取り消し：同じ文の行があれば、まだ取り消していないことと、すぐ次にすることを先に書く（もう 1 つの番号は取り消せる行でも、どれも変わらない）
+        same(&[a], &[b], &[a], "まだ取り消していません。決裁箱の「取り消す」を、いま押してください", "取り消し");
+        assert!(approved(&hub, "二つ目"));
+        write(&hub, "alpha", &[a], &[b], &[]);
         // 合っていれば、まとめて効く
         said(&hub, &pres, &format!("{} 承認", no(&hub, "一つ目"))).unwrap();
         let n = ledger(&hub);

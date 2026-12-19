@@ -42,21 +42,20 @@ See "安全の不変条件" in [CLAUDE.md](CLAUDE.md) for the full list. To repo
 - Windows 10 / 11 (x64)
 - [Node.js](https://nodejs.org/) 22.12 or later
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) installed and logged in (`claude` on your PATH)
+- [Rust](https://www.rust-lang.org/) (stable, MSVC) and the WebView2 runtime (included in Windows 10 and 11)
 
 ## Run from source
+Build the exe of the current version (V10, the Rust version) and start it:
 ```
 git clone https://github.com/buildersloop/hub.git
 cd hub
-npm install
-npm start
-```
-`npm start` runs V8, the older Electron version (no longer supported). To get the current version (V10), build the exe from `hub-rs` and start it. You also need [Rust](https://www.rust-lang.org/) (stable, MSVC) and the WebView2 runtime (included in Windows 10 and 11):
-```
 npm install            # provides the UI parts (xterm)
 cd hub-rs
 cargo build --release  # target\release\buildersloop-hub-v10.exe
 ```
-First steps:
+(`npm start` runs V8, the older Electron version. It is no longer supported and gets no security fixes; please use V10.)
+
+First steps after starting the exe:
 1. You start with one sample project ("はじめての事業") whose working folder is `~\BuildersLoopHub\general`. Open "🗂 事業の設定" (project settings) and set its name and working folder.
 2. Optionally write rules for all sessions in "📜 組織のルール" (organization rules).
 3. Start Claude Code with "＋ 新規セッション" (new session). Hub's MCP server is passed to the session automatically.

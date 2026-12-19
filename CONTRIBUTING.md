@@ -12,9 +12,11 @@
 2. ブランチを作り、変更します。
 3. 試験を通します：
    ```
-   npm test        # 単体
-   npm run e2e     # 通し（本物の Electron を起動。Windows が必要）
+   npm test                  # 単体
+   npm run e2e               # 通し（本物の Electron を起動。Windows が必要）
+   cargo test --manifest-path hub-rs/Cargo.toml   # Rust 版（hub-rs/）を変えたとき
    ```
+   `cargo test` の前に、リポジトリの直下で `npm install` が必要です（画面の部品を写すため。無いと組み立てが止まります）。
 4. PR に、何を・なぜ・どう試したかを書きます。画面が変わるときは、画像を付けてください。
 
 ## 守ってほしいこと
