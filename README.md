@@ -6,7 +6,7 @@
 
 1 つの画面に、事業ごとの Claude Code のセッション（本物の `claude` CLI）を並べ、事業ごとにログインを分けたブラウザと、エージェント同士が協力するための MCP サーバーを持ちます。「開発」「レビュー」「セキュリティ」「運用」のように担当を分けたセッションを、まとめて起動し、互いに連絡させながら進められます。
 
-> いまの版：**V10.1**（v10.1.0。Rust 版。変更点は [CHANGELOG.md](CHANGELOG.md)）。安全の直しは、いちばん新しい版だけに入れます（[SECURITY.md](SECURITY.md)）。V8 はサポート外です（V10 を使ってください）。ライセンス：[MIT](LICENSE)
+> いまの版：**V10.2**（v10.2.0。Rust 版。変更点は [CHANGELOG.md](CHANGELOG.md)）。安全の直しは、いちばん新しい版だけに入れます（[SECURITY.md](SECURITY.md)）。V8 はサポート外です（V10 を使ってください）。ライセンス：[MIT](LICENSE)
 
 ## できること
 - **事業ごとのセッション**：本物の `claude` を ConPTY で動かすターミナルを、タブ・分割で並べる。停止しても、会話の続きから再開できる（`--resume`）。
@@ -47,15 +47,18 @@ Hub は、エージェントに「人の代わりに承認させない」こと�
 - Windows 10／11（x64）
 - [Node.js](https://nodejs.org/) 22.12 以上
 - [Claude Code](https://docs.claude.com/en/docs/claude-code)（`claude` コマンドが使え、ログイン済みであること）
+- [Rust](https://www.rust-lang.org/)（stable・MSVC）と、WebView2 ランタイム（Windows 10・11 には入っています）
 
 ## 使い方（ソースから）
+いまの版（V10・Rust 版）の exe を作って、起動します。
 ```
 git clone https://github.com/buildersloop/hub.git
 cd hub
-npm install
-npm start
+npm install            # 画面の部品（xterm）を、ここから写す
+cd hub-rs
+cargo build --release  # target\release\buildersloop-hub-v10.exe
 ```
-`npm start` で動くのは、Electron で作った V8（サポート外）です。いまの版（V10）は、下の「Rust 版（V9 以降）」の手順で exe を作って起動します。
+できた exe を起動したあとの、最初の流れ：
 1. 最初は「はじめての事業」（見本）が 1 つだけあります。作業フォルダは `~\BuildersLoopHub\general` です。左の「🗂 事業の設定」（「🏛 経営」の「事業」のタブ）で、名前と作業フォルダを、自分の事業に合わせて変えます。
 2. 「📜 組織のルール」に、全セッションに守らせたいルールを書きます（任意）。
 3. 「＋ 新規セッション」で Claude Code を起動します。Hub の MCP は、起動したセッションに自動で渡ります。
@@ -79,13 +82,9 @@ V9 は、Hub を Rust（Tauri 2）で作り直した版です（`hub-rs/`。V10 
 - **残すもの**：人と Claude Code の会話の文字（人の発言・Claude の返事）、Claude が使ったツールの**名前だけ**、会話が要約された位置、AI 同士の連絡（`session_send`。送信・預かり・配達済み）。画面の「📒 記録」から日付・事業・セッション・言葉で探せ、「残す／残さない」も切り替えられます（既定は残す）。
 - **残さないもの**：ツールに渡した引数や実行結果（`tool_result`）、thinking、サブエージェントや内部の行（`isSidechain`・`isMeta`）、要約の本文、Hub の合言葉（トークン）、MCP 接続の秘密の値。
 - **安全と注意**：全事業の会話や、人がチャットに貼り付けた秘密の値が平文で入りうるため、**MCP のツールからは読めない**ようにしています（人の画面だけ）。`log` フォルダ（とその中）は、Hub の作業フォルダ・登録フォルダにもできません。バックアップやフォルダの共有の扱いに注意してください。
-```
-npm install            # 画面の部品（xterm）を、ここから写す
-cd hub-rs
-cargo test
-cargo build --release  # target\release\buildersloop-hub-v10.exe
-```
-必要なもの：上に加えて [Rust](https://www.rust-lang.org/)（stable・MSVC）と、WebView2 ランタイム（Windows 10・11 には入っています）。
+
+### V8（Electron 版。サポート外）
+`npm install` のあとに `npm start` で動くのは、Electron で作った V8 です。安全の直しは入らないので、V10 を使ってください。
 
 ## いまの限界
 - **Windows のユーザー名に、日本語や空白が入っている PC** では、Hub のデータのパスを、Claude Code に引数で渡せません。このとき、各セッションに自己紹介（名簿・組織のルール）と Hub の MCP が渡らず、画面にその旨を出します（セットアップ担当は、役割を最初の指示に入れて起動しますが、Hub の MCP のツールは使えません）。
