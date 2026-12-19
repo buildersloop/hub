@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
 const { StreamableHTTPClientTransport } = require('@modelcontextprotocol/sdk/client/streamableHttp.js');
+const { busyPorts } = require('./ports');
 
 const ROOT = path.join(__dirname, '..');
 const PORT = 17891;
@@ -49,7 +50,7 @@ document.getElementById('ua').textContent = navigator.userAgent;</script></body>
   res.end(`<!doctype html><title>試験ページ</title><body style="font:20px sans-serif;padding:20px">
 <h1>Hub 試験</h1><input id="q" placeholder="検索語"><button id="go" onclick="document.getElementById('out').textContent='押された:'+document.getElementById('q').value">実行</button>
 <a href="/next">次へ</a><div id="out">未実行</div></body>`);
-}).listen(18123, '127.0.0.1');
+});   // listen は、ポートを確かめたあと（下の (async () => {…} の初め）
 
 // 試験用の「claude」：本物の代わりに PowerShell を起動する（PATH の先頭に置く）。MCP から入力できるのは Claude Code のセッションだけなので、
 // 入力・読み取り・権限の確認の試験は、この疑似の claude で行う（本物の claude は、トークンを使うため、起動しない）。
@@ -122,6 +123,10 @@ async function screen() {
 }
 
 (async () => {
+  // いちばん初め：決まったポートが使われていないか確かめる（使われていれば、アプリを起動せずに終わる）
+  const busy = await busyPorts([PORT, CDP_PORT, 18123]);
+  if (busy.length) { console.log(`使われているポート：${busy.join('、')}。ほかの通しの試験が終わってから、もう一度流してください（終わらないときは、Windows が予約している番号かもしれません。netsh interface ipv4 show excludedportrange protocol=tcp で見られます）`); process.exit(3); }   // 3：あとで流し直せばよい（異常終了の 2 と分ける）
+  page.listen(18123, '127.0.0.1');
   const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する（画面に打鍵を送る試験のため、--features test-hooks で作ったもの）
   const ship = process.env.E2E_SHIP === '1';     // 配る exe（test-hooks なし）を試験する：画面の起動の設定を環境から受け取らないことを確かめ、画面に打鍵を送る試験は飛ばす
   const electron = exe || require('electron');
