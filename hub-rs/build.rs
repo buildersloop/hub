@@ -2,7 +2,9 @@
 use std::path::Path;
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // 組み立てるたびに、いまの作業場所を聞く（env! は、この台本を作ったときの場所のまま。組み立ての置き場〔CARGO_TARGET_DIR〕を分け合うと、別の作業場所へ写してしまう）
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR がありません");
+    let root = Path::new(&dir);
     let nm = root.join("..").join("node_modules").join("@xterm");
     let vendor = root.join("ui").join("vendor");
     std::fs::create_dir_all(&vendor).expect("ui/vendor を作れません");
