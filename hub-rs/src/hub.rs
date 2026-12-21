@@ -203,6 +203,8 @@ pub struct Hub {
     /// 準備ができた時点の、子のプロセスの数（休ませるかの判断に使う）
     baseline_kids: Mutex<HashMap<String, usize>>,
     quitting: AtomicBool,
+    /// 終わりの片付け（shutdown）を、もう始めたか（ExitRequested と Exit の両方で呼ばれるので、1 回だけ走らせる）
+    shut_once: AtomicBool,
     /// 画面が描いているセッション（出力を画面へ送るのは、ここにあるものだけ）と、その頼みの番号
     attached: RwLock<HashMap<String, u64>>,
     emit: Emit,
@@ -314,6 +316,7 @@ impl Hub {
             slept_now: Mutex::new(HashSet::new()),
             baseline_kids: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
+            shut_once: AtomicBool::new(false),
             attached: RwLock::new(HashMap::new()),
             emit,
             mcp_running: AtomicBool::new(false),
@@ -3477,11 +3480,27 @@ impl Hub {
     /// 終わるとき：すべて止めて、保存する
     /// 止めてから、終わりを（3 秒まで）待ち、終わりの記録（app-quit）を書いてから保存する
     pub fn shutdown(&self) {
+        self.shutdown_as(false)
+    }
+
+    /// 終わりの片付け。1 回だけ走る（ふつうに閉じると ExitRequested のあとに Exit も来る）。
+    /// session_end：Windows の終了・再起動・サインアウト（WM_ENDSESSION。tao は RunEvent::Exit だけを出して終わる）。
+    /// Windows は数秒しか待たないので、生きている印を最初に消し、セッションの終わりを待つのを 1 秒に縮める
+    /// （ふつうの終わりとして扱い、次の起動で「正しく終わらなかった」と聞かない。待ちきれずに強く止められたら、印が残って次に聞く）。
+    /// ふつうに窓を閉じる道は、片付けのあとで印を消す（閉じる途中で落ちたときに、次の起動で聞けるように）
+    pub fn shutdown_as(&self, session_end: bool) {
+        if self.shut_once.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if session_end {
+            self.crash_close();
+        }
         self.mark_quitting();
         self.flush_touched();
         self.ptys.stop_all();
         let t0 = Instant::now();
-        while !self.ptys.running_pids().is_empty() && t0.elapsed() < Duration::from_secs(3) {
+        let wait = Duration::from_secs(if session_end { 1 } else { 3 });
+        while !self.ptys.running_pids().is_empty() && t0.elapsed() < wait {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(200)); // 終わりの知らせ（on_exit）が、記録を書く間

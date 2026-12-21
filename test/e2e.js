@@ -154,6 +154,29 @@ public static class W {
   const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
   return String(r.stdout || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 }
+// Windows の終了・再起動・サインアウトのときと同じ知らせ（WM_ENDSESSION〔0x0016〕・終わる＝1）を、この試験で起動した Hub に送る。
+// 送り先は、Hub の隠れた上の段の窓（tao の「Tao Thread Event Target」）。送った窓の数を返す
+function endSession(pid) {
+  const ps = `Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class WE {
+  delegate bool P(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static int Send(uint pid) {
+    int n = 0;
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+      if (p == pid && c.ToString() == "Tao Thread Event Target") { if (PostMessageW(h, 0x0016, new IntPtr(1), IntPtr.Zero)) n++; } return true; }, IntPtr.Zero);
+    return n;
+  }
+}
+'@
+[WE]::Send(${Number(pid)})`;
+  const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
+  return parseInt(String(r.stdout || '').trim(), 10) || 0;
+}
 
 (async () => {
   const exe = process.env.E2E_EXE;               // 指定すると、パッケージ化した .exe を試験する（画面に打鍵を送る試験のため、--features test-hooks で作ったもの）
@@ -704,17 +727,57 @@ public static class W {
     const after = hubJson().sessions.filter((x) => was.includes(x.id));
     check('落ちたあとの起動：動いていたセッションの終わりの記録が「Hub が正しく終わらなかった」になり、印は消える', after.length === was.length && after.every((x) => x.lastExit && x.lastExit.reason === 'hub-crash' && !x.runningSince), JSON.stringify(after.map((x) => x.lastExit && x.lastExit.reason)));
     const shown = await modalText();
+    let resumed = [];
     if (shown !== null) check('落ちたあとの起動：画面で、止まったセッションの再開を聞く', shown.includes('前回、Hub が正しく終わりませんでした') && shown.includes(`セッション ${was.length} 件`), shown.slice(0, 200));
+    // 押すと、選んだもの（既定は課長・課員でないもの）だけを、実際に再開する（試験用の版の画面で押す）
+    if (shown) {
+      const ui = await screen();
+      const picked = ui ? await ui.ev("(() => { const n = [...document.querySelectorAll('#modal .crash-row input')].filter((b) => b.checked).length; const go = [...document.querySelectorAll('#modal button')].find((b) => /選んだ \\d+ 件を再開/.test(b.textContent)); if (!go || !n) return 0; go.click(); return n; })()") : 0;
+      if (ui) ui.close();
+      let running = [];
+      const c3 = new Client({ name: 'e2e-crash-resume', version: '1.0.0' });
+      await c3.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      for (let i = 0; i < 40; i++) { running = JSON.parse(txt(await c3.callTool({ name: 'session_list', arguments: {} }))).filter((x) => x.status === 'running').map((x) => x.id); if (running.length >= picked && picked) break; await sleep(500); }
+      await c3.close();
+      resumed = running;
+      check('落ちたあとの起動：押すと、選んだものだけを再開する', picked > 0 && running.length === picked && running.every((id) => was.includes(id)), `選んだ：${picked}／動いている：${running.length}`);
+    }
     // ふつうに閉じる（窓を閉じる知らせ。強制終了ではない）
     require('child_process').spawnSync('taskkill', ['/PID', String(h.p.pid)]);
     let gone = false;
     for (let i = 0; i < 40 && !gone; i++) { await sleep(500); gone = h.p.exitCode !== null; }
     check('ふつうに閉じると、生きている印を消す', gone && !fs.existsSync(mark), `終わった：${gone}／印：${fs.existsSync(mark)}`);
+    if (resumed.length) {
+      const ends = hubJson().sessions.filter((x) => resumed.includes(x.id)).map((x) => (x.lastExit || {}).reason);
+      check('ふつうに閉じると、再開したセッションの終わりの記録は「アプリを閉じた」', ends.length === resumed.length && ends.every((r) => r === 'app-quit'), JSON.stringify(ends));
+    }
     if (!gone) h.p.kill();
     await sleep(2000);
     h = await launch();
     const shown2 = await modalText();
     check('ふつうに閉じたあとの起動：再開を聞かない', h.ready && (shown2 === null || shown2 === ''), String(shown2).slice(0, 200));
+    // Windows の終了・再起動・サインアウト（WM_ENDSESSION）で閉じたときも、ふつうの終わり：印を消し、動いていたセッションは「アプリを閉じた」
+    {
+      const c4 = new Client({ name: 'e2e-endsession', version: '1.0.0' });
+      await c4.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      const biz = hubJson().businesses.find((b) => !b.archived).id;
+      const sx = JSON.parse(txt(await c4.callTool({ name: 'session_create', arguments: { business: biz, name: 'Windows の終了の試し' } })));
+      let up = false;
+      for (let i = 0; i < 40 && !up; i++) { await sleep(500); up = JSON.parse(txt(await c4.callTool({ name: 'session_list', arguments: {} }))).some((x) => x.id === sx.id && x.status === 'running'); }
+      await c4.close();
+      await sleep(1500);   // 生きている印に、動いているセッションの印が付くまで
+      const sent = endSession(h.p.pid);
+      let gone2 = false;
+      for (let i = 0; i < 40 && !gone2; i++) { await sleep(500); gone2 = h.p.exitCode !== null; }
+      const sj = hubJson().sessions.find((x) => x.id === sx.id) || {};
+      check('Windows の終了の知らせで閉じると、生きている印を消し、動いていたセッションは「アプリを閉じた」になる', up && sent > 0 && gone2 && h.p.exitCode === 0 && !fs.existsSync(mark) && (sj.lastExit || {}).reason === 'app-quit' && !sj.runningSince,
+        `起動：${up}／送った窓：${sent}／終わった：${gone2}（${h.p.exitCode}）／印：${fs.existsSync(mark)}／終わりの記録：${JSON.stringify(sj.lastExit || null)}`);
+      if (!gone2) h.p.kill();
+      await sleep(2000);
+      h = await launch();
+      const shown3 = await modalText();
+      check('Windows の終了のあとの起動：再開を聞かない', h.ready && (shown3 === null || shown3 === ''), String(shown3).slice(0, 200));
+    }
     h.p.kill();
   }
   page.close();

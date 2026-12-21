@@ -311,6 +311,31 @@ mod tests {
     }
 
     #[test]
+    fn windows_session_end_clears_the_mark_first_and_shutdown_runs_once() {
+        // Windows の終了・再起動・サインアウト（WM_ENDSESSION → RunEvent::Exit）：ふつうの終わりとして、印を消す
+        let d = tmp();
+        let hub = hub_in(&d);
+        assert_eq!(hub.crash_start(), None);
+        assert!(read_mark(&d).is_some(), "動いているあいだは、印がある");
+        hub.shutdown_as(true);
+        assert_eq!(read_mark(&d), None, "Windows の終了でも、印を消す");
+        // 片付けは 1 回だけ：もう一度呼んでも（ふつうに閉じると ExitRequested と Exit の両方が来る）、何もしない
+        write_mark(&d, &AliveMark { started_at: 1, alive_at: 2, running: 0 }).unwrap();
+        hub.shutdown();
+        hub.shutdown_as(true);
+        assert!(read_mark(&d).is_some(), "2 回目の片付けは走らない");
+        // 道の作り：Exit で session_end の片付けを呼ぶ。印を最初に消すのは session_end の道だけで、ふつうの道は片付けのあと
+        let main = include_str!("main.rs").replace('\r', "");
+        assert!(main.contains("if let tauri::RunEvent::Exit = event {") && main.contains("hub_for_exit.shutdown_as(true);"));
+        let hub_src = include_str!("hub.rs").replace('\r', "");   // 作業コピーの改行が CRLF でも同じに見る
+        let body = hub_src.split("pub fn shutdown_as(&self, session_end: bool) {").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let first = body.find("if session_end {\n            self.crash_close();").expect("session_end の道は、印を最初に消す");
+        assert!(first < body.find("self.mark_quitting();").unwrap());
+        assert!(body.rfind("self.crash_close();").unwrap() > body.find("self.store.save_now()").unwrap(), "ふつうの道は、片付けのあとで印を消す");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn resume_only_listed_sessions_and_dismiss_stops_asking() {
         let d = tmp();
         let hub = hub_in(&d);

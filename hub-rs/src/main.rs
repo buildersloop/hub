@@ -285,6 +285,11 @@ fn main() {
         if let tauri::RunEvent::ExitRequested { .. } = event {
             hub_for_exit.shutdown();
         }
+        // Windows の終了・再起動・サインアウト（WM_ENDSESSION）では、tao は ExitRequested を出さず、Exit だけを出して終わる。
+        // ここでも片付ける（ふつうに閉じたときは、ExitRequested で済んでいるので何もしない）
+        if let tauri::RunEvent::Exit = event {
+            hub_for_exit.shutdown_as(true);
+        }
         if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
             if label == "main" {
                 handle.exit(0);
