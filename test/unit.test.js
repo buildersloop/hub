@@ -1637,6 +1637,34 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
       assert.ok(!/crash/i.test(names), 'MCP に、落ちたあとの再開の道具を足さない');
     });
   });
+  check('PDB の照らし（test/pdb-id.js）：exe の中の記録と PDB の GUID・age を読む', () => {
+    const { exeId, pdbId } = require('./pdb-id.js');
+    const g = Buffer.from([0x52, 0x09, 0xf3, 0x14, 0xf9, 0xc8, 0xc6, 0x41, 0x97, 0x47, 0xf4, 0x0c, 0xe9, 0xe4, 0x51, 0xc4]);
+    const G = '14F30952-C8F9-41C6-9747-F40CE9E451C4';
+    // 作りものの exe：64 ビット・節 1 つ・デバッグ情報（CodeView の RSDS）1 つ
+    const pe = Buffer.alloc(0x400); const P = 0x80; const O = P + 24;
+    pe.writeUInt32LE(P, 0x3c); pe.write('PE\0\0', P, 'latin1'); pe.writeUInt16LE(1, P + 6); pe.writeUInt16LE(0xf0, P + 20); pe.writeUInt16LE(0x20b, O);
+    pe.writeUInt32LE(0x1000, O + 112 + 48); pe.writeUInt32LE(28, O + 112 + 52);
+    pe.writeUInt32LE(0x100, O + 0xf0 + 8); pe.writeUInt32LE(0x1000, O + 0xf0 + 12); pe.writeUInt32LE(0x200, O + 0xf0 + 20);
+    pe.writeUInt32LE(2, 0x200 + 12); pe.writeUInt32LE(0x300, 0x200 + 24);
+    pe.write('RSDS', 0x300, 'latin1'); g.copy(pe, 0x304); pe.writeUInt32LE(3, 0x314); pe.write('x.pdb\0', 0x318, 'latin1');
+    // 作りものの PDB（MSF 7.00）：ブロック 512・目次はブロック 3・stream 1 はブロック 4
+    const bs = 512; const pdb = Buffer.alloc(bs * 5);
+    pdb.write('Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0', 0, 'latin1');
+    pdb.writeUInt32LE(bs, 32); pdb.writeUInt32LE(1, 36); pdb.writeUInt32LE(5, 40); pdb.writeUInt32LE(16, 44); pdb.writeUInt32LE(2, 52);
+    pdb.writeUInt32LE(3, bs * 2);
+    pdb.writeUInt32LE(2, bs * 3); pdb.writeUInt32LE(0, bs * 3 + 4); pdb.writeUInt32LE(28, bs * 3 + 8); pdb.writeUInt32LE(4, bs * 3 + 12);
+    pdb.writeUInt32LE(20000404, bs * 4); pdb.writeUInt32LE(3, bs * 4 + 8); g.copy(pdb, bs * 4 + 12);
+    const d = fs.mkdtempSync(path.join(require('os').tmpdir(), 'blh-pdbid-'));
+    try {
+      fs.writeFileSync(path.join(d, 'a.exe'), pe); fs.writeFileSync(path.join(d, 'a.pdb'), pdb);
+      assert.deepStrictEqual(exeId(path.join(d, 'a.exe')), { guid: G, age: 3 });
+      assert.deepStrictEqual(pdbId(path.join(d, 'a.pdb')), { guid: G, age: 3 });
+      fs.writeFileSync(path.join(d, 'b.exe'), 'not a pe file at all, but long enough to read the header offset ......');
+      assert.throws(() => exeId(path.join(d, 'b.exe')));
+      assert.throws(() => pdbId(path.join(d, 'b.exe')), /MSF 7.00/);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
   await checkAsync('会話での承認：端末の打鍵に、貼り付け・IME の確定・修飾キーつきの Enter の印を付ける', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
     const fn = /\nfunction typedMarks\(body\) \{[\s\S]*?\n\}\n/.exec(src)[0];
