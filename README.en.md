@@ -99,7 +99,7 @@ V9 rewrote Hub in Rust with Tauri 2 (`hub-rs/`, same for V10). It keeps the same
 `hub.json` holds Hub's shared MCP token. If it may have been seen by someone else or another AI (a screenshot or log showed it, or you lost the PC or drive), regenerate it:
 1. In the UI, "MCP" → "🔑 合言葉を作り直す…" → read the note and press "作り直す". The old token stops working at once. The new token is not shown on screen or in logs.
 2. Sessions that Hub starts use per-session tokens, so they keep working (the default once a version has been inherited). If Hub is set not to pass its MCP server to sessions, restart the running sessions after step 3.
-3. Re-register anything you added outside Hub with `claude mcp add`: "コマンドをコピー" → in a terminal, `claude mcp remove buildersloop-hub -s user` → run the copied command → restart that Claude Code.
+3. Re-register anything you added outside Hub with `claude mcp add`: "コマンドをコピー" → in a terminal, `claude mcp remove buildersloop-hub -s user` → run the copied command → restart that Claude Code → copy some other text to overwrite the clipboard (if you use clipboard history, Win+V, delete that entry too).
 - Only a person pressing the button can regenerate the token. No MCP tool can regenerate or read it.
 
 ## Feedback and contributing
