@@ -227,6 +227,10 @@ pub struct Hub {
     pub(crate) launch_seq: std::sync::atomic::AtomicU64,
     /// V10：課員を作る（数える・確かめる・作る）を 1 本ずつにする（同時に来た作成で、課員の上限を超えないように）
     pub(crate) org_create_lock: Mutex<()>,
+    /// 前回、Hub が正しく終わらなかったときの続き（画面で再開を聞くまで覚えておく。crash.rs）
+    pub(crate) crash: Mutex<Option<crate::crash::Crash>>,
+    /// 生きている印を書く場所と、この Hub を起動した時刻（ふつうに終わったら None。crash.rs）
+    pub(crate) alive: Mutex<Option<(PathBuf, i64)>>,
     #[cfg(test)]
     pub(crate) test_plan_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -324,6 +328,8 @@ impl Hub {
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
             org_create_lock: Mutex::new(()),
+            crash: Mutex::new(None),
+            alive: Mutex::new(None),
             #[cfg(test)]
             test_plan_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1178,9 +1184,12 @@ impl Hub {
         self.ready.lock().remove(id); // 起動のたびに、入力を受けられるようになるまで、エージェントの入力を止める
         let mut all_args = claude_args;
         all_args.extend(id_args);
+        // 動いている印（起動した時刻）：Hub が正しく終わらなかったとき、次の起動で、止まったセッションを見つける（終わりの知らせで消す。crash.rs）
+        let _ = self.with_session(id, |x| x.extra.insert(crate::crash::RUNNING_KEY.into(), json!(now_ms())));
         let spawned = match self.ptys.start(&s, StartOpts { cols: 120, rows: 32, claude_args: all_args, extra_env }) {
             Ok(g) => g,
             Err(e) => {
+                let _ = self.with_session(id, |x| x.extra.remove(crate::crash::RUNNING_KEY));
                 if let Some(t) = &issued_token {
                     self.drop_caller_token(t);
                 }
@@ -1625,6 +1634,7 @@ impl Hub {
             .with_session(id, |s| {
                 s.last_active_at = now_ms();
                 s.last_exit = Some(json!({ "code": code, "ms": ms, "at": now_ms(), "reason": reason }));
+                s.extra.remove(crate::crash::RUNNING_KEY);
             })
             .is_ok();
         if found {
@@ -3478,6 +3488,8 @@ impl Hub {
         self.sync_chatlog_inner();
         self.chatlog.close();
         let _ = self.store.save_now();
+        // ふつうに終わった：生きている印を消す（次の起動で「正しく終わらなかった」と聞かない。crash.rs）
+        self.crash_close();
     }
 }
 

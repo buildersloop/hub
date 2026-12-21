@@ -617,6 +617,56 @@ async function screen() {
 
   await client.close();
   proc.kill();
+
+  // ---- 前回、Hub が正しく終わらなかったとき（#225。Rust 版）：いまの強制終了（proc.kill）が「落ちた形」。
+  // 生きている印が残り、動いていたセッションに印がある → 次の起動で、押すまで何も起こさず、画面で聞く → ふつうに閉じれば、次は聞かない
+  if (rustNow) {
+    const mark = path.join(ud, 'hub-running.json');
+    const hubJson = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8'));
+    await sleep(2000);
+    const keys = fs.existsSync(mark) ? Object.keys(JSON.parse(fs.readFileSync(mark, 'utf8'))).sort().join(',') : '';
+    const was = hubJson().sessions.filter((x) => x.runningSince && !x.archived).map((x) => x.id);
+    check('落ちた形：生きている印（時刻と件数だけ）が残り、動いていたセッションに印がある', keys === 'aliveAt,running,startedAt' && was.length > 0, `印：${keys}／動いていた：${was.length}`);
+    const launch = async () => {
+      const p = spawn(electron, [], { env: { ...process.env, PATH: fakeBin + path.delimiter + process.env.PATH, BL_HUB_TEST: '1', BL_HUB_USERDATA: ud, BL_HUB_PORT: String(PORT), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let l = '';
+      p.stdout.on('data', (d) => l += d);
+      p.stderr.on('data', (d) => l += d);
+      for (let i = 0; i < 60 && !/\[hub\] ready/.test(l); i++) await sleep(500);
+      return { p, ready: /\[hub\] ready/.test(l) };
+    };
+    const modalText = async () => {
+      const ui = ship ? null : await screen();
+      if (!ui) return null;
+      let t = '';
+      for (let i = 0; i < 20; i++) { t = await ui.ev("(() => { const m = document.querySelector('#modal'); return m && !m.classList.contains('hidden') ? m.textContent : ''; })()"); if (t) break; await sleep(300); }
+      ui.close();
+      return t;
+    };
+    let h = await launch();
+    check('落ちたあとの起動：アプリが起動する', h.ready);
+    await sleep(3000);
+    const c2 = new Client({ name: 'e2e-crash', version: '1.0.0' });
+    await c2.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    const list = JSON.parse(txt(await c2.callTool({ name: 'session_list', arguments: {} })));
+    await c2.close();
+    check('落ちたあとの起動：押さなければ、どのセッションも起こさない', list.every((x) => x.status !== 'running'), list.filter((x) => x.status === 'running').map((x) => x.name).join(','));
+    const after = hubJson().sessions.filter((x) => was.includes(x.id));
+    check('落ちたあとの起動：動いていたセッションの終わりの記録が「Hub が正しく終わらなかった」になり、印は消える', after.length === was.length && after.every((x) => x.lastExit && x.lastExit.reason === 'hub-crash' && !x.runningSince), JSON.stringify(after.map((x) => x.lastExit && x.lastExit.reason)));
+    const shown = await modalText();
+    if (shown !== null) check('落ちたあとの起動：画面で、止まったセッションの再開を聞く', shown.includes('前回、Hub が正しく終わりませんでした') && shown.includes(`セッション ${was.length} 件`), shown.slice(0, 200));
+    // ふつうに閉じる（窓を閉じる知らせ。強制終了ではない）
+    require('child_process').spawnSync('taskkill', ['/PID', String(h.p.pid)]);
+    let gone = false;
+    for (let i = 0; i < 40 && !gone; i++) { await sleep(500); gone = h.p.exitCode !== null; }
+    check('ふつうに閉じると、生きている印を消す', gone && !fs.existsSync(mark), `終わった：${gone}／印：${fs.existsSync(mark)}`);
+    if (!gone) h.p.kill();
+    await sleep(2000);
+    h = await launch();
+    const shown2 = await modalText();
+    check('ふつうに閉じたあとの起動：再開を聞かない', h.ready && (shown2 === null || shown2 === ''), String(shown2).slice(0, 200));
+    h.p.kill();
+  }
   page.close();
   console.log(`\n${pass} passed, ${fail} failed   出力：${OUT}`);
   if (fail) console.log('--- アプリのログ（末尾） ---\n' + log.slice(-1500));

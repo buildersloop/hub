@@ -429,6 +429,7 @@ function renderPanes() {
       : le.reason === 'app-quit' ? '停止中（アプリを閉じたため止まりました。続きから再開できます）'
         : le.reason === 'stopped' ? '停止中（停止しました。続きから再開できます）'
           : le.reason === 'slept' ? '休止中（動きが無かったので、休ませました。仲間から連絡が来ると起きます。続きから再開もできます）'
+          : le.reason === 'hub-crash' ? '停止中（Hub が正しく終わらなかったため止まりました。続きから再開できます）'
           : `停止中（セッションが終了しました。終了コード ${le.code}）`;
     if (grid.children[vis.indexOf(id)] !== t.pane) grid.insertBefore(t.pane, grid.children[vis.indexOf(id)] || null);   // 順序が違うときだけ動かす
     if (created && focusId === id && $('#modal').classList.contains('hidden')
@@ -2152,6 +2153,8 @@ async function init() {
   // お知らせ（版の引き継ぎ・自己紹介や MCP を渡せなかったこと）：長めに出す
   const notice = (m) => { toast(m); clearTimeout(toast._t); toast._t = setTimeout(() => $('#toast').classList.add('hidden'), 12000); };
   if ((S.settings.notices || []).length) notice(S.settings.notices.join('　'));
+  // 前回、Hub が正しく終わらなかったとき：止まったセッションの再開を聞く（押すまで起こさない。#225）
+  api('session:crashInfo').then((c) => { if (c) openCrash(c, (id) => (S.businesses.find((b) => b.id === id) || {}).name || '', api); }).catch(() => {});
   window.hub.on('ui:notice', notice);
   window.hub.on('pty:data', (id, d, end, gen) => {
     const t = terms.get(id);
