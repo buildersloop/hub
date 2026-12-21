@@ -1612,7 +1612,7 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
       assert.ok(t.includes('すぐに使えなくなります') && t.includes('画面に出しません'), t);
       assert.ok(t.includes('claude mcp remove buildersloop-hub -s user') && t.includes('コマンドをコピー') && t.includes('起動し直す'), t);
       assert.ok(t.includes('クリップボードを上書きする') && t.includes('Win+V'), '入れ直したら、クリップボードに新しい値を残さない');
-      assert.ok(over ? t.includes('そのまま使えます') : t.includes('再開してください'), t);
+      assert.ok(over ? t.includes('そのまま使えます') : t.includes('再開してください') && t.includes('「Hub の MCP だけ」で起動したものは'), t);
     }
     // MCP の道具には無い（名前・説明・引数のどこにも）
     const tools = fs.readFileSync(path.join(rs, 'mcp-tools.json'), 'utf8');
