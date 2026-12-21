@@ -689,6 +689,23 @@ impl Hub {
         self.caller_tokens.lock().retain(|_, (sid, g)| !(sid == id && *g == Some(gen)));
     }
 
+    /// 共通の合言葉を作り直す（台帳 #227）。人が画面（IPC の mcp:regenToken）で押したときだけ。MCP の道具には無い。
+    /// MCP の入口は、要求のたびにいまの値で確かめるので、古い値は次の要求から通らない。
+    /// Hub が起動したセッションは、セッションごとの合言葉で動くので、そのまま。値は返さない・記録に出さない。
+    /// 保存できなければ、前の値に戻す（画面の値とファイルの値が食い違わないように）
+    pub fn regen_global_token(&self) -> Result<()> {
+        let old = {
+            let mut d = self.store.data.lock();
+            std::mem::replace(&mut d.settings.token, crate::util::random_hex(24))
+        };
+        if let Err(e) = self.store.save_now() {
+            self.store.data.lock().settings.token = old;
+            return Err(anyhow!("合言葉を保存できませんでした（前の値のままです）：{e}"));
+        }
+        self.audit("人", "mcp", "共通の合言葉を作り直しました。前の値は、もう通りません（Hub の外で登録したものは、入れ直してください）");
+        Ok(())
+    }
+
     /// 文字に出た合言葉（セッションごと・共通）を伏せる。AI が、ほかのセッションの画面・記録から合言葉を拾って名乗れないように。
     /// 端末で折り返されても伏せられるよう、合言葉の全体のほか、16 文字ずつに区切った各部分も伏せる
     pub fn mask_tokens(&self, s: &str) -> String {

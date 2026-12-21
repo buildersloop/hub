@@ -638,7 +638,28 @@ async function openMcp() {
     el('p', { textContent: `このアプリは、127.0.0.1:${info.port} で、MCP サーバーを開いています（この PC からのみ・トークン必須）。次のコマンドを、ターミナルで 1 回実行すると、Claude Code から、セッションの作成・読み取り・送信、ブラウザの操作、画面の撮影ができます。` }),
     el('code', { textContent: info.cmd.replace(/Bearer [0-9a-f]+/, 'Bearer ●●●●●●（コピーすると、本物が入ります）') }),
     el('p', { textContent: '※ 承認・確認だけの入力（y・はい・Enter のみ等）は、MCP から送れません。Claude Code の権限の承認は、人が、この画面で行います。' }),
-    el('div', { className: 'btns' }, el('button', { textContent: 'コマンドをコピー', onclick: async () => { await api('mcp:copyCommand'); toast('コピーしました'); } }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))]);
+    el('div', { className: 'btns' }, el('button', { textContent: '🔑 合言葉を作り直す…', title: '共通の合言葉を新しくする（押す前に確かめます）', onclick: () => openRegenToken(info) }),
+      el('button', { textContent: 'コマンドをコピー', onclick: async () => { await api('mcp:copyCommand'); toast('コピーしました'); } }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))]);
+}
+// 共通の合言葉を作り直す（人だけ。MCP の道具には無い。新しい値は、画面に出さない。#227）
+function regenTokenText(over) {
+  return [
+    '作り直すと、いまの合言葉は、すぐに使えなくなります。新しい合言葉は、画面に出しません（「コマンドをコピー」のときだけ、クリップボードに入ります）。',
+    over ? 'Hub が起動したセッション（Claude Code）は、セッションごとの合言葉で動くので、そのまま使えます。'
+      : 'Hub が起動したセッションも、登録した合言葉（claude mcp add）で Hub の MCP を使っています（「Hub の MCP だけ」で起動したものは、セッションごとの合言葉なので、そのまま使えます）。下の手順で登録し直してから、ほかの動いているセッションを再開してください。',
+    'Hub の外で登録したもの（claude mcp add で入れたもの）は、次の手順で入れ直します：① この画面の「コマンドをコピー」 ② ターミナルで claude mcp remove buildersloop-hub -s user ③ コピーしたコマンドを貼って実行 ④ その Claude Code を起動し直す ⑤ ほかの文をコピーして、クリップボードを上書きする（クリップボードの履歴〔Win+V〕を使っていれば、その行も消す）。',
+    '合言葉が、ほかの人や AI に知られたかもしれないとき（画面の写し・記録に出た・PC をなくした など）に使います。',
+  ];
+}
+function openRegenToken(info) {
+  modal([el('h3', { textContent: '🔑 共通の合言葉を作り直す' }),
+    ...regenTokenText(!!info.override).map((t) => el('p', { textContent: t })),
+    el('div', { className: 'btns' }, el('button', { textContent: 'やめる', onclick: openMcp }),
+      el('button', { className: 'on', textContent: '作り直す', onclick: async () => {
+        try { await api('mcp:regenToken'); toast('作り直しました。Hub の外で登録したものは、入れ直してください'); }
+        catch (e) { toast('作り直せませんでした：' + ((e && e.message) || e)); }
+        openMcp();
+      } }))]);
 }
 
 // ---------------------------------------------------------------- 軽さ（Rust 版）：メモリの使い方と、軽くする設定（人だけが変える）

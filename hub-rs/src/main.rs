@@ -207,11 +207,8 @@ fn main() {
         });
     }
     // エージェントが操作する入口（MCP）。起動できなくても、画面は動かす（理由は、操作ログに出す）
-    let (port, token) = {
-        let d = store.data.lock();
-        (d.settings.mcp_port, d.settings.token.clone())
-    };
-    match mcp::start(hub.clone(), port, token) {
+    let port = store.data.lock().settings.mcp_port;
+    match mcp::start(hub.clone(), port) {
         Ok(()) => println!("[hub] MCP: http://127.0.0.1:{port}/mcp"),
         Err(e) => {
             eprintln!("[hub] MCP を起動できません：{e}");

@@ -245,11 +245,21 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "mcp:info" => {
             let (port, cmd) = mcp_command(hub);
-            json!({ "port": port, "cmd": cmd })
+            // 画面には、合言葉を渡さない（伏せた形だけ。本物は「コマンドをコピー」でクリップボードにだけ入る）
+            let tok = hub.store.data.lock().settings.token.clone();
+            let cmd = if tok.is_empty() { cmd } else { cmd.replace(&tok, "●●●●●●（コピーすると、本物が入ります）") };
+            // override：Hub が起動するセッションに、Hub の MCP を渡す設定か（作り直したあとの案内を分けるため）
+            let over = hub.store.data.lock().settings.mcp_override;
+            json!({ "port": port, "cmd": cmd, "override": over })
         }
         "mcp:copyCommand" => {
             let (_, cmd) = mcp_command(hub);
             platform::set_clipboard(&cmd)?;
+            json!(true)
+        }
+        // 共通の合言葉を作り直す（人の画面だけ。新しい値は返さない。#227）
+        "mcp:regenToken" => {
+            hub.regen_global_token()?;
             json!(true)
         }
         // ---- アプリ内ブラウザ（人の画面）
