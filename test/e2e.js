@@ -666,6 +666,34 @@ public static class W {
   check('（参考）全操作が、ログとして記録される仕組みがある', audited);
 
   await client.close();
+
+  // ---- 共通の合言葉を作り直す（#227）：人の画面の IPC で作り直す（試験用の版の画面の口から、画面と同じ呼び方で）。
+  // 前の値は次の要求から通らず、Hub が起動したセッションのセッションごとの合言葉は、そのまま通る。値は画面・記録に出さない
+  if (rustNow && !ship) {
+    const ui = await screen();
+    if (!ui) check('合言葉の作り直し：画面につながる', false);
+    else {
+      const post = (t) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${t}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }).then((x) => x.status);
+      const hubToken = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8')).settings.token;
+      const before = hubToken();
+      // いま通る、セッションごとの合言葉を 1 つ選ぶ（Hub が起動したセッションの代わり）
+      let sess = null;
+      for (const f of fs.readdirSync(fakeBin).filter((n) => /^tok-.*\.txt$/.test(n))) {
+        const t = fs.readFileSync(path.join(fakeBin, f), 'utf8').trim();
+        if (t && t !== before && await post(t) === 200) { sess = t; break; }
+      }
+      const shown = await ui.ev("window.hub.invoke('mcp:info').then((r) => JSON.stringify(r))");
+      check('合言葉の作り直し：MCP の窓に渡す情報に、合言葉の値が入っていない', !shown.includes(before) && shown.includes('●●●●●●'), shown.split(before).join('＊＊').slice(0, 200));
+      const r = JSON.parse(await ui.ev("window.hub.invoke('mcp:regenToken').then((r) => JSON.stringify(r))"));
+      const after = hubToken();
+      check('合言葉の作り直し：人の画面から作り直せて、新しい値は返さない', r.ok === true && r.value === true && after !== before && /^[0-9a-f]{48}$/.test(after), JSON.stringify(r));
+      check('合言葉の作り直し：前の値は、次の要求から通らない（401）・新しい値は通る', await post(before) === 401 && await post(after) === 200);
+      check('合言葉の作り直し：Hub が起動したセッションの合言葉は、そのまま通る', !!sess && await post(sess) === 200, sess ? '' : '通るセッションの合言葉が見つからない');
+      const st = await ui.ev("window.hub.invoke('state:get').then((r) => JSON.stringify(r.value.audit || []))");
+      check('合言葉の作り直し：記録に残し、前の値も新しい値も出さない', st.includes('作り直しました') && !st.includes(before) && !st.includes(after));
+    }
+  }
+
   proc.kill();
   page.close();
   console.log(`\n${pass} passed, ${fail} failed   出力：${OUT}`);

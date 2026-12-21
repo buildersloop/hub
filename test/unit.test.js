@@ -1591,6 +1591,42 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
     assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
   });
+  // 共通の合言葉を作り直す（#227）：人の画面だけ。MCP の道具には無い。値を画面に出さない
+  check('合言葉の作り直し：人の画面の確かめの窓だけが呼び、MCP の道具には無く、画面に値を渡さない', () => {
+    const rs = path.join(__dirname, '..', 'hub-rs');
+    const r = fs.readFileSync(path.join(rs, 'ui', 'renderer.js'), 'utf8');
+    // 呼ぶのは 1 か所だけ：確かめの窓（openRegenToken）の「作り直す」ボタンの中
+    assert.strictEqual(r.split("api('mcp:regenToken')").length - 1, 1);
+    const fnAt = r.indexOf('function openRegenToken(');
+    const fnSrc = r.slice(fnAt, fnAt + r.slice(fnAt).search(/\r?\n}\r?\n/) + 3);
+    assert.ok(fnSrc.includes("api('mcp:regenToken')") && fnSrc.includes("textContent: 'やめる'"), '確かめの窓の中で呼ぶ');
+    const call = fnSrc.indexOf("api('mcp:regenToken')");
+    assert.ok(fnSrc.lastIndexOf('onclick', call) > fnSrc.indexOf("textContent: '作り直す'"), '「作り直す」を押したときだけ呼ぶ');
+    assert.ok(r.includes('onclick: () => openRegenToken(info)'), 'MCP の窓のボタンは、確かめの窓を開くだけ');
+    // 作り直したあとの扱い：設定（Hub が MCP を渡すか）で分けて書く。どちらにも、外の登録の入れ直しの手順
+    const vm = require('vm');
+    const ctx = {};
+    vm.runInNewContext(r.slice(r.indexOf('function regenTokenText('), r.indexOf('function openRegenToken(')), ctx);
+    for (const over of [true, false]) {
+      const t = ctx.regenTokenText(over).join('\n');
+      assert.ok(t.includes('すぐに使えなくなります') && t.includes('画面に出しません'), t);
+      assert.ok(t.includes('claude mcp remove buildersloop-hub -s user') && t.includes('コマンドをコピー') && t.includes('起動し直す'), t);
+      assert.ok(over ? t.includes('そのまま使えます') : t.includes('再開してください'), t);
+    }
+    // MCP の道具には無い（名前・説明・引数のどこにも）
+    const tools = fs.readFileSync(path.join(rs, 'mcp-tools.json'), 'utf8');
+    assert.ok(!/regen|作り直す|mcp:regenToken/.test(tools), 'MCP の道具に、作り直しが無い');
+    const names = JSON.parse(tools).map((t) => t.name);
+    assert.ok(names.every((n) => !/token/i.test(n)), names.join(','));
+    // 入口は人の画面の IPC だけ。MCP の側からは呼ばない
+    const ipc = fs.readFileSync(path.join(rs, 'src', 'ipc.rs'), 'utf8');
+    assert.ok(ipc.includes('"mcp:regenToken" => {') && ipc.includes('hub.regen_global_token()?'));
+    const mcpSrc = fs.readFileSync(path.join(rs, 'src', 'mcp.rs'), 'utf8').split('#[cfg(test)]')[0];
+    assert.ok(!mcpSrc.includes('regen_global_token'), 'MCP の道具から呼ばない');
+    // 画面には、合言葉を渡さない（mcp:info は伏せた形だけ）
+    const info = ipc.slice(ipc.indexOf('"mcp:info" => {'), ipc.indexOf('"mcp:copyCommand"'));
+    assert.ok(info.includes('●●●●●●') && info.includes('cmd.replace(&tok'), info);
+  });
   check('PDB の照らし（test/pdb-id.js）：exe の中の記録と PDB の GUID・age を読む', () => {
     const { exeId, pdbId } = require('./pdb-id.js');
     const g = Buffer.from([0x52, 0x09, 0xf3, 0x14, 0xf9, 0xc8, 0xc6, 0x41, 0x97, 0x47, 0xf4, 0x0c, 0xe9, 0xe4, 0x51, 0xc4]);
