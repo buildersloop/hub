@@ -724,6 +724,7 @@ public static class WE {
   if (rustNow) {
     const mark = path.join(ud, 'hub-running.json');
     const hubJson = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8'));
+    // MCP には、いまの合言葉でつなぐ（前の確かめで、人の画面から作り直していることがあるため）
     await sleep(2000);
     const keys = fs.existsSync(mark) ? Object.keys(JSON.parse(fs.readFileSync(mark, 'utf8'))).sort().join(',') : '';
     const was = hubJson().sessions.filter((x) => x.runningSince && !x.archived).map((x) => x.id);
@@ -748,7 +749,7 @@ public static class WE {
     check('落ちたあとの起動：アプリが起動する', h.ready);
     await sleep(3000);
     const c2 = new Client({ name: 'e2e-crash', version: '1.0.0' });
-    await c2.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+    await c2.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
     const list = JSON.parse(txt(await c2.callTool({ name: 'session_list', arguments: {} })));
     await c2.close();
     check('落ちたあとの起動：押さなければ、どのセッションも起こさない', list.every((x) => x.status !== 'running'), list.filter((x) => x.status === 'running').map((x) => x.name).join(','));
@@ -764,7 +765,7 @@ public static class WE {
       if (ui) ui.close();
       let running = [];
       const c3 = new Client({ name: 'e2e-crash-resume', version: '1.0.0' });
-      await c3.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      await c3.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
       for (let i = 0; i < 40; i++) { running = JSON.parse(txt(await c3.callTool({ name: 'session_list', arguments: {} }))).filter((x) => x.status === 'running').map((x) => x.id); if (running.length >= picked && picked) break; await sleep(500); }
       await c3.close();
       resumed = running;
@@ -787,7 +788,7 @@ public static class WE {
     // Windows の終了・再起動・サインアウト（WM_ENDSESSION）で閉じたときも、ふつうの終わり：印を消し、動いていたセッションは「アプリを閉じた」
     {
       const c4 = new Client({ name: 'e2e-endsession', version: '1.0.0' });
-      await c4.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      await c4.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
       const biz = hubJson().businesses.find((b) => !b.archived).id;
       const sx = JSON.parse(txt(await c4.callTool({ name: 'session_create', arguments: { business: biz, name: 'Windows の終了の試し' } })));
       let up = false;
