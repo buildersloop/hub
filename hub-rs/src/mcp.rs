@@ -547,7 +547,8 @@ pub fn handle_rpc(hub: &Arc<Hub>, msg: &Value, caller: Option<&str>) -> Option<V
 }
 
 /// MCP サーバーを起動する（127.0.0.1 だけで待つ）。要求ごとに、別の糸で処理する。
-pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
+/// 共通の合言葉は、要求のたびに、いまの値を読む（人が画面で作り直したら、前の値は次の要求から通らない。#227）
+pub fn start(hub: Arc<Hub>, port: u16) -> Result<()> {
     const MAX_INFLIGHT: usize = 32;
     const MAX_BATCH: usize = 50;
     let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| anyhow!("MCP を起動できません（127.0.0.1:{port}）：{e}"))?;
@@ -574,7 +575,6 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                 continue;
             }
             let hub = hub.clone();
-            let token = token.clone();
             let inflight_c = inflight.clone();
             std::thread::spawn(move || {
                 struct Guard(Arc<std::sync::atomic::AtomicUsize>);
@@ -595,6 +595,7 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                 // 1 回だけ引き、その結果で入口も判断する（あいだに合言葉が替わっても、「通ったのに呼び出し元が無い」にならない）
                 let caller: Option<String> = auth.as_deref().and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| hub.caller_of_token(t));
                 let session_ok = |_t: &str| caller.is_some();
+                let token = hub.store.data.lock().settings.token.clone();
                 if let Some((code, why)) = check_request(host.as_deref(), origin.as_deref(), auth.as_deref(), &path, &method, port, &token, &session_ok) {
                     let _ = rq.respond(json_resp(code, json!({ "error": why }).to_string()));
                     return;
@@ -654,6 +655,55 @@ mod tests {
         assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer sess-tok"), "/mcp", "POST"), None);
         assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer sess-other"), "/mcp", "POST"), Some((401, "unauthorized")));
         assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer "), "/mcp", "POST"), Some((401, "unauthorized")));
+    }
+
+    #[test]
+    fn regen_token_refuses_the_old_value_and_mcp_cannot_regen() {
+        use std::io::{Read, Write};
+        let (hub, d, a, _b) = mk_hub2();
+        // 空いているポートで、本物の入口を起こす（要求のたびに、いまの合言葉で確かめることを見る）
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        start(hub.clone(), port).unwrap();
+        let post = |tok: &str| -> u16 {
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let head = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body.as_bytes()).unwrap();
+            // 応答はバイトのまま読む（大きい応答は分けて送られ、区切りの行が字の途中に入るので、文字としては読めない）
+            let mut r = Vec::new();
+            let _ = s.read_to_end(&mut r);
+            String::from_utf8_lossy(&r).split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+        };
+        let old = hub.store.data.lock().settings.token.clone();
+        assert_eq!(post(&old), 200, "作り直す前は、いまの値で通る");
+
+        // MCP からは作り直せない：道具の一覧に無い。設定を変える道具でも、合言葉は断る
+        let names: Vec<String> = TOOLS.iter().map(|t| t["name"].as_str().unwrap_or("").to_string()).collect();
+        assert!(names.iter().all(|n| !n.contains("token") && !n.contains("regen")), "{names:?}");
+        for caller in [None, Some(a.as_str())] {
+            let r = call_tool(&hub, "settings_set", &json!({ "token": "0".repeat(48) }), caller);
+            assert_eq!(r["isError"], json!(true), "{r}");
+        }
+        assert_eq!(hub.store.data.lock().settings.token, old, "MCP から呼んでも、合言葉は変わらない");
+        assert!(!include_str!("mcp.rs").split("#[cfg(test)]").next().unwrap().contains("regen_global_token"), "MCP の道具から呼ばない");
+
+        // 人の画面（IPC の mcp:regenToken）が呼ぶ関数で作り直す
+        hub.regen_global_token().unwrap();
+        let new = hub.store.data.lock().settings.token.clone();
+        assert_ne!(old, new);
+        assert_eq!(new.len(), 48);
+        assert_eq!(post(&old), 401, "前の値は、次の要求から通らない");
+        assert_eq!(post(&new), 200);
+        // ファイルにも新しい値（次の起動で、前の値に戻らない）
+        let file = std::fs::read_to_string(d.join("data").join("hub.json")).unwrap();
+        assert!(file.contains(&new) && !file.contains(&old));
+        // 記録・知らせに、前の値も新しい値も出さない
+        let audit = serde_json::to_string(&hub.audit_tail(300)).unwrap();
+        assert!(audit.contains("作り直しました") && !audit.contains(&old) && !audit.contains(&new), "{audit}");
+        // 伏せ字は、新しい値にも効く
+        assert!(!hub.mask_tokens(&format!("Bearer {new}")).contains(&new));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn mk_hub2() -> (Arc<Hub>, std::path::PathBuf, String, String) {

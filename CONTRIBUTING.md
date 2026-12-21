@@ -12,11 +12,13 @@
 2. ブランチを作り、変更します。
 3. 試験を通します：
    ```
-   npm test                  # 単体
-   npm run e2e               # 通し（本物の Electron を起動。Windows が必要）
-   cargo test --manifest-path hub-rs/Cargo.toml   # Rust 版（hub-rs/）を変えたとき
+   npm install                                    # 画面の部品（xterm）を写すため。cargo の前に要る
+   npm test                                       # 単体（公開するファイルの検査を含む）
+   cargo test --manifest-path hub-rs/Cargo.toml   # Rust 版（hub-rs/）の単体
    ```
-   `cargo test` の前に、リポジトリの直下で `npm install` が必要です（画面の部品を写すため。無いと組み立てが止まります）。
+   - 通しの試験は、試験用の版（`--features test-hooks` を付けて作った exe）を `E2E_EXE` で指定して流します。作り方：`cargo build --release --features test-hooks --manifest-path hub-rs/Cargo.toml --target-dir hub-rs/target/hooks`。流し方（Git Bash）：`E2E_EXE=hub-rs/target/hooks/release/buildersloop-hub-v10.exe npm run e2e`（PowerShell では `$env:E2E_EXE="hub-rs/target/hooks/release/buildersloop-hub-v10.exe"; npm run e2e`）。
+   - `E2E_EXE` を付けずに `npm run e2e` を流すと、サポート外の V8（Electron 版）が起動します。V10 の変更の試験にはなりません。
+   - 試験用の版は、配らないでください。ふだんの仕事にも使わないでください（試験用のしかけが入るため）。配る exe の作り方は [docs/RELEASING.md](docs/RELEASING.md)。
 4. PR に、何を・なぜ・どう試したかを書きます。画面が変わるときは、画像を付けてください。
 
 ## 守ってほしいこと
@@ -30,3 +32,16 @@
 - 版の変更点は、合流のときに `CHANGELOG.md` に書きます。
 
 By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+
+## In English (summary)
+- **Issues & bugs**: Use the [Issue](https://github.com/buildersloop/hub/issues) templates. Work is grouped by version milestone (V9, V10, ...). For security vulnerabilities, follow [SECURITY.md](SECURITY.md) instead of opening an issue.
+- **Pull requests**: Discuss changes in an Issue first (small fixes can go straight to a PR). Create a branch, make your changes, and run tests:
+  ```
+  npm install                                    # copies UI assets (xterm); required before cargo
+  npm test                                       # unit tests (including published-file checks)
+  cargo test --manifest-path hub-rs/Cargo.toml   # Rust (hub-rs/) unit tests
+  ```
+  For E2E tests, build with `--features test-hooks` and pass it via `E2E_EXE`: `cargo build --release --features test-hooks --manifest-path hub-rs/Cargo.toml --target-dir hub-rs/target/hooks`, then in Git Bash: `E2E_EXE=hub-rs/target/hooks/release/buildersloop-hub-v10.exe npm run e2e` (in PowerShell: `$env:E2E_EXE="hub-rs/target/hooks/release/buildersloop-hub-v10.exe"; npm run e2e`). Running `npm run e2e` without `E2E_EXE` launches unsupported V8 (Electron), not V10. Do not distribute the `test-hooks` build or use it for everyday work (see [docs/RELEASING.md](docs/RELEASING.md) for release builds).
+  In the PR, describe what changed, why, and how you tested it (attach screenshots for UI changes).
+- **Rules**: Do not weaken the security invariants in [CLAUDE.md](CLAUDE.md) (if unsure, note that the PR touches security). Do not add MCP tools that write, approve, or handle secrets (those stay UI-only). Never commit personal paths, account names, or secrets in code, tests, or docs (checked by unit tests). Check licenses (MIT, Apache-2.0, BSD, etc.) before adding dependencies.
+- **Merging**: PRs from outside contributors are reviewed by the owner before merging. Version changes are recorded in `CHANGELOG.md` on merge.
