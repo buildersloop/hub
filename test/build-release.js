@@ -5,6 +5,7 @@
 //   リポジトリの場所                              → /hub
 //   組み立ての出力先（--target-dir か CARGO_TARGET_DIR。リポジトリの外のとき） → /target
 // 置き換えは CARGO_ENCODED_RUSTFLAGS で渡す（空白や日本語を含むパスでも切れない。Git Bash と PowerShell で同じに動く）。
+// 注意：CARGO_ENCODED_RUSTFLAGS を入れると、.cargo/config(.toml) の rustflags は使われない。config に rustflags を足すときは、ここにも足すこと（黙って落ちる）。
 // 実のパスは出さない（利用者名が入るため）。
 // 使い方（リポジトリの直下で）：node test/build-release.js [cargo build に足す引数…]   例：--target-dir D:\out
 'use strict';
