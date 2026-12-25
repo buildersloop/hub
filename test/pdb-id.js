@@ -1,6 +1,6 @@
 // 配る exe と PDB が、同じ組み立てのものかを照らす（docs/RELEASING.md の手順 5）。部品は使わない。
 // exe の中の記録（デバッグ情報の RSDS）の GUID・age と、PDB の情報の流れ（MSF 7.00 の stream 1）の GUID・age をくらべる。
-// 使い方：node test/pdb-id.js <exe> <PDB>   … 合えば「合う」と出して 0 で終わる。違えば「違う」と出して 1
+// 使い方：node test/pdb-id.js <exe> <PDB>   … 合えば「合う」と出して 0 で終わる。違えば「違う」と出して 1。読めないときは 2
 'use strict';
 const fs = require('fs');
 
@@ -67,7 +67,8 @@ function pdbId(file) {
 if (require.main === module) {
   const [exe, pdb] = process.argv.slice(2);
   if (!exe || !pdb) { console.error('使い方：node test/pdb-id.js <exe> <PDB>'); process.exit(2); }
-  const a = exeId(exe); const b = pdbId(pdb);
+  let a; let b;
+  try { a = exeId(exe); b = pdbId(pdb); } catch (e) { console.error(`読めません：${e.message}`); process.exit(2); }
   const same = a.guid === b.guid && a.age === b.age;
   console.log(`exe：${a.guid}・age ${a.age}\nPDB：${b.guid}・age ${b.age}\n${same ? '合う' : '違う'}`);
   process.exit(same ? 0 : 1);

@@ -1656,6 +1656,39 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
       assert.throws(() => pdbId(path.join(d, 'b.exe')), /MSF 7.00/);
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
+  check('配る前の確かめ（test/release-check.js）：exe の中の利用者のフォルダのパスを数え、利用者名を出さない。PDB の Hub の関数の名前を数える', () => {
+    const { findUserPaths, hubNames } = require('./release-check.js');
+    // 作りものの利用者のパス（公開用の検査に当たらないよう、つないで作る）
+    const B = '\\'; const U = 'Us' + 'ers';
+    const u8 = Buffer.from('xx C:' + B + U + B + 'alice' + B + '.cargo' + B + 'registry' + B + 'src' + B + 'a.rs\0 c:/' + U.toLowerCase() + '/alice/x.rs\0', 'latin1');
+    const u16 = Buffer.concat([Buffer.from([0x41]), Buffer.from('D:' + B + U.toUpperCase() + B + 'alice' + B + 'AppData\0', 'utf16le')]);   // 奇数の位置から始まる UTF-16
+    const hits = findUserPaths(Buffer.concat([u8, u16, Buffer.from('C:\\Program Files\\x\0', 'latin1')]));
+    assert.deepStrictEqual(hits.map((h) => h.kind), ['UTF-8', 'UTF-8', 'UTF-16']);
+    assert.ok(hits.every((h) => !h.sample.includes('alice') && h.sample.includes('（利用者）')), JSON.stringify(hits));
+    assert.ok(hits[0].sample.includes('.cargo\\registry'), hits[0].sample);
+    assert.deepStrictEqual(findUserPaths(Buffer.from('C:\\Program Files\\Users-guide.txt /usr/lib', 'latin1')), []);
+    const names = hubNames(Buffer.from('\0buildersloop_hub_v10::hub::Hub::start_session\0buildersloop_hub_v10::hub::Hub::start_session\0core::fmt::write\0buildersloop_hub_v11::crash::read_mark\0', 'latin1'));
+    assert.deepStrictEqual(names, ['buildersloop_hub_v10::hub::Hub::start_session', 'buildersloop_hub_v11::crash::read_mark']);
+    assert.deepStrictEqual(hubNames(Buffer.from('core::fmt::write std::rt::lang_start', 'latin1')), []);
+  });
+  check('配る exe の組み立て（test/build-release.js）：部品の置き場・リポジトリ・外の出力先を、中立の名前に置き換える', () => {
+    const { remapFlags } = require('./build-release.js');
+    const home = path.resolve('D:/bh-test/home/.cargo'); const root = path.resolve('D:/bh-test/repo');
+    assert.deepStrictEqual(remapFlags({ CARGO_HOME: home }, root, []), [`--remap-path-prefix=${home}=/cargo`, `--remap-path-prefix=${root}=/hub`]);
+    // 出力先がリポジトリの外なら、それも置き換える（引数・= の形・環境変数のどれでも）。中なら、リポジトリの置き換えで足りる
+    const out = path.resolve('D:/bh-test/out');
+    for (const [args, env] of [[['--target-dir', out], {}], [[`--target-dir=${out}`], {}], [[], { CARGO_TARGET_DIR: out }]]) {
+      assert.deepStrictEqual(remapFlags({ CARGO_HOME: home, ...env }, root, args).slice(2), [`--remap-path-prefix=${out}=/target`], JSON.stringify(args));
+    }
+    assert.strictEqual(remapFlags({ CARGO_HOME: home }, root, ['--target-dir', 'hub-rs/target/x']).length, 2);
+    // CARGO_HOME が無ければ、ホームの .cargo
+    assert.ok(remapFlags({}, root, [])[0].startsWith(`--remap-path-prefix=${path.join(os.homedir(), '.cargo')}=`));
+    // 実のパスは、画面に出さない（出すのは置き換えの先の名前だけ）
+    const src = fs.readFileSync(path.join(__dirname, 'build-release.js'), 'utf8');
+    const outs = src.split(/\r?\n/).filter((l) => /console\.(log|error)\(/.test(l));
+    assert.ok(outs.length >= 3, outs.join('\n'));
+    for (const l of outs) for (const m of l.matchAll(/\$\{([^}]*)\}/g)) assert.ok(/^(flags\.length > 2 \?.*|r\.error\.message)$/.test(m[1]), '実のパスを出さない：' + l);
+  });
   await checkAsync('会話での承認：端末の打鍵に、貼り付け・IME の確定・修飾キーつきの Enter の印を付ける', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
     const fn = /\nfunction typedMarks\(body\) \{[\s\S]*?\n\}\n/.exec(src)[0];
