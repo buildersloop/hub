@@ -116,6 +116,16 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.create_session(args, By::Human)?
         }
         "session:start" => hub.start_session(&s(a, 0)?, By::Human)?,
+        // 前回、Hub が正しく終わらなかったとき（#225）：止まったセッションの再開は、人が画面で押したときだけ（MCP の道具は無い）
+        "session:crashInfo" => hub.crash_info(),
+        "session:crashResume" => {
+            let ids: Vec<String> = a.first().and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            hub.crash_resume(&ids)
+        }
+        "session:crashDismiss" => {
+            hub.crash_dismiss();
+            Value::Null
+        }
         "session:stop" => {
             hub.stop_session(&s(a, 0)?);
             Value::Null

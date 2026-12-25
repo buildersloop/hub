@@ -11,6 +11,7 @@ mod chatlog;
 mod claude_status;
 mod company;
 mod connections;
+mod crash;
 mod guard;
 mod hub;
 mod inbox;
@@ -182,6 +183,9 @@ fn main() {
         }
     });
     let (hub, rx) = Hub::new(store.clone(), emit);
+    // 前回、Hub が正しく終わらなかったか（生きている印が残っているか）を、セッション・MCP・画面より先に見る。
+    // 止まったセッションは、画面で人に聞く（ここでは起こさない。#225）
+    hub.crash_start();
     // 会話での承認の「入」が、記録と合わずに「切」に戻したとき
     let chat_warn = hub.chat_warn.lock().clone();
     if !chat_warn.is_empty() {
@@ -277,6 +281,11 @@ fn main() {
     app.run(move |handle, event| {
         if let tauri::RunEvent::ExitRequested { .. } = event {
             hub_for_exit.shutdown();
+        }
+        // Windows の終了・再起動・サインアウト（WM_ENDSESSION）では、tao は ExitRequested を出さず、Exit だけを出して終わる。
+        // ここでも片付ける（ふつうに閉じたときは、ExitRequested で済んでいるので何もしない）
+        if let tauri::RunEvent::Exit = event {
+            hub_for_exit.shutdown_as(true);
         }
         if let tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } = &event {
             if label == "main" {
