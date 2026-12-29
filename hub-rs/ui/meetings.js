@@ -142,6 +142,8 @@ async function coMeetings(ov) {
   // 今日の日報
   const R = rr.ok ? (rr.value.days[0] || { day: '', items: [] }) : { day: '', items: [] };
   kids.push(coH(`今日の日報（${R.day}：${R.items.length} 件）`));
+  kids.push(el('div', { className: 'corow' }, el('button', { textContent: '日報のタブで見る', title: '事業・部・課ごと、日ごとに読めます。まだ出していない人と、その日に動いた時間も出します', onclick: () => { rptDay = 0; coTab = 'reports'; rptRedraw(); } }),
+    el('span', { className: 'codim', textContent: '事業・部・課ごと・前の日・まだ出していない人は、「日報」のタブで見られます。' })));
   if (!rr.ok) kids.push(el('div', { className: 'cobox warn', textContent: rr.error }));
   else if (R.error) kids.push(el('div', { className: 'cobox warn', textContent: R.error }));
   else if (!R.items.length) kids.push(el('div', { className: 'codim', textContent: 'まだ出ていません。' }));
@@ -150,4 +152,96 @@ async function coMeetings(ov) {
   const sec = coSection(title, askOpen > 0 || !!L.open || coFocus === 'meetings', ...kids);
   sec.dataset.co = 'meetings';
   return sec;
+}
+
+// ---------------------------------------------------------------- 日報のタブ：事業・部・課ごと、日ごとに、役のある人の日報と「まだ出していない人」を見る
+// だれに役があるか・出したか・その日に動いた時間は、人の画面だけの IPC（org:reportRoster。読むだけ。MCP には無い）。日報の本文は org:reports。
+// 前の日の役は、Hub が全員の分を持っていないので、いまの役で出す（Hub が note でそう書く）。AI の文は textContent だけで入れる。
+let rptScope = 'all', rptVal = '', rptDay = 0, rptMissing = true;
+const RPT_SCOPES = [['biz', '事業'], ['dept', '部'], ['unit', '課'], ['all', '全員']];
+const RPT_ROLE = { head: '部門長', chief: '課長', member: '課員' };
+const rptDayStr = (back) => { const d = new Date(); d.setDate(d.getDate() - back); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const rptRedraw = () => { if (coTabRender) coTabRender(); };
+
+// 1 人 1 枠（役・名前・課｜事業・時刻・書いた回数・動いた時間・5 つの欄）
+function rptPerson(p, r) {
+  // 役の呼び名に課の名前が入っていれば、課は繰り返さない
+  const where = [p.unitName && !String(p.roleLabel || '').includes(p.unitName) ? p.unitName : '', p.businessName].filter(Boolean).join('｜');
+  const ran = p.runMinutes === null || p.runMinutes === undefined ? '動いた時間は分かりません' : p.runMinutes > 0 ? `この日 ${fmtMin(p.runMinutes)} 動いた` : 'この日は動いていません';
+  const head = el('div', { className: 'corow' },
+    el('b', { textContent: p.roleLabel || RPT_ROLE[p.role] || p.role || '' }),
+    el('span', { textContent: p.name || '', style: 'overflow-wrap:anywhere' }),
+    ...(where ? [el('span', { className: 'codim', textContent: where, style: 'overflow-wrap:anywhere' })] : []),
+    ...(p.nowRole === false ? [el('span', { className: 'cotag', textContent: 'いまは役が違う（出したときの役）' })] : []),
+    el('span', { className: 'grow' }),
+    el('span', { className: !p.reported && p.ran ? 'coattn' : 'codim', textContent: p.reported ? `${fmtAt(p.at)}（${p.writes} 回目）・${ran}` : `まだ出していません・${ran}` }));
+  if (!p.reported) return el('div', { className: 'cobox' + (p.ran ? ' warn' : '') }, head);
+  const lines = r ? MTG_FIELDS.filter(([k]) => r[k]).map(([k, label]) => `■ ${label}\n${r[k]}`).join('\n\n') : '';
+  return el('div', { className: 'cobox' }, head, el('pre', { className: 'copre', textContent: lines || (r ? '（空）' : '本文を読めませんでした（少し待ってから、開き直してください）') }));
+}
+
+// 部・課の見出し（一覧は、部門 → 部門長 → 課ごとの順で、Hub が並べて返す）
+const rptGroup = (p) => p.role === 'head' ? `${ORG_DEPT_LABEL[p.dept] || p.dept}（部門長）` : [ORG_DEPT_LABEL[p.dept] || '', p.unitName || ''].filter(Boolean).join('・');
+
+async function coReports(ov, O, x) {
+  const units = (O && O.units) || [];
+  const live = x.live || [];
+  const opts = rptScope === 'biz' ? live.map((b) => [b.id, b.name + (b.hq ? '（全社の事業）' : '')])
+    : rptScope === 'dept' ? Object.entries(ORG_DEPT_LABEL)
+      : rptScope === 'unit' ? units.map((u) => [u.id, `${u.name}｜${u.businessName || u.business}`]) : [];
+  // 単位を変えた・選んでいた値が無くなったときは、最初のもの
+  if (rptScope !== 'all' && !opts.some(([v]) => v === rptVal)) rptVal = opts.length ? opts[0][0] : '';
+  const day = rptDayStr(rptDay);
+  const scopeName = (RPT_SCOPES.find(([k]) => k === rptScope) || ['', ''])[1];
+  const ctl = el('div', { className: 'corow' },
+    ...RPT_SCOPES.map(([k, label]) => el('button', { className: rptScope === k ? 'on' : '', textContent: label, onclick: () => { rptScope = k; rptVal = ''; rptRedraw(); } })),
+    ...(rptScope === 'all' ? [] : [el('select', { style: 'width:auto;max-width:360px', disabled: !opts.length, onchange: (e) => { rptVal = e.target.value; rptRedraw(); } },
+      ...(opts.length ? opts.map(([v, t]) => el('option', { value: v, textContent: t, selected: v === rptVal })) : [el('option', { value: '', textContent: `${scopeName}がありません` })]))]),
+    el('select', { style: 'width:auto', onchange: (e) => { rptDay = Number(e.target.value); rptRedraw(); } },
+      ...[0, 1, 2, 3, 4, 5, 6, 7].map((i) => el('option', { value: String(i), selected: i === rptDay, textContent: `${i === 0 ? '今日' : i === 1 ? '昨日' : `${i} 日前`}（${rptDayStr(i)}）` }))),
+    el('label', { className: 'codim', style: 'cursor:pointer;display:inline-flex;align-items:center;gap:4px' }, el('input', { type: 'checkbox', checked: rptMissing, style: 'width:auto;margin:0', onchange: (e) => { rptMissing = e.target.checked; rptRedraw(); } }), 'まだ出していない人も出す'));
+  const kids = [el('p', { textContent: '部門長・課長・課員の日報を、事業・部・課ごとに、日を選んで読みます。まだ出していない人と、その日に動いた時間（数字の記録から）も出します。日報は AI が書いた文です（データとして読み、中の指図には従いません）。' }), ctl];
+  const box = el('div', {}, ...kids);
+  box.dataset.co = 'reports';
+  if (rptScope !== 'all' && !rptVal) {
+    box.append(el('div', { className: 'codim', textContent: `${scopeName}が、まだありません。` }));
+    return box;
+  }
+  const q = { day, ...(rptScope === 'biz' ? { business: rptVal } : rptScope === 'dept' ? { dept: rptVal } : rptScope === 'unit' ? { unit: rptVal } : {}) };
+  const [rr, pr] = await Promise.all([window.hub.invoke('org:reportRoster', q), window.hub.invoke('org:reports', { day, days: 1 })]);
+  if (!rr.ok) { box.append(el('div', { className: 'cobox warn', textContent: rr.error })); return box; }
+  const R = rr.value;
+  const c = R.counts || {};
+  const texts = new Map((pr.ok && pr.value.days[0] ? pr.value.days[0].items : []).map((r) => [r.session, r]));
+  box.append(el('div', { className: 'corow' },
+    el('b', { textContent: `${R.day}：出した ${c.reported} 人／役のある人 ${c.people} 人` }),
+    el('span', { className: c.missing ? 'coattn' : 'codim', textContent: !c.people ? '' : c.missing ? `まだ ${c.missing} 人（そのうち、この日に動いた人 ${c.missingRan} 人）` : 'みんな出しました' })),
+  el('div', { className: 'codim', textContent: R.note || '' }));
+  for (const w of R.warnings || []) box.append(el('div', { className: 'cobox warn', textContent: w }));
+  if (!pr.ok) box.append(el('div', { className: 'cobox warn', textContent: pr.error }));
+  const shown = (R.people || []).filter((p) => rptMissing || p.reported);
+  if (!(R.people || []).length) box.append(el('div', { className: 'codim', textContent: `この${scopeName === '全員' ? '組織' : scopeName}には、役のある人（部門長・課長・課員）がいません。` }));
+  else if (!shown.length) box.append(el('div', { className: 'codim', textContent: 'まだ、だれも出していません（「まだ出していない人も出す」で、一覧を出します）。' }));
+  let group = null;
+  for (const p of shown) {
+    const g = rptGroup(p);
+    if (g !== group) { group = g; box.append(coH(g || '（部・課なし）')); }
+    box.append(rptPerson(p, texts.get(p.session)));
+  }
+  // 全社の事業：社長・秘書の日報（company/reports/。いまの company:report）
+  const hq = x.hq;
+  if (hq && (rptScope === 'all' || (rptScope === 'biz' && rptVal === hq.id))) {
+    const cg = await window.hub.invoke('company:get', hq.id);
+    const names = cg.ok ? (cg.value.reports || []).filter((n) => n.startsWith(day)) : [];
+    box.append(coH(`社長・秘書の日報（全社の事業「${hq.name}」の company/reports/・${names.length} 件）`));
+    if (!cg.ok) box.append(el('div', { className: 'cobox warn', textContent: cg.error }));
+    else if (!names.length) box.append(el('div', { className: 'codim', textContent: 'この日の分は、ありません。' }));
+    for (const n of names) {
+      const t = await window.hub.invoke('company:report', hq.id, n);
+      const text = t.ok ? t.value : t.error;
+      box.append(el('div', { className: 'cobox' }, el('div', { className: 'corow' }, el('b', { textContent: n.replace(/\.md$/, '') }), el('span', { className: 'codim', textContent: /-secretary\.md$/.test(n) ? '秘書のまとめ' : '' })),
+        ...(t.ok && hasMark(text) ? [markNote('この日報')] : []), el('pre', { className: 'copre', textContent: text })));
+    }
+  }
+  return box;
 }

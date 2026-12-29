@@ -375,7 +375,7 @@ Hub が 1 分ごとに見回り、印を付ける。止まっているものを�
 ## 7. 画面
 
 ### 7.1 「🏛 経営」
-上に組織図、下にタブ（組織／台帳／経営会議／事業／設定）。
+上に組織図、下にタブ（組織／台帳／経営会議／日報／事業／設定）。
 
 ```
 [持ち主] ── 社長 ●（秘書 ●）                         ⚠ 持ち主が決めること 2
@@ -388,6 +388,7 @@ Hub が 1 分ごとに見回り、印を付ける。止まっているものを�
 
 - 各人：状態（動作中・休止・停止・確認待ち）・いまの指示・モデル。押すと、端末を開く・⚙・役を外す。
 - 持ち主の操作：部門長を付ける（いまのセッションから選ぶ／新しく作る）・課を作る（部門・担当の事業・名前・範囲・工程・課の既定のモデルと effort）・課長を付ける・初めての起動・役を外す・前の版の社長の扱い。
+- 「日報」タブ：見る単位（事業・部・課・全員）と日（今日〜7 日前）を選び、役のある人（部門長・課長・課員）を 1 人 1 枠で出す（役・課・事業・時刻・書いた回数・5 つの欄・その日に動いた時間）。「まだ出していない人」は、出す・出さないを選べる（出していないのに動いた人は ⚠ の色）。部で見ると部門長も入る。全社の事業（と全員）では、社長・秘書の `company/reports/` の日報も出す。経営会議のタブの「今日の日報」から飛べる。だれに役があるか・出したか・動いた時間は、人の画面だけの IPC `org:reportRoster`（読むだけ。MCP には足さない）。**前の日の役は、いまの役で出す**：Hub は、前の日に役があった人の全員の分を持っていない（数字の記録にあるのは、動いた人の分の付け先の写しだけ）。画面にそう書き、その日に日報を出した人は、出したときの役でも一覧に入れる。
 - 「事業」タブは、事業ごとの一覧（目標・停止・日報への入口）。事業の日報は、その事業の課の日報（Hub）を並べる。V10.1（#78）で、承認待ち・計画の承認待ち・記録の無い [x] の行は、上の決裁箱だけに出し（二重に出さない）、事業の設定（前の「🗂 事業の管理」：名前・作業フォルダ・色・メモ・登録フォルダ・CLAUDE.md）を、このタブに移した。
 - **決裁箱**（V10.1・#78）：組織図の上に、持ち主が決めること（承認待ち・計画の承認待ち・組織の変更案・CLAUDE.md の変更案・会議の「持ち主が決めること」）を種類ごとにまとめる（件数つき・0 件はたたむ）。中身とボタンは、それぞれの画面と同じ部品・同じ IPC。CLAUDE.md の変更案は、差分（大きすぎて出せないときは、案の全文）を出しているあいだだけ反映を押せる。「🏛 経営」のボタンに、合計と種類ごとの数（経営の画面を開くと、決裁箱と同じ数に取り直す）。
 - 「設定」タブ：AI の枠（#62）・選べるモデルと effort・課員の上限・止まりの時間・セキュリティを必ず通すか。全社の事業の枠が 6（社長・秘書・部門長 4）より小さければ ⚠。
@@ -444,7 +445,7 @@ Hub が 1 分ごとに見回り、印を付ける。止まっているものを�
 > **経営の、人の仕事は、画面だけ**：目標（`GOALS.md`）の保存・確認・承認・却下・承認として記録・緊急停止（事業・全体）・仕組みの導入・全体・戦略の指定（`settings.hqBusiness`）・部門の割り当て（`session:dept`）・社長と秘書の起動（`company:startLead`・`company:startSecretary`）・課（部門の下の組織）を作る・変える・消す・セッションを課に入れる／外す（`company:unitUpsert`・`company:unitDelete`・`session:unit`）・AI の枠（`company:setLimits`。事業ごと・全体の、AI が動かせる Claude Code の数と、全体・戦略部門・秘書が依頼を送れる事業）は、IPC（`company:*`・`session:dept`・`session:unit`）だけ。MCP は読むだけ（`company_overview`・`company_get`。課は `company_get` の `units`・`directory` の `unit`。枠は `company_overview` の `agentLimits`・`company_get` の `agentLimit`。`settings_set` では変えられない。単体試験が検査する）。枠に達したら、AI からの起動・再開（`session_create`・`session_resume`・`profile_run`・`setup_agent_start`・連絡で起こすこと）を Hub が理由をつけて断る（人の操作は止めない）。社長・全体・戦略部門・秘書は、AI からは付けない・起動しない・起こさない・戻さない（`HUMAN_DEPTS`）。
 
 **16（後）**
-> **経営の、人の仕事は、画面だけ**：目標（`GOALS.md`）の保存・確認・承認・却下・承認として記録・緊急停止（事業・全体）・仕組みの導入・全社の事業の指定（`settings.hqBusiness`）・部門の割り当て（`session:dept`）・社長と秘書の起動（`company:startLead`・`company:startSecretary`）・部門長と課長を付ける・外す・初めて起動する（`org:setHead`・`org:setChief`・`org:startRole`）・課を作る・変える・消す（部門・担当の事業・通す工程・課の既定のモデルと effort を含む）・セッションを課に入れる／外す（`company:unitUpsert`・`company:unitDelete`・`session:unit`）・AI の枠（`company:setLimits`）・AI が選べるモデルと effort の一覧・課員の数の上限・止まりの時間（`org:setAgentLaunch`・`org:setStall`）・会議の「持ち主が決めること」の印（`org:meetingMark`）は、IPC（`company:*`・`org:*`・`session:dept`・`session:unit`）だけ。MCP は読むだけ（`company_overview`・`company_get`・`org_chart`・`order_list`・`org_reports`・`org_metrics`・`meeting_list`。`settings_set` では変えられない。単体試験が検査する）。例外は 2 つだけ：① 課長が自分の課の課員を作るとき（MCP の `session_create` の `unit`）は、Hub がその課と課の部門を付ける（AI は課・部門を選べない。ほかの役は付けられない）。② 台帳・日報・会議の記録（不変条件 18）。枠に達したら、AI からの起動・再開（`session_create`・`session_resume`・`profile_run`・`setup_agent_start`・連絡で起こすこと）を Hub が理由をつけて断る（人の操作は止めない）。社長・秘書・前の版の事業の社長（`lead`）は、AI からは付けない・起動しない・起こさない・戻さない（`HUMAN_DEPTS`）。部門長・課長は、AI からは付けない・初めての起動をしない・止めない・片付けない・片付けから戻さない。休止・停止した部門長・課長を起こす・再開するのは、直属の上（社長 → 部門長、部門長 → 課長）だけ（枠の中）。課員を止める・片付ける・再開するのは、AI からは、その課長（止める・片付けるは本人も）だけ。片付けた課員は、AI からは戻さない。
+> **経営の、人の仕事は、画面だけ**：目標（`GOALS.md`）の保存・確認・承認・却下・承認として記録・緊急停止（事業・全体）・仕組みの導入・全社の事業の指定（`settings.hqBusiness`）・部門の割り当て（`session:dept`）・社長と秘書の起動（`company:startLead`・`company:startSecretary`）・部門長と課長を付ける・外す・初めて起動する（`org:setHead`・`org:setChief`・`org:startRole`）・課を作る・変える・消す（部門・担当の事業・通す工程・課の既定のモデルと effort を含む）・セッションを課に入れる／外す（`company:unitUpsert`・`company:unitDelete`・`session:unit`）・AI の枠（`company:setLimits`）・AI が選べるモデルと effort の一覧・課員の数の上限・止まりの時間（`org:setAgentLaunch`・`org:setStall`）・会議の「持ち主が決めること」の印（`org:meetingMark`）は、IPC（`company:*`・`org:*`・`session:dept`・`session:unit`）だけ。日報の一覧（`org:reportRoster`。役のある人・出したか・動いた時間。読むだけ）も、人の画面の IPC だけ（MCP には足さない）。MCP は読むだけ（`company_overview`・`company_get`・`org_chart`・`order_list`・`org_reports`・`org_metrics`・`meeting_list`。`settings_set` では変えられない。単体試験が検査する）。例外は 2 つだけ：① 課長が自分の課の課員を作るとき（MCP の `session_create` の `unit`）は、Hub がその課と課の部門を付ける（AI は課・部門を選べない。ほかの役は付けられない）。② 台帳・日報・会議の記録（不変条件 18）。枠に達したら、AI からの起動・再開（`session_create`・`session_resume`・`profile_run`・`setup_agent_start`・連絡で起こすこと）を Hub が理由をつけて断る（人の操作は止めない）。社長・秘書・前の版の事業の社長（`lead`）は、AI からは付けない・起動しない・起こさない・戻さない（`HUMAN_DEPTS`）。部門長・課長は、AI からは付けない・初めての起動をしない・止めない・片付けない・片付けから戻さない。休止・停止した部門長・課長を起こす・再開するのは、直属の上（社長 → 部門長、部門長 → 課長）だけ（枠の中）。課員を止める・片付ける・再開するのは、AI からは、その課長（止める・片付けるは本人も）だけ。片付けた課員は、AI からは戻さない。
 
 **17（足す文）**
 > 経営の見出し（【送信元の部門：…】・【指示：…】・【報告：…】・【連絡：台帳 …】）は、確かめた送り主にだけ付ける。【指示：…】は、Hub が組織の関係（直属の上・確かめた工程の引き継ぎ）を確かめ、台帳に記録したときだけ付ける。預かった【指示】は、渡す直前に台帳と関係を見直す。台帳・日報・会議の記録を書く入口（`session_send`・`session_create` の `order`・`order_update`・`daily_report`・`meeting_record`）と、課員を作る `session_create` の `unit` は、確かめた呼び出し元からだけ受ける（名乗り・未確認は断る）。
