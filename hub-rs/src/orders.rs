@@ -1444,27 +1444,33 @@ impl Hub {
             Vec::new()
         };
         drop(d);
-        let mut read: Vec<(u64, String)> = Vec::new();
+        let mut read: Vec<(usize, u64, String)> = Vec::new();
         for (i, o, related) in tasks {
             let v = self.task_view(&o, related);
             // 読んだ記録（ルール 1）は、ref の番号の指示を、受けた人が呼び、本文を受け取ったときだけ付く（木の中のほかの指示には付けない）
             if !screen && o.id == n && related && me == Some(o.to.as_str()) && v.get("text").is_some() {
-                read.push((o.id, o.task_sha.clone()));
+                read.push((i, o.id, o.task_sha.clone()));
             }
             orders[i]["task"] = v;
         }
         if !read.is_empty() {
+            let now = now_ms();
+            let mut done: Vec<usize> = Vec::new();
             {
                 let mut d = self.store.data.lock();
-                let now = now_ms();
-                for (id, sha) in &read {
+                for (i, id, sha) in &read {
+                    // 読んでいるあいだに指示書が作り直された（指紋が変わった）ときは、付けない
                     if let Some(x) = d.orders.iter_mut().find(|x| x.id == *id && x.task_sha == *sha) {
                         x.task_read_at = now;
                         x.task_read_sha = sha.clone();
+                        done.push(*i);
                     }
                 }
             }
             self.store.save();
+            for i in done {
+                orders[i]["task"]["readAt"] = json!(now);
+            }
         }
         json!({
             "orders": orders,
@@ -3449,9 +3455,10 @@ mod tests {
         assert!(task_in(&sv, c)["text"].as_str().unwrap().contains(&format!("# {c}_TASK.md")) && task_in(&sv, r)["text"].is_string(), "{sv}");
         assert_eq!(order(&hub, c).task_read_at, 0);
         // 受けた人が ref の番号で読むと、いまの指紋で記録する
-        assert!(view(Some(&t.chief), c, c)["text"].is_string());
+        let v = view(Some(&t.chief), c, c);
         let co = order(&hub, c);
-        assert!(co.task_read_at > 0 && co.task_read_sha == co.task_sha);
+        assert!(v["text"].is_string() && co.task_read_at > 0 && co.task_read_sha == co.task_sha);
+        assert_eq!(v["readAt"], json!(co.task_read_at), "返事にも、記録した時刻");
         let _ = std::fs::remove_dir_all(&d);
     }
 
