@@ -857,7 +857,7 @@ impl Hub {
     }
 
     /// 「▶ 経営会議」のあと：受け渡しの印を外し、預かっている連絡があれば渡す（渡しているあいだに預かった分を、置き去りにしない）
-    fn after_start_prompt(self: &Arc<Self>, id: &str) {
+    pub(crate) fn after_start_prompt(self: &Arc<Self>, id: &str) {
         self.delivering.lock().remove(id);
         let more = self.session(id).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
         if more && self.ptys.is_running(id) {

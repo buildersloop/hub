@@ -89,6 +89,13 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.set_org_rules(&opt_s(a, 0))?;
             ui_settings(hub, info)
         }
+        // 組織のルールのファイル（事業の作業フォルダ）：置く・外す・そのまま起こす・動いているセッションに知らせる は、人（画面）だけ（orgfile.rs。不変条件 23）
+        "settings:orgFiles" => hub.org_files(),
+        "settings:orgFilePlace" => hub.org_file_place(&s(a, 0)?, By::Human)?,
+        "settings:orgFileRemove" => hub.org_file_remove(&s(a, 0)?, By::Human)?,
+        "settings:orgFileShow" => hub.org_file_show(&s(a, 0)?)?,
+        "settings:orgFileAllow" => hub.org_file_allow(&s(a, 0)?, &s(a, 1)?, By::Human)?,
+        "settings:orgRulesNotify" => hub.org_rules_notify(By::Human)?,
         "session:create" => {
             let o = obj(a, 0);
             let args = CreateArgs {
