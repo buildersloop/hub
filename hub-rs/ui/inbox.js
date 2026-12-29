@@ -38,8 +38,12 @@ const AP_SHELVES = [
 ];
 const AP_HEAD = 80;  // 要約の下に、いつも出す本文の頭の長さ
 const apOpen = {};   // 棚（s:事業か全体:棚）と本文（b:番号）ごとに、人が開いた・たたんだ
-// ⚠ 見ておくもの：承認の記録の無い [x] で、まだ「見た」を押していないもの（棚・節に関わらず数える。「あなたが決めるもの」の数には混ぜない）
-const apWarn = (x) => !!x.checked && !x.approvedInHub && !x.looked;
+// 節と印が合わない行：承認待ちの節の外（実行待ち・実行済みなど）にある [ ]
+const apOdd = (x) => !x.checked && x.section !== 'pending';
+// 承認の記録の無い行：記録の無い [x] と、節と印が合わない [ ]（Hub の inbox.rs の unrecorded と同じ）
+const apUnrec = (x) => (x.checked ? !x.approvedInHub : apOdd(x));
+// ⚠ 見ておくもの：承認の記録の無い行で、まだ「見た」を押していないもの（棚・節に関わらず数える。「あなたが決めるもの」の数には混ぜない）
+const apWarn = (x) => apUnrec(x) && !x.looked;
 // 事業の一覧の「承認待ち」の欄
 const apCell = (b) => [b.pendingItems.length || '', b.unverifiedItems.filter(apWarn).length].map((n, i) => (i && n ? `⚠${n}` : n || '')).filter((v) => v !== '').join(' ');
 // 上の「🏛 経営」のボタンの文字：決めるものの数を先に、⚠ の数を別に出す
@@ -88,7 +92,7 @@ function apText(x, bname, showBiz) {
 }
 // 確かめの画面に出す文（要約ではなく、本文を出す）
 const apAsk = (x) => `${x.no ? x.no + '　' : ''}${x.text}${(x.named || []).length ? `\n\n⚑ 名指し：${x.named.join('・')}${x.to ? `\nどこへ：${x.to}` : ''}` : ''}`;
-// 棚ごとの節。list：{ b: 事業, x: 行, unv: 記録の無い [x] }。done：記録のある実行済みの数
+// 棚ごとの節。list：{ b: 事業, x: 行, unv: 承認の記録の無い行 }。done：記録のある実行済みの数
 // 見出しの件数：押すだけ・決める は、あなたが決めるものだけ。⚠（見ておくもの）は、別の数で出す
 function apShelves(list, done, showBiz) {
   const row = (r) => (r.unv ? unverifiedRow : approvalRow)(r.b.id, r.b.name, r.x, showBiz);
@@ -106,7 +110,7 @@ function apShelves(list, done, showBiz) {
     const d = el('details', { className: 'apshelf', open: key in apOpen ? apOpen[key] : !past }, sum,
       el('div', { className: 'codim aphelp', textContent: help }),
       ...rows.filter((r) => !r.unv || r.x.looked).map(row),
-      ...(warn ? [el('div', { className: 'apwarnhead', textContent: `⚠ 見ておくもの ${warn} 件：承認の記録の無い [x]` }), el('div', { className: 'codim aphelp', textContent: UNV_WHY })] : []),
+      ...(warn ? [el('div', { className: 'apwarnhead', textContent: `⚠ 見ておくもの ${warn} 件：承認の記録の無い行` }), ...[[UNV_WHY, (r) => !apOdd(r.x)], [ODD_WHY, (r) => apOdd(r.x)]].filter(([, f]) => rows.some((r) => r.unv && !r.x.looked && f(r))).map(([t]) => el('div', { className: 'codim aphelp', textContent: t }))] : []),
       ...rows.filter((r) => r.unv && !r.x.looked).map(row),
       ...(extra ? [el('div', { className: 'codim aphelp', textContent: `承認の記録がある実行済みは ${extra} 件です（中身は、事業の画面にあります）。` })] : []));
     d.dataset.shelf = k;
@@ -158,7 +162,7 @@ async function coInbox(ov) {
     typeof orgPropInbox === 'function' ? orgPropInbox() : { count: 0, nodes: [] },
   ]);
   const secs = {};
-  // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）を、棚ごとに。画面の承認の記録が無い [x] も、棚に入れる（⚠ の数は、決めるものの数と分ける）
+  // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）を、棚ごとに。画面の承認の記録が無い行も、棚に入れる（⚠ の数は、決めるものの数と分ける）
   const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => ({ b, x })));
   const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => ({ b, x, unv: true })));
   const bad = live.filter((b) => b.error);

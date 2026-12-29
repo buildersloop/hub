@@ -42,6 +42,8 @@ use crate::ipc::UiInfo;
 /// 版の名前（データの置き場・MCP のポート・ウィンドウの題名に使う）
 const HUB_VERSION: &str = "V10";
 const VER_N: u32 = 10;
+// 端末の部品（xterm）の無い exe を作らない：build.rs が写したものが、この作業場所に無ければ、組み立てがここで止まる
+const _: &[u8] = include_bytes!("../ui/vendor/xterm.js");
 
 pub static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -210,11 +212,8 @@ fn main() {
         });
     }
     // エージェントが操作する入口（MCP）。起動できなくても、画面は動かす（理由は、操作ログに出す）
-    let (port, token) = {
-        let d = store.data.lock();
-        (d.settings.mcp_port, d.settings.token.clone())
-    };
-    match mcp::start(hub.clone(), port, token) {
+    let port = store.data.lock().settings.mcp_port;
+    match mcp::start(hub.clone(), port) {
         Ok(()) => println!("[hub] MCP: http://127.0.0.1:{port}/mcp"),
         Err(e) => {
             eprintln!("[hub] MCP を起動できません：{e}");

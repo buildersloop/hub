@@ -6,7 +6,7 @@
 Please **do not open a public issue**. Use GitHub's private vulnerability reporting: the "Security" tab → "Report a vulnerability".
 
 知らせてほしいこと（Please include）：
-- 何が起きるか・どの版か（Hub の版：V10.1 など、Windows の版）
+- 何が起きるか・どの版か（Hub の版：V10.2 など、Windows の版）
 - 再現の手順
 - 想定される影響（例：エージェントが承認を代行できる、MCP に外から届く、秘密の値が読める）
 

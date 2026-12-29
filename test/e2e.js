@@ -19,6 +19,7 @@ const txt = (r) => (r.content || []).filter((c) => c.type === 'text').map((c) =>
 
 // 試験用のウェブページ
 const page = http.createServer((req, res) => {
+  if (req.url.startsWith('/nocontent')) { res.writeHead(204); return res.end(); }   // 中身の無い答え：移動は始まるが、ページは移らない
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   if (req.url.startsWith('/popguard-open')) {   // ポップアップの中から、さらに窓を開く（窓にせず、タブか元のタブで開くこと）
     return res.end('<!doctype html><title>子2</title><body><script>setTimeout(() => window.open("/next?from=popup"), 300);</script>子2</body>');
@@ -27,6 +28,16 @@ const page = http.createServer((req, res) => {
     return res.end('<!doctype html><title>子</title><body><script>const say = (m) => window.opener.postMessage(m, "*");' +
       'Notification.requestPermission().then((p) => { say("PERM:" + p); try { location.href = "file:///C:/Windows/win.ini"; } catch (e) {}' +
       ' setTimeout(() => { say("PROTO:" + location.protocol); }, 800); });</script>子</body>');
+  }
+  if (req.url.startsWith('/title-child')) {   // ポップアップの窓の題：ページの題は使わない・移り終わらない移動では変わらない
+    return res.end('<!doctype html><title>ログイン － accounts.google.com</title><body><script>setTimeout(() => { location.href = "http://other.localhost:18123/nocontent"; }, 600);</script>子</body>');
+  }
+  if (req.url.startsWith('/title-blob')) {   // 自分の作った中身（blob:）へ移ろうとする子：移れず、題もそのサイトのまま
+    return res.end('<!doctype html><title>x</title><body><script>const say = (m) => window.opener.postMessage(m, "*"); setTimeout(() => { location.href = URL.createObjectURL(new Blob(["<title>accounts.google.com</title><script>window.opener.postMessage(\\"BLOB-MOVED\\", \\"*\\")<" + "/script>作った中身"], { type: "text/html" })); setTimeout(() => say("BLOB-STAY:" + location.protocol), 900); }, 300);</script>子</body>');
+  }
+  if (req.url.startsWith('/title')) {
+    const long = 'accounts.google.com.' + 'a'.repeat(60) + '.evil.localhost:18123';
+    return res.end(`<!doctype html><title>題</title><body><button onclick="window.open('http://${long}/title-child','t1','width=500,height=600')">長い名前の子</button><button onclick="window.open('','t2','width=500,height=600')">空の子</button><button onclick="window.open('http://login.blob.localhost:18123/title-blob','t3','width=500,height=600')">作った中身の子</button><div id="out"></div><script>window.addEventListener("message", (e) => { document.getElementById("out").textContent += String(e.data) + " "; });</script></body>`);
   }
   if (req.url.startsWith('/popguard')) {
     return res.end('<!doctype html><title>ポップアップの守り</title><body><button id="open" onclick="window.open(\'/popguard-child\',\'g\',\'width=500,height=600\')">子を開く</button>' +
@@ -119,6 +130,29 @@ async function screen() {
     text: async (s) => { await cdp('Input.insertText', { text: s }); await sleep(150); },
     close: () => ws.close(),
   };
+}
+// この試験で起動した Hub の、ログインのポップアップの窓の題（試験では窓を見せないので、Windows に聞く）
+function popupTitles(pid) {
+  const ps = `[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class W {
+  delegate bool P(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+  public static string[] Titles(uint pid) {
+    var r = new List<string>();
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+      if (p == pid && c.ToString() == "BuildersLoopHubPopup") { var t = new StringBuilder(512); GetWindowTextW(h, t, 512); r.Add(t.ToString()); } return true; }, IntPtr.Zero);
+    return r.ToArray();
+  }
+}
+'@
+[W]::Titles(${Number(pid)})`;
+  const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
+  return String(r.stdout || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 }
 
 (async () => {
@@ -327,6 +361,22 @@ async function screen() {
   let popTabs = '';
   for (let i = 0; i < 15 && !popTabs.includes('from=popup'); i++) { await sleep(300); popTabs = txt(await bcall('browser_tabs')); }
   check('ポップアップの中から開く窓は、窓にせず、タブで開く', popTabs.includes('from=popup'), popTabs.slice(0, 200));
+  if (hubMajor >= 9) {   // 窓の題（Rust 版）
+    const tTab = JSON.parse(txt(await bcall('browser_open', { url: 'http://127.0.0.1:18123/title' }))).tab;   // 前に出ているタブで押す（後ろのタブのボタンでは、窓が開かない）
+    await sleep(800);
+    const ts = txt(await bcall('browser_snapshot', { tab: tTab }));
+    for (const b of ['長い名前の子', '空の子', '作った中身の子']) await bcall('browser_click', { ref: Number((ts.match(new RegExp(`\\[(\\d+)\\] button.*${b}`)) || [])[1]), tab: tTab });
+    let titles = [];
+    for (let i = 0; i < 12 && !(titles.length >= 3 && titles.some((t) => /evil/.test(t)) && titles.some((t) => /blob/.test(t))); i++) { await sleep(500); titles = popupTitles(proc.pid); }
+    await sleep(1500);   // 中身の無い答えへの移動が終わるまで待って、もう一度読む
+    titles = popupTitles(proc.pid);
+    check('ポップアップの窓の題：登録した名前が前に出て、ページの題・移り終わらない移動では変わらない', titles.some((t) => /^ログイン － evil\.localhost:18123（….*a\.evil\.localhost）$/.test(t)) && !titles.some((t) => /other\.localhost|accounts\.google\.com$/.test(t)), titles.join(' ／ '));
+    check('ポップアップの窓の題：空のページには、サイトの名前を出さない', titles.includes('ログイン － 空のページ（出どころは分かりません）'), titles.join(' ／ '));
+    check('ポップアップの窓の題：作った中身（blob:）へ移ろうとしても、そのサイトの名前のまま（空のページと出さない）', titles.includes('ログイン － blob.localhost:18123（login.blob.localhost）') && titles.filter((t) => /空のページ|出どころ/.test(t)).length === 1, titles.join(' ／ '));
+    const moved = txt(await bcall('browser_eval', { code: "document.getElementById('out').textContent", tab: tTab }));
+    check('ポップアップの中から、作った中身（blob:）へは移れない', /BLOB-STAY:http:/.test(moved) && !/BLOB-MOVED/.test(moved), moved);
+    await bcall('browser_close_tab', { tab: tTab });
+  }
   await bcall('browser_navigate', { url: 'http://127.0.0.1:18123/perm' });
   let perm = '';
   for (let i = 0; i < 20 && !(/N:\w/.test(perm) && /G:\w/.test(perm)); i++) { await sleep(300); perm = txt(await bcall('browser_eval', { code: "document.getElementById('n').textContent + ' ' + document.getElementById('g').textContent" })); }
@@ -688,6 +738,34 @@ async function screen() {
   check('（参考）全操作が、ログとして記録される仕組みがある', audited);
 
   await client.close();
+
+  // ---- 共通の合言葉を作り直す（#227）：人の画面の IPC で作り直す（試験用の版の画面の口から、画面と同じ呼び方で）。
+  // 前の値は次の要求から通らず、Hub が起動したセッションのセッションごとの合言葉は、そのまま通る。値は画面・記録に出さない
+  if (rustNow && !ship) {
+    const ui = await screen();
+    if (!ui) check('合言葉の作り直し：画面につながる', false);
+    else {
+      const post = (t) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: `Bearer ${t}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }).then((x) => x.status);
+      const hubToken = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8')).settings.token;
+      const before = hubToken();
+      // いま通る、セッションごとの合言葉を 1 つ選ぶ（Hub が起動したセッションの代わり）
+      let sess = null;
+      for (const f of fs.readdirSync(fakeBin).filter((n) => /^tok-.*\.txt$/.test(n))) {
+        const t = fs.readFileSync(path.join(fakeBin, f), 'utf8').trim();
+        if (t && t !== before && await post(t) === 200) { sess = t; break; }
+      }
+      const shown = await ui.ev("window.hub.invoke('mcp:info').then((r) => JSON.stringify(r))");
+      check('合言葉の作り直し：MCP の窓に渡す情報に、合言葉の値が入っていない', !shown.includes(before) && shown.includes('●●●●●●'), shown.split(before).join('＊＊').slice(0, 200));
+      const r = JSON.parse(await ui.ev("window.hub.invoke('mcp:regenToken').then((r) => JSON.stringify(r))"));
+      const after = hubToken();
+      check('合言葉の作り直し：人の画面から作り直せて、新しい値は返さない', r.ok === true && r.value === true && after !== before && /^[0-9a-f]{48}$/.test(after), JSON.stringify(r));
+      check('合言葉の作り直し：前の値は、次の要求から通らない（401）・新しい値は通る', await post(before) === 401 && await post(after) === 200);
+      check('合言葉の作り直し：Hub が起動したセッションの合言葉は、そのまま通る', !!sess && await post(sess) === 200, sess ? '' : '通るセッションの合言葉が見つからない');
+      const st = await ui.ev("window.hub.invoke('state:get').then((r) => JSON.stringify(r.value.audit || []))");
+      check('合言葉の作り直し：記録に残し、前の値も新しい値も出さない', st.includes('作り直しました') && !st.includes(before) && !st.includes(after));
+    }
+  }
+
   proc.kill();
   page.close();
   console.log(`\n${pass} passed, ${fail} failed   出力：${OUT}`);

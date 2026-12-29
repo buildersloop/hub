@@ -639,7 +639,28 @@ async function openMcp() {
     el('p', { textContent: `このアプリは、127.0.0.1:${info.port} で、MCP サーバーを開いています（この PC からのみ・トークン必須）。次のコマンドを、ターミナルで 1 回実行すると、Claude Code から、セッションの作成・読み取り・送信、ブラウザの操作、画面の撮影ができます。` }),
     el('code', { textContent: info.cmd.replace(/Bearer [0-9a-f]+/, 'Bearer ●●●●●●（コピーすると、本物が入ります）') }),
     el('p', { textContent: '※ 承認・確認だけの入力（y・はい・Enter のみ等）は、MCP から送れません。Claude Code の権限の承認は、人が、この画面で行います。' }),
-    el('div', { className: 'btns' }, el('button', { textContent: 'コマンドをコピー', onclick: async () => { await api('mcp:copyCommand'); toast('コピーしました'); } }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))]);
+    el('div', { className: 'btns' }, el('button', { textContent: '🔑 合言葉を作り直す…', title: '共通の合言葉を新しくする（押す前に確かめます）', onclick: () => openRegenToken(info) }),
+      el('button', { textContent: 'コマンドをコピー', onclick: async () => { await api('mcp:copyCommand'); toast('コピーしました'); } }), el('button', { className: 'on', textContent: '閉じる', onclick: closeModal }))]);
+}
+// 共通の合言葉を作り直す（人だけ。MCP の道具には無い。新しい値は、画面に出さない。#227）
+function regenTokenText(over) {
+  return [
+    '作り直すと、いまの合言葉は、すぐに使えなくなります。新しい合言葉は、画面に出しません（「コマンドをコピー」のときだけ、クリップボードに入ります）。',
+    over ? 'Hub が起動したセッション（Claude Code）は、セッションごとの合言葉で動くので、そのまま使えます。'
+      : 'Hub が起動したセッションも、登録した合言葉（claude mcp add）で Hub の MCP を使っています（「Hub の MCP だけ」で起動したものは、セッションごとの合言葉なので、そのまま使えます）。下の手順で登録し直してから、ほかの動いているセッションを再開してください。',
+    'Hub の外で登録したもの（claude mcp add で入れたもの）は、次の手順で入れ直します：① この画面の「コマンドをコピー」 ② ターミナルで claude mcp remove buildersloop-hub -s user ③ コピーしたコマンドを貼って実行 ④ その Claude Code を起動し直す ⑤ ほかの文をコピーして、クリップボードを上書きする（クリップボードの履歴〔Win+V〕を使っていれば、その行も消す）。',
+    '合言葉が、ほかの人や AI に知られたかもしれないとき（画面の写し・記録に出た・PC をなくした など）に使います。',
+  ];
+}
+function openRegenToken(info) {
+  modal([el('h3', { textContent: '🔑 共通の合言葉を作り直す' }),
+    ...regenTokenText(!!info.override).map((t) => el('p', { textContent: t })),
+    el('div', { className: 'btns' }, el('button', { textContent: 'やめる', onclick: openMcp }),
+      el('button', { className: 'on', textContent: '作り直す', onclick: async () => {
+        try { await api('mcp:regenToken'); toast('作り直しました。Hub の外で登録したものは、入れ直してください'); }
+        catch (e) { toast('作り直せませんでした：' + ((e && e.message) || e)); }
+        openMcp();
+      } }))]);
 }
 
 // ---------------------------------------------------------------- 軽さ（Rust 版）：メモリの使い方と、軽くする設定（人だけが変える）
@@ -1177,14 +1198,16 @@ function approvedRow(bid, bname, x, showBiz) {
       el('button', { textContent: '取り消す', title: 'まだ実行されていない承認を取り消し、承認待ちに戻します', onclick: () => { if (confirm(`次の承認を取り消します。行は、承認待ちに戻ります（社長がもう動き始めていることがあります。急ぐときは、⏸ 停止も使ってください）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:revoke', [bid, x.key], '承認を取り消しました'); } })));
 }
 const UNV_WHY = '[x] になっていますが、使える承認の記録がありません（手で [x] にした・以前からある・承認なしで実行済みにした・同じ承認を 2 回以上使った・使わないまま期限（14 日）が過ぎた・AI が書き換えた、のどれかです）。社長は、記録の無いものを実行しません。';
+const ODD_WHY = '[ ]（承認の印なし）のまま、承認待ちの節の外（実行待ち・実行済みなど）にあります。承認の無いまま実行したか、行の移し間違いのおそれがあります。社長に、番号で聞いてください。';
 function unverifiedRow(bid, bname, x, showBiz) {
+  const odd = apOdd(x), why = odd ? ODD_WHY : UNV_WHY;
   return el('div', { className: 'coitem' + (x.looked ? '' : ' unrec') },
     el('div', { className: 'cotext' }, ...apText(x, bname, showBiz),
-      x.looked ? el('div', { className: 'codim', textContent: `見ました（${fmtAt(x.looked)}）。承認の記録はありません`, title: UNV_WHY })
-        : el('div', { className: 'costop', textContent: '⚠ [x] ですが、あなたの承認の記録がありません', title: UNV_WHY }),
+      x.looked ? el('div', { className: 'codim', textContent: `見ました（${fmtAt(x.looked)}）。${odd ? '節と印が合いません' : '承認の記録はありません'}`, title: why })
+        : el('div', { className: 'costop', textContent: odd ? `⚠ 節と印が合わない（${{ approved: '実行待ち', done: '実行済み' }[x.section] || '承認待ちの外'}の節に、[ ] のまま）` : '⚠ [x] ですが、あなたの承認の記録がありません', title: why }),
       x.invisible ? el('div', { className: 'costop', textContent: `⚠ 見えない文字があります（${INV_MARK} の所）。見た目と中身が違うおそれがあります。` }) : ''),
     el('div', { className: 'coacts' },
-      el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。${x.section === 'done' ? '（実行済みの記録が付くだけで、もう一度実行はされません）' : '社長は、これを実行してよくなります。'}\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } }),
+      odd ? '' : el('button', { textContent: '承認として記録', title: '中身を確かめて、あなたが承認したものとして、Hub に記録します', onclick: () => { if (confirm(`次を、あなたが承認したものとして記録します。${x.section === 'done' ? '（実行済みの記録が付くだけで、もう一度実行はされません）' : '社長は、これを実行してよくなります。'}\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:acknowledge', [bid, x.key], '記録しました'); } }),
       x.looked ? '' : el('button', { textContent: '見た', title: '⚠ の数から外すだけです。承認ではありません', onclick: () => { if (confirm(`次の行を「見た」にします。⚠ の数から外れます。承認ではありません（承認の記録は付かず、社長は、これを実行してよくはなりません）。\n\n${apAsk(x)}\n\nよいですか？`)) coDo('company:looked', [bid, x.key, x.place || ''], '「見た」にしました（承認ではありません）'); } })));
 }
 const runText = (who) => (who ? `${who.name}（${who.status === 'running' ? '動作中' : '停止中'}）` : '');
@@ -1364,7 +1387,7 @@ async function coBizTab(live) {
     ...(b.error ? [el('td', { colSpan: 6, className: 'cowarn', textContent: '読めません：' + b.error })]
       : !b.installed ? [el('td', { colSpan: 6, className: 'codim', textContent: 'まだ仕組みがありません（company/ なし）' })]
         : [el('td', { textContent: b.counts.doing }), el('td', { textContent: b.counts.todo }), el('td', { className: b.counts.blocked ? 'cowarn' : '', textContent: b.counts.blocked || '' }),
-          el('td', { className: apCell(b) ? 'coattn' : '', textContent: apCell(b), title: b.unverifiedItems.some(apWarn) ? '⚠：[x] になっているのに、画面の承認の記録が無い行（見ておくもの）' : '' }),
+          el('td', { className: apCell(b) ? 'coattn' : '', textContent: apCell(b), title: b.unverifiedItems.some(apWarn) ? '⚠：[x] なのに承認の記録が無い行と、節と印が合わない行（見ておくもの）' : '' }),
           el('td', { textContent: b.latestReport ? b.latestReport.replace(/\.md$/, '') : '—' }),
           el('td', { className: b.stopped || b.globalStop ? 'cowarn' : '', textContent: b.stopped || b.globalStop ? '⏸ 停止中' : '' })]),
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
@@ -1854,9 +1877,9 @@ async function coBiz(id) {
   }
   // 承認
   const pend = c.approvals.filter((x) => x.section === 'pending' && !x.checked);
-  const unv = c.approvals.filter((x) => x.checked && !x.approvedInHub);
+  const unv = c.approvals.filter(apUnrec);
   const ok = c.approvals.filter((x) => x.checked && x.approvedInHub);
-  const warn = unv.filter(apWarn).length;   // 記録の無い [x] のうち、まだ「見た」を押していないもの
+  const warn = unv.filter(apWarn).length;   // 承認の記録の無い行のうち、まだ「見た」を押していないもの
   out.push(coSection(`承認待ち（${pend.length}）${warn ? `　⚠ 見ておくもの ${warn} 件` : ''}`, true,
     ...(pend.length ? [] : [el('div', { className: 'codim', textContent: '承認待ちは、ありません。' })]),
     ...apShelves([...pend.map((x) => ({ b: c, x })), ...unv.map((x) => ({ b: c, x, unv: true }))], c.doneCount, false),
