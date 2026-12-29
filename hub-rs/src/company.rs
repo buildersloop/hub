@@ -491,7 +491,10 @@ pub const HQ_DEPTS: &[&str] = &["hq", "secretary"];
 /// 社長・全体・戦略部門・秘書に、事前に許可する Hub の MCP のツール（読むだけ。ほかのセッションを動かすもの・書き込みは、含めない）。
 /// ほかの事業・人の会話を読むもの（session_read・work_board）は含めない（使うときは、Claude Code の確認を通る）。
 /// V10 ③：日報・数字・経営会議の、読むだけの道具（org_reports・org_metrics・meeting_list）も入れる（書き込みの daily_report・meeting_record は入れない）。
-pub const LEAD_TOOLS: &[&str] = &["company_overview", "company_get", "directory", "whoami", "org_reports", "org_metrics", "meeting_list"];
+/// 台帳を読む order_list（読むだけ。指示書の本文は、Hub が確かめた関係者にだけ返す）も入れる（ルール 1：着手の前に指示書を読む）。
+pub const LEAD_TOOLS: &[&str] = &["company_overview", "company_get", "directory", "whoami", "org_reports", "org_metrics", "meeting_list", ORDER_READ_TOOL];
+/// 部門長・課長・課員に、事前に許可する Hub の MCP のツール（これ 1 つだけ。名前そのもので、* は使わない）：台帳を読む order_list（ルール 1：着手の前に、自分の指示書を読む）
+pub const ORDER_READ_TOOL: &str = "order_list";
 
 pub fn is_human_dept(d: &str) -> bool {
     HUMAN_DEPTS.contains(&d)
@@ -3491,7 +3494,8 @@ pub(crate) mod tests {
         assert!(SETUP_TOOLS.contains(&"company_overview") && SETUP_TOOLS.contains(&"company_get"));
         let mut lt = LEAD_TOOLS.to_vec();
         lt.sort();
-        assert_eq!(lt, vec!["company_get", "company_overview", "directory", "meeting_list", "org_metrics", "org_reports", "whoami"]);
+        assert_eq!(lt, vec!["company_get", "company_overview", "directory", "meeting_list", "order_list", "org_metrics", "org_reports", "whoami"]);
+        assert_eq!(ORDER_READ_TOOL, "order_list");
         let mut ad = AGENT_DEPTS.to_vec();
         ad.sort();
         assert_eq!(ad, vec!["dev", "marketing", "qa", "security"]);

@@ -3550,4 +3550,47 @@ mod tests {
         ok(&start_only(&t.chief, old));
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    /// 事前に許可する道具（役ごと）：社長・秘書は LEAD_TOOLS（order_list を含む）。部門長・課長・課員は order_list の 1 つだけ（名前そのもの）。
+    /// 役の無い人・課なしには渡さない。人が自分で --allowedTools を付けたセッションには足さない
+    #[test]
+    fn allowed_tools_by_role_include_order_list_only() {
+        let (hub, d) = mk_hub("hub-task11-");
+        let t = mk_t(&hub);
+        let sec = mk(&hub, "hq", "秘書さん", "secretary");
+        let plain = mk(&hub, "office", "役なし", "");
+        let dept_only = mk(&hub, "site", "課なし", "dev");
+        let own = hub
+            .create_session(CreateArgs { business_id: "office".into(), name: Some("自分で決めた".into()), dept: Some("dev".into()), args: Some(vec!["--allowedTools".into(), "Read".into()]), start: Some(false), ..Default::default() }, By::Human)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        hub.set_session_unit(&own, &t.u1, By::Human).unwrap();
+        for id in [&sec, &plain, &dept_only, &own] {
+            start(&hub, id);
+        }
+        let allowed = |id: &str| -> Option<Vec<String>> {
+            let args = hub.ptys.mock.lock().as_ref().unwrap().started.iter().rev().find(|(sid, _)| sid == id).unwrap().1.clone();
+            let pos = args.iter().position(|x| x == "--allowedTools")?;
+            Some(args[pos + 1..].iter().take_while(|x| x.starts_with("mcp__")).cloned().collect())
+        };
+        let lead: Vec<String> = crate::company::LEAD_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")).collect();
+        assert!(lead.contains(&"mcp__buildersloop-hub__order_list".to_string()));
+        for id in [&t.pres, &sec] {
+            assert_eq!(allowed(id).as_ref(), Some(&lead), "{id}");
+        }
+        let one = vec!["mcp__buildersloop-hub__order_list".to_string()];
+        for id in [&t.dev_head, &t.qa_head, &t.chief, &t.qa_chief, &t.member] {
+            assert_eq!(allowed(id).as_ref(), Some(&one), "{id}");
+        }
+        for id in [&plain, &dept_only] {
+            assert_eq!(allowed(id), None, "{id}");
+        }
+        assert_eq!(hub.org_role(&hub.session(&own).unwrap()), OrgRole::Member { unit: t.u1.clone(), dept: "dev" });
+        let own_args = hub.ptys.mock.lock().as_ref().unwrap().started.iter().rev().find(|(sid, _)| *sid == own).unwrap().1.clone();
+        assert_eq!(own_args.iter().filter(|x| *x == "--allowedTools").count(), 1, "{own_args:?}");
+        assert!(!own_args.iter().any(|x| x.starts_with("mcp__buildersloop-hub__")), "人が付けた --allowedTools のほかに、Hub の道具を足さない：{own_args:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
