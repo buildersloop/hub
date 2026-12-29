@@ -701,7 +701,8 @@ impl OrgFlow {
     }
 }
 
-/// V10：台帳の 1 件（docs/v10-org.md §5.2）。AI が書ける Hub のデータ（不変条件 18）。指示の本文は残さない（会話の記録に残る）
+/// V10：台帳の 1 件（docs/v10-org.md §5.2）。AI が書ける Hub のデータ（不変条件 18）。指示の本文は hub.json に残さない
+/// （指示書として事業の company/tasks/<番号>_TASK.md と、Hub の控え org/tasks/<番号>.md に書き、台帳には相対のパスと指紋だけを残す。tasks.rs）
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
@@ -767,6 +768,27 @@ pub struct Order {
     /// 段階（state）が、最後に変わった時刻（止まりの印に使う）
     #[serde(default, deserialize_with = "lenient_ms")]
     pub state_at: i64,
+    /// 指示書（tasks.rs）：事業の作業フォルダからの相対のパス（company\tasks\<番号>_TASK.md）と、いまの中身の指紋（sha256）。本文は hub.json に入れない（Hub の控えは org/tasks/<番号>.md）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_sha: String,
+    /// 指示書の頭（「## 結果」の行まで）のバイト数。結果の欄は、台帳から、そのつど作り直す
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub task_head_len: u64,
+    /// 受けた人が order_list で指示書を読んだ時刻と、そのときの指紋（ルール 1。着手は、いまの指紋を読んだ記録があるときだけ）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub task_read_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_read_sha: String,
+    /// 指示書が書き換えられているのを、見回りが最後に見つけた時刻（止まりの印「指示書が変わった」）と、.changed- へ移した数（5 つまで）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub task_changed_at: i64,
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
+    pub task_moved: u32,
+    /// 最後の報告の文（AI の文。2000 字まで。指示書の結果の欄に入れる）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub report_text: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

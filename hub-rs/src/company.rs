@@ -923,6 +923,20 @@ pub(crate) fn check_handle_in_dir(f: &File, expected_dir_key: &str, name: &str) 
     Ok(())
 }
 
+/// check_handle_in_dir より強い形：開いたハンドルの実際の場所が、期待の場所の「直下の、その名前そのもの」か（指示書の口〔tasks.rs〕が使う）
+pub(crate) fn check_handle_is(f: &File, expected_dir_key: &str, name: &str) -> Result<()> {
+    check_handle_in_dir(f, expected_dir_key, name)?;
+    #[cfg(windows)]
+    {
+        let got = Hub::norm(&final_path_of_handle(f)?);
+        let sep = std::path::MAIN_SEPARATOR;
+        if got != format!("{expected_dir_key}{sep}{}", name.to_lowercase()) {
+            bail!("{name} が、思った場所（フォルダの直下）にありません。読み書きしません");
+        }
+    }
+    Ok(())
+}
+
 /// 開いたファイルハンドルに削除の印を付ける（閉じる前に消すため、置き換えや後片付けの隙を作らない）
 #[cfg(windows)]
 fn mark_delete_on_handle(f: &File) -> bool {
@@ -983,6 +997,12 @@ thread_local! {
 /// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダ（のハンドル）を基準に、目的のファイル名へ置き換える
 #[cfg(windows)]
 fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()> {
+    rename_handle_into_dir_opt(tf, dir_handle, name, true)
+}
+
+/// rename_handle_into_dir の本体。replace が false なら、同じ名前がもうあるときは置き換えずに失敗する（指示書の .before-・.changed- への移しで使う）
+#[cfg(windows)]
+fn rename_handle_into_dir_opt(tf: &File, dir_handle: &File, name: &str, replace: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FILE_RENAME_INFO_0};
@@ -1007,8 +1027,8 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
         std::ptr::write(
             info,
             FILE_RENAME_INFO {
-                // 4 バイトの共用体を、まるごと初期化する（先頭の 1 バイト＝ReplaceIfExists が 1）
-                Anonymous: FILE_RENAME_INFO_0 { Flags: 1 },
+                // 4 バイトの共用体を、まるごと初期化する（先頭の 1 バイト＝ReplaceIfExists。置き換えるときは 1、置き換えないときは 0）
+                Anonymous: FILE_RENAME_INFO_0 { Flags: u32::from(replace) },
                 RootDirectory: dir_handle.as_raw_handle() as _,
                 FileNameLength: (wide.len() * 2) as u32,
                 FileName: [0],
@@ -1027,26 +1047,46 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
 
 /// 検証したハンドルのまま削除する（途中のリンク差し替えで外部ファイルを消さない）
 pub(crate) fn remove_verified_file(p: &Path, expected_dir_key: &str, name: &str) -> Result<()> {
+    remove_verified_file_if(p, expected_dir_key, name, None).map(|_| ())
+}
+
+/// remove_verified_file の本体。want（sha_bytes_hex の指紋）があれば、同じ開いたハンドルで中身を読み、指紋が同じときだけ消す
+/// （指示書の「送れなかったときの消し」：Hub が書いたままのものだけを消す。読むと消すのあいだを空けない）。
+/// 消した・無かったら true、指紋が違う（または want_max バイトを超える）ので消さなかったら false
+pub(crate) fn remove_verified_file_if(p: &Path, expected_dir_key: &str, name: &str, want: Option<(&str, u64)>) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
         use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
         let f = match OpenOptions::new()
-            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES | if want.is_some() { GENERIC_READ } else { 0 })
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(p)
         {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(e) => return Err(e.into()),
         };
-        check_plain_handle(p, &f)?;
+        let size = check_plain_handle(p, &f)?;
         check_handle_in_dir(&f, expected_dir_key, name)?;
+        if let Some((sha, max)) = want {
+            // 指示書の口：フォルダの直下の、その名前そのものか
+            check_handle_is(&f, expected_dir_key, name)?;
+            if size > max {
+                return Ok(false);
+            }
+            let mut buf = Vec::new();
+            (&f).take(max + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > max || sha_bytes_hex(&buf) != sha {
+                return Ok(false);
+            }
+        }
         if !mark_delete_on_handle(&f) {
             bail!("{name} を消せませんでした：{}", std::io::Error::last_os_error());
         }
-        Ok(())
+        Ok(true)
     }
     #[cfg(not(windows))]
     {
@@ -1054,10 +1094,16 @@ pub(crate) fn remove_verified_file(p: &Path, expected_dir_key: &str, name: &str)
         match std::fs::symlink_metadata(p) {
             Ok(_) => {
                 check_plain_path(p)?;
+                if let Some((sha, max)) = want {
+                    let b = std::fs::read(p)?;
+                    if b.len() as u64 > max || sha_bytes_hex(&b) != sha {
+                        return Ok(false);
+                    }
+                }
                 std::fs::remove_file(p)?;
-                Ok(())
+                Ok(true)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e.into()),
         }
     }
@@ -1082,6 +1128,8 @@ fn check_plain_path(p: &Path) -> Result<()> {
 /// 確かめたフォルダ（dir。実際の場所が expected_dir_key）の中のファイル（name：1 つの名前）を、一時ファイルを作って置き換える。
 /// リンク・ハードリンク・フォルダの外を指すものには書かない（company/ と、組織のルールのファイル〔orgfile.rs〕が使う）
 pub(crate) fn write_in_dir(dir: &Path, expected_dir_key: &str, name: &str, content: &str) -> Result<()> {
+    // 名前は、区切り・ドライブ・「.」「..」を含まない 1 つの名前だけ（呼ぶ所が増えても、フォルダの外を指させない）
+    check_one_name(name)?;
     let p = dir.join(name);
     let existed = match std::fs::symlink_metadata(&p) {
         Ok(_) => {
@@ -1205,6 +1253,92 @@ pub(crate) fn write_in_dir(dir: &Path, expected_dir_key: &str, name: &str, conte
         }
     }
     Ok(())
+}
+
+/// 指示書の置き場（company/tasks/。台帳の指示ごとに Hub が書く。tasks.rs）
+pub const TASKS_DIR: &str = "tasks";
+
+/// SHA-256 の 16 進。字をそろえずに、そのままのバイトで（指示書の指紋。改行の形が変わっても「変わった」と分かるように）
+pub(crate) fn sha_bytes_hex(data: &[u8]) -> String {
+    sha256_bytes(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn check_one_name(n: &str) -> Result<()> {
+    if n.is_empty() || n == "." || n == ".." || n.contains(['/', '\\', ':']) {
+        bail!("ファイルの名前が不正です：{n}");
+    }
+    Ok(())
+}
+
+/// 確かめたフォルダ（dir。実際の場所が expected_dir_key）の中の 1 つの名前（name）を、同じフォルダの中の、まだ無い名前（to）へ移す（指示書の .before-・.changed-）。
+/// リンク（ジャンクション・シンボリックリンク）でも、たどらずに、その名前だけを移す（中身・リンクの先には触らない）。
+/// 守りは write_in_dir と同じ：リンクをたどらない開き方・open_verified_dir・check_handle_in_dir・移したあとの確かめ。移す先がもうあれば、置き換えずに失敗する
+pub(crate) fn move_in_dir(dir: &Path, expected_dir_key: &str, name: &str, to: &str) -> Result<()> {
+    check_one_name(name)?;
+    check_one_name(to)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        let dir_handle = open_verified_dir(dir, expected_dir_key)?;
+        let f = OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.join(name))?;
+        check_handle_is(&f, expected_dir_key, name)?;
+        rename_handle_into_dir_opt(&f, &dir_handle, to, false)?;
+        check_handle_is(&f, expected_dir_key, to).map_err(|e| anyhow!("{name} を {to} へ移したあとに、場所が変わっていました（{e}）"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_dir_key;
+        if std::fs::symlink_metadata(dir.join(to)).is_ok() {
+            bail!("{to} がもうあります");
+        }
+        std::fs::symlink_metadata(dir.join(name))?;
+        std::fs::rename(dir.join(name), dir.join(to))?;
+        Ok(())
+    }
+}
+
+/// 確かめたフォルダの中のファイル（name）を読む。リンク・ハードリンク・フォルダの外を指すもの・max バイトを超えるものは断る。無ければ None
+pub(crate) fn read_in_dir(dir: &Path, expected_dir_key: &str, name: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    check_one_name(name)?;
+    let p = dir.join(name);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) => {
+            if is_link_meta(&m) {
+                bail!("{name} がリンクです。読みません");
+            }
+            if !m.is_file() {
+                bail!("{name} がファイルではありません");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(windows)]
+    open_verified_dir(dir, expected_dir_key)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let f = match open_no_follow(&mut opts).open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let size = check_plain_handle(&p, &f)?;
+    check_handle_is(&f, expected_dir_key, name)?;
+    if size > max {
+        bail!("{name} が大きすぎます");
+    }
+    let mut buf = Vec::new();
+    f.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        bail!("{name} が大きすぎます");
+    }
+    Ok(Some(buf))
 }
 
 #[derive(Default)]
@@ -1392,6 +1526,40 @@ impl Hub {
             bail!("{name} が大きすぎます（256KB 超のため、画面からは編集・記録できません）");
         }
         Ok(Some(t))
+    }
+
+    /// 指示書の置き場 company/tasks/（tasks.rs）：company_dir と同じ検査（作業フォルダの中・登録フォルダの中・リンクでない）に、tasks/ もリンクでないことを足す。
+    /// company/ が無い事業（経営の仕組みが入っていない）には作らない。create なら、tasks/ が無いときに作る（作ったあと、実際の場所でも確かめる）。
+    /// 返すのは（tasks/ の場所、実際の場所の印〔write_in_dir などの expected_dir_key〕）
+    pub(crate) fn company_tasks_dir(&self, b: &Business, create: bool) -> Result<(PathBuf, String)> {
+        let base = self.company_dir(b)?;
+        match std::fs::symlink_metadata(&base) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("company/ がありません（経営の仕組みが入っていない事業には、指示書を書けません）"),
+            Err(e) => return Err(e.into()),
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let key = format!("{}{sep}{TASKS_DIR}", Self::company_dir_key(b));
+        let dir = base.join(TASKS_DIR);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok((dir, key));
+                }
+                std::fs::create_dir(&dir)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.company_dir(b)?;
+        let st = std::fs::symlink_metadata(&dir)?;
+        if is_link_meta(&st) || !st.is_dir() {
+            bail!("company/tasks/ が、リンク（ジャンクション）かファイルになっています。読み書きしません");
+        }
+        if Hub::key(&dir.to_string_lossy()) != key {
+            bail!("company/tasks/ が、事業の作業フォルダの外を指しています。読み書きしません");
+        }
+        Ok((dir, key))
     }
 
     fn company_write(&self, b: &Business, name: &str, content: &str) -> Result<()> {
