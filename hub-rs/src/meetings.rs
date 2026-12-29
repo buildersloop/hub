@@ -649,6 +649,8 @@ impl Hub {
         };
         let r = read_json_file::<DayReports>(&self.reports_path(&day));
         let mut warnings: Vec<String> = read_problem(&r, &format!("日報（{day}）")).into_iter().collect();
+        // 日報のファイルが壊れている・読めないときは、出したかを「分からない」（null）にする（まだ出していない、と見せない）
+        let reports_known = matches!(r, JsonFile::Ok(_) | JsonFile::Missing);
         let file = if let JsonFile::Ok(v) = r { v } else { DayReports::default() };
         let (run, run_problem) = self.run_ms_on(&day);
         warnings.extend(run_problem);
@@ -689,16 +691,16 @@ impl Hub {
         for p in people.iter_mut() {
             let sid = p["session"].as_str().unwrap_or("").to_string();
             let rep = file.items.iter().find(|x| safe_id(&x.session) == sid);
-            let mins = run.as_ref().map(|m| m.get(&sid).copied().unwrap_or(0) / 60_000);
-            p["reported"] = json!(rep.is_some());
+            let ms = run.as_ref().map(|m| m.get(&sid).copied().unwrap_or(0));
+            p["reported"] = if reports_known { json!(rep.is_some()) } else { Value::Null };
             p["at"] = json!(rep.map(|x| x.at).unwrap_or(0));
             p["writes"] = json!(rep.map(|x| x.writes).unwrap_or(0));
-            // 読めないときは null（動いていない、と見せない）
-            p["runMinutes"] = json!(mins);
-            p["ran"] = json!(mins.map(|m| m > 0));
+            // 数字の記録が読めないときは null（動いていない、と見せない）。動いたかは、1 分に満たなくても数える（分は切り捨て）
+            p["runMinutes"] = json!(ms.map(|m| m / 60_000));
+            p["ran"] = json!(ms.map(|m| m > 0));
             if rep.is_some() {
                 reported += 1;
-            } else if mins.unwrap_or(0) > 0 {
+            } else if ms.unwrap_or(0) > 0 {
                 missing_ran += 1;
             }
         }
@@ -722,7 +724,11 @@ impl Hub {
         };
         Ok(json!({
             "day": day, "today": day == today, "basis": "now", "people": people,
-            "counts": { "people": total, "reported": reported, "missing": total - reported, "missingRan": missing_ran },
+            "counts": if reports_known {
+                json!({ "people": total, "reported": reported, "missing": total - reported, "missingRan": missing_ran })
+            } else {
+                json!({ "people": total, "reported": null, "missing": null, "missingRan": null })
+            },
             "warnings": warnings, "note": note,
         }))
     }
@@ -1457,13 +1463,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 数字の月のファイルに、その日の動いた時間（分）を書く（見回りのまね）
-    fn put_run_minutes(hub: &Arc<Hub>, day: &str, rows: &[(&str, &str, i64)]) {
+    /// 数字の月のファイルに、その日の動いた時間（ミリ秒）を書く（見回りのまね）
+    fn put_run_ms(hub: &Arc<Hub>, day: &str, rows: &[(&str, &str, i64)]) {
         use crate::metrics::{Attr, DayBox, Month, Row};
         let mut m = Month::default();
         let b: &mut DayBox = m.days.entry(day.to_string()).or_default();
-        for (sid, role, mins) in rows {
-            b.rows.push(Row { who: Attr { session: sid.to_string(), role: role.to_string(), ..Default::default() }, run_ms: mins * 60_000, ..Default::default() });
+        for (sid, role, ms) in rows {
+            b.rows.push(Row { who: Attr { session: sid.to_string(), role: role.to_string(), ..Default::default() }, run_ms: *ms, ..Default::default() });
         }
         let p = hub.store.dir().join("org").join("metrics").join(format!("{}.json", &day[..7]));
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1483,8 +1489,9 @@ pub(crate) mod tests {
         let day = local_day(now_ms());
         hub.daily_report(Some(&member), &json!({ "did": "した" })).unwrap();
         hub.daily_report(Some(&member), &json!({ "did": "2 回目" })).unwrap();
-        // 課長は 35 分動いた（2 つの付け先に分かれても、セッションでまとめる）。課員は 0 分
-        put_run_minutes(&hub, &day, &[(chief.as_str(), "chief", 20), (chief.as_str(), "", 15), (pres.as_str(), "president", 50)]);
+        // 課長は 35 分動いた（2 つの付け先に分かれても、セッションでまとめる）。課員は 0 分。部門長は 30 秒（1 分未満でも、動いた）
+        let min = 60_000;
+        put_run_ms(&hub, &day, &[(chief.as_str(), "chief", 20 * min), (chief.as_str(), "", 15 * min), (pres.as_str(), "president", 50 * min), (head.as_str(), "head", 30_000)]);
         let r = roster(&hub, json!({}));
         assert_eq!(r["day"], json!(day));
         assert_eq!(r["basis"], json!("now"));
@@ -1502,8 +1509,9 @@ pub(crate) mod tests {
         let c = person(&r, &chief);
         assert_eq!((c["reported"].clone(), c["runMinutes"].clone(), c["ran"].clone(), c["role"].clone()), (json!(false), json!(35), json!(true), json!("chief")));
         let h = person(&r, &head);
-        assert_eq!((h["role"].clone(), h["unit"].clone(), h["dept"].clone(), h["business"].clone(), h["ran"].clone()), (json!("head"), json!(""), json!("dev"), json!("hqb"), json!(false)));
-        assert_eq!(r["counts"], json!({ "people": 3, "reported": 1, "missing": 2, "missingRan": 1 }));
+        assert_eq!((h["role"].clone(), h["unit"].clone(), h["dept"].clone(), h["business"].clone()), (json!("head"), json!(""), json!("dev"), json!("hqb")));
+        assert_eq!((h["runMinutes"].clone(), h["ran"].clone()), (json!(0), json!(true)), "1 分未満：{h}");
+        assert_eq!(r["counts"], json!({ "people": 3, "reported": 1, "missing": 2, "missingRan": 2 }));
         // 絞り込み：課（課長・課員）・部（部門長も入る）・事業（部門長は全社の事業）
         let n = |a: Value| roster(&hub, a)["people"].as_array().unwrap().len();
         assert_eq!(n(json!({ "unit": "u1" })), 2);
@@ -1547,11 +1555,21 @@ pub(crate) mod tests {
         assert_eq!((person(&r, &chief)["runMinutes"].clone(), person(&r, &chief)["ran"].clone()), (Value::Null, Value::Null));
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("壊れて")), "{r}");
         assert_eq!(r["counts"]["missingRan"], json!(0));
-        // 日報のファイルが壊れている：出していない、と言い切らず、知らせる
+        // 日報のファイルが壊れている：出していない、と言い切らない（出したかは null・数も null）。知らせを出す
         let rp = hub.reports_path(&day);
         std::fs::write(&rp, "{ 壊れた").unwrap();
         let r = roster(&hub, json!({}));
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(&format!("日報（{day}）"))), "{r}");
+        assert_eq!(person(&r, &chief)["reported"], Value::Null, "{r}");
+        assert_eq!(r["counts"]["reported"], Value::Null);
+        assert_eq!(r["counts"]["missing"], Value::Null);
+        assert_eq!(r["counts"]["people"], json!(r["people"].as_array().unwrap().len()));
+        // 読めない（フォルダにして再現）も同じ
+        std::fs::remove_file(&rp).unwrap();
+        std::fs::create_dir_all(&rp).unwrap();
+        let r = roster(&hub, json!({}));
+        assert_eq!((person(&r, &chief)["reported"].clone(), r["counts"]["reported"].clone()), (Value::Null, Value::Null), "{r}");
+        std::fs::remove_dir(&rp).unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -167,15 +167,17 @@ const rptRedraw = () => { if (coTabRender) coTabRender(); };
 function rptPerson(p, r) {
   // 役の呼び名に課の名前が入っていれば、課は繰り返さない
   const where = [p.unitName && !String(p.roleLabel || '').includes(p.unitName) ? p.unitName : '', p.businessName].filter(Boolean).join('｜');
-  const ran = p.runMinutes === null || p.runMinutes === undefined ? '動いた時間は分かりません' : p.runMinutes > 0 ? `この日 ${fmtMin(p.runMinutes)} 動いた` : 'この日は動いていません';
+  const ran = p.runMinutes === null || p.runMinutes === undefined ? '動いた時間は分かりません' : p.runMinutes > 0 ? `この日 ${fmtMin(p.runMinutes)} 動いた` : p.ran ? 'この日 1 分未満 動いた' : 'この日は動いていません';
+  // 日報のファイルを読めないときは、出したかを決めつけない（Hub が reported を null で返す）
+  const unknown = p.reported === null || p.reported === undefined;
   const head = el('div', { className: 'corow' },
     el('b', { textContent: p.roleLabel || RPT_ROLE[p.role] || p.role || '' }),
     el('span', { textContent: p.name || '', style: 'overflow-wrap:anywhere' }),
     ...(where ? [el('span', { className: 'codim', textContent: where, style: 'overflow-wrap:anywhere' })] : []),
     ...(p.nowRole === false ? [el('span', { className: 'cotag', textContent: 'いまは役が違う（出したときの役）' })] : []),
     el('span', { className: 'grow' }),
-    el('span', { className: !p.reported && p.ran ? 'coattn' : 'codim', textContent: p.reported ? `${fmtAt(p.at)}（${p.writes} 回目）・${ran}` : `まだ出していません・${ran}` }));
-  if (!p.reported) return el('div', { className: 'cobox' + (p.ran ? ' warn' : '') }, head);
+    el('span', { className: p.reported === false && p.ran ? 'coattn' : 'codim', textContent: unknown ? `日報を読めないので、出したか分かりません・${ran}` : p.reported ? `${fmtAt(p.at)}（${p.writes} 回目）・${ran}` : `まだ出していません・${ran}` }));
+  if (!p.reported) return el('div', { className: 'cobox' + (p.reported === false && p.ran ? ' warn' : '') }, head);
   const lines = r ? MTG_FIELDS.filter(([k]) => r[k]).map(([k, label]) => `■ ${label}\n${r[k]}`).join('\n\n') : '';
   return el('div', { className: 'cobox' }, head, el('pre', { className: 'copre', textContent: lines || (r ? '（空）' : '本文を読めませんでした（少し待ってから、開き直してください）') }));
 }
@@ -213,13 +215,15 @@ async function coReports(ov, O, x) {
   const R = rr.value;
   const c = R.counts || {};
   const texts = new Map((pr.ok && pr.value.days[0] ? pr.value.days[0].items : []).map((r) => [r.session, r]));
+  const known = c.reported !== null && c.reported !== undefined;
   box.append(el('div', { className: 'corow' },
-    el('b', { textContent: `${R.day}：出した ${c.reported} 人／役のある人 ${c.people} 人` }),
-    el('span', { className: c.missing ? 'coattn' : 'codim', textContent: !c.people ? '' : c.missing ? `まだ ${c.missing} 人（そのうち、この日に動いた人 ${c.missingRan} 人）` : 'みんな出しました' })),
+    el('b', { textContent: known ? `${R.day}：出した ${c.reported} 人／役のある人 ${c.people} 人` : `${R.day}：役のある人 ${c.people} 人（日報を読めないので、出したかは分かりません）` }),
+    el('span', { className: known && c.missing ? 'coattn' : 'codim', textContent: !known || !c.people ? '' : c.missing ? `まだ ${c.missing} 人（そのうち、この日に動いた人 ${c.missingRan} 人）` : 'みんな出しました' })),
   el('div', { className: 'codim', textContent: R.note || '' }));
   for (const w of R.warnings || []) box.append(el('div', { className: 'cobox warn', textContent: w }));
   if (!pr.ok) box.append(el('div', { className: 'cobox warn', textContent: pr.error }));
-  const shown = (R.people || []).filter((p) => rptMissing || p.reported);
+  // 「まだ出していない人」を隠すのは、出していないと分かる人だけ（読めないときは、みな出す）
+  const shown = (R.people || []).filter((p) => rptMissing || p.reported !== false);
   if (!(R.people || []).length) box.append(el('div', { className: 'codim', textContent: `この${scopeName === '全員' ? '組織' : scopeName}には、役のある人（部門長・課長・課員）がいません。` }));
   else if (!shown.length) box.append(el('div', { className: 'codim', textContent: 'まだ、だれも出していません（「まだ出していない人も出す」で、一覧を出します）。' }));
   let group = null;
