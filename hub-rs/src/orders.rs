@@ -1778,11 +1778,15 @@ impl Hub {
         let hub = self.clone();
         std::thread::Builder::new()
             .name("org-patrol".into())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(60));
+            .spawn(move || {
+                // 起動したら、まず指示書を台帳に合わせる（前に落ちたときの、台帳と控え・事業のファイルのずれを、だれかが読む前に直す）
                 hub.org_tasks_patrol();
-                hub.org_patrol();
-                hub.org_files_patrol();
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                    hub.org_tasks_patrol();
+                    hub.org_patrol();
+                    hub.org_files_patrol();
+                }
             })
             .expect("糸を作れません");
     }
@@ -3120,7 +3124,7 @@ mod tests {
             format!("- だれへ：開発のまとめ役（{}・ID={}）\n", ro.to_role, t.dev_head),
             format!("- 親の番号：なし（根）／根：#{r}\n"),
             "- 事業：オフィスソフト（id=office）\n".to_string(),
-            "- 工程：開発 → 品質保証 → 社長の確認（いま：開発）\n".to_string(),
+            "- 工程：開発 → 品質保証 → 社長の確認（出したとき：開発）\n".to_string(),
             "- 出した日時：".to_string(),
             "## 依頼\n画面の［文言］を直す\n2 行目\n\n".to_string(),
             "## 背景\n前の版で崩れた\n\n".to_string(),
@@ -3162,7 +3166,7 @@ mod tests {
         ok(&send(&hub, &t.dev_head, &t.qa_head, "確かめて", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" })));
         let h = last_order(&hub);
         let ht = std::fs::read_to_string(task_file(&hub, &order(&hub, h))).unwrap();
-        assert!(ht.contains(&format!("- 台帳：#{h}（品質保証の工程の引き継ぎ）")) && ht.contains("（いま：品質保証）") && ht.contains(&format!("order_update の pass（工程の通過。ref は根の番号 #{r}）")), "{ht}");
+        assert!(ht.contains(&format!("- 台帳：#{h}（品質保証の工程の引き継ぎ）")) && ht.contains("（出したとき：品質保証）") && ht.contains(&format!("order_update の pass（工程の通過。ref は根の番号 #{r}）")), "{ht}");
         // 指示書・ルール 1 の行に、確認の画面の語は入らない
         for x in [&text, &ct2, &ht, &rule1_line(r), &rule1_refusal(r), &RULE1_BLOCK.to_string(), &BACKGROUND_BLOCK.to_string()] {
             assert!(crate::guard::permission_words_in(x).is_empty(), "{x}");
@@ -3558,8 +3562,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// 事前に許可する道具（役ごと）：社長・秘書は LEAD_TOOLS（order_list を含む）。部門長・課長・課員は order_list の 1 つだけ（名前そのもの）。
-    /// 役の無い人・課なしには渡さない。人が自分で --allowedTools を付けたセッションには足さない
+    /// 事前に許可する道具（役ごと）：社長・秘書は LEAD_TOOLS ＋ order_list。部門長・課長・課員は order_list の 1 つだけ（名前そのもの）。
+    /// 前の版の社長（lead）は LEAD_TOOLS だけ。役の無い人・課なしには渡さない。人が自分で --allowedTools を付けたセッションには足さない
     #[test]
     fn allowed_tools_by_role_include_order_list_only() {
         let (hub, d) = mk_hub("hub-task11-");
@@ -3567,6 +3571,8 @@ mod tests {
         let sec = mk(&hub, "hq", "秘書さん", "secretary");
         let plain = mk(&hub, "office", "役なし", "");
         let dept_only = mk(&hub, "site", "課なし", "dev");
+        // 前の版の事業の社長（lead）：台帳に役が無いので、order_list は渡さない（LEAD_TOOLS だけ）
+        let old_lead = mk(&hub, "office", "前の版の社長", "lead");
         let own = hub
             .create_session(CreateArgs { business_id: "office".into(), name: Some("自分で決めた".into()), dept: Some("dev".into()), args: Some(vec!["--allowedTools".into(), "Read".into()]), start: Some(false), ..Default::default() }, By::Human)
             .unwrap()["id"]
@@ -3574,19 +3580,25 @@ mod tests {
             .unwrap()
             .to_string();
         hub.set_session_unit(&own, &t.u1, By::Human).unwrap();
-        for id in [&sec, &plain, &dept_only, &own] {
+        for id in [&sec, &plain, &dept_only, &own, &old_lead] {
             start(&hub, id);
         }
+        assert_eq!(hub.org_role(&hub.session(&old_lead).unwrap()), OrgRole::OldLead);
         let allowed = |id: &str| -> Option<Vec<String>> {
             let args = hub.ptys.mock.lock().as_ref().unwrap().started.iter().rev().find(|(sid, _)| sid == id).unwrap().1.clone();
             let pos = args.iter().position(|x| x == "--allowedTools")?;
             Some(args[pos + 1..].iter().take_while(|x| x.starts_with("mcp__")).cloned().collect())
         };
         let lead: Vec<String> = crate::company::LEAD_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")).collect();
-        assert!(lead.contains(&"mcp__buildersloop-hub__order_list".to_string()));
+        assert!(!lead.contains(&"mcp__buildersloop-hub__order_list".to_string()));
+        // 社長・秘書：LEAD_TOOLS ＋ order_list
+        let mut lead_and_read = lead.clone();
+        lead_and_read.push("mcp__buildersloop-hub__order_list".to_string());
         for id in [&t.pres, &sec] {
-            assert_eq!(allowed(id).as_ref(), Some(&lead), "{id}");
+            assert_eq!(allowed(id).as_ref(), Some(&lead_and_read), "{id}");
         }
+        // 前の版の社長：LEAD_TOOLS だけ（order_list は無い）
+        assert_eq!(allowed(&old_lead).as_ref(), Some(&lead), "前の版の社長に order_list を渡さない");
         let one = vec!["mcp__buildersloop-hub__order_list".to_string()];
         for id in [&t.dev_head, &t.qa_head, &t.chief, &t.qa_chief, &t.member] {
             assert_eq!(allowed(id).as_ref(), Some(&one), "{id}");
@@ -3598,6 +3610,189 @@ mod tests {
         let own_args = hub.ptys.mock.lock().as_ref().unwrap().started.iter().rev().find(|(sid, _)| *sid == own).unwrap().1.clone();
         assert_eq!(own_args.iter().filter(|x| *x == "--allowedTools").count(), 1, "{own_args:?}");
         assert!(!own_args.iter().any(|x| x.starts_with("mcp__buildersloop-hub__")), "人が付けた --allowedTools のほかに、Hub の道具を足さない：{own_args:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn sha_of(p: &std::path::Path) -> String {
+        crate::company::sha_bytes_hex(&std::fs::read(p).unwrap())
+    }
+
+    /// company/tasks に書けないあいだの差し戻し：台帳の指紋は先に新しくなるので、受けた人は読み直すまで着手できず、本文（控え）に差し戻しの理由が入る。
+    /// 書けるようになったら、見回りが書き直す（Hub が前に書いた版のままなので、書き換えとは数えない）
+    #[test]
+    fn return_while_tasks_dir_is_unwritable_still_needs_reading() {
+        let (hub, d) = mk_hub("hub-task12-");
+        let t = mk_t(&hub);
+        let (_r, c) = root_and_child(&hub, &t);
+        let start_only = |who: &str, n: u64| call_tool(&hub, "order_update", &json!({ "ref": n, "act": "start" }), Some(who));
+        hub.order_list(Some(&t.chief), &json!({ "ref": c }));
+        ok(&start_only(&t.chief, c));
+        ok(&send(&hub, &t.chief, &t.dev_head, "途中", json!({ "act": "report", "ref": c, "result": "partial" })));
+        hub.order_list(Some(&t.chief), &json!({ "ref": c }));
+        let before = order(&hub, c);
+        assert_eq!(before.task_read_sha, before.task_sha);
+        // company/tasks を、同じ名前のふつうのファイルに替える（書けない）
+        let td = tasks_dir(&d, &before.business);
+        let real = td.with_file_name("tasks-real");
+        std::fs::rename(&td, &real).unwrap();
+        std::fs::write(&td, "ふつうのファイル").unwrap();
+        ok(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "return", "note": "目印のもじ" }), Some(&t.dev_head)));
+        let co = order(&hub, c);
+        assert_ne!(co.task_sha, before.task_sha, "台帳の指紋は、事業のファイルが書けなくても新しくなる");
+        assert!(audits(&hub).contains("指示書の結果の欄を書けませんでした"));
+        assert_eq!(err(&start_only(&t.chief, c)), rule1_refusal(c), "読み直すまで着手できない");
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v["text"].as_str().unwrap_or("").contains("目印のもじ"), "{v}");
+        ok(&start_only(&t.chief, c));
+        std::fs::remove_file(&td).unwrap();
+        std::fs::rename(&real, &td).unwrap();
+        hub.org_tasks_patrol();
+        let co = order(&hub, c);
+        assert_eq!((co.task_moved, co.task_changed_at), (0, 0), "前に Hub が書いた版は、書き換えと数えない");
+        assert_eq!(sha_of(&task_file(&hub, &co)), co.task_sha);
+        assert_eq!(co.task_file_sha, co.task_sha);
+        assert!(names_with(&td, &format!("{c}_TASK.md.changed-")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ほかのプログラムが指示書を開いている（読む共有だけ）あいだの報告：結果の欄は書けない。閉じたあとの見回りは、数えず・印も付けずに書き直す
+    #[cfg(windows)]
+    #[test]
+    fn task_file_held_open_is_not_counted_as_changed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (hub, d) = mk_hub("hub-task13-");
+        let t = mk_t(&hub);
+        let (_r, c) = root_and_child(&hub, &t);
+        hub.order_list(Some(&t.chief), &json!({ "ref": c }));
+        ok(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "start" }), Some(&t.chief)));
+        let p = task_file(&hub, &order(&hub, c));
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+        ok(&send(&hub, &t.chief, &t.dev_head, "途中", json!({ "act": "report", "ref": c, "result": "partial" })));
+        let co = order(&hub, c);
+        assert_ne!(co.task_file_sha, co.task_sha, "開いているあいだは、書けない");
+        assert_eq!(sha_of(&p), co.task_file_sha);
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert_eq!(v["changed"], json!(false), "書けなかった前の版は、変わったと見せない：{v}");
+        assert!(v["text"].as_str().unwrap_or("").contains("- 報告（一部完了）"), "{v}");
+        drop(held);
+        hub.org_tasks_patrol();
+        let co = order(&hub, c);
+        assert_eq!((co.task_moved, co.task_changed_at), (0, 0));
+        assert_eq!((sha_of(&p), co.task_file_sha.clone()), (co.task_sha.clone(), co.task_sha.clone()));
+        assert!(names_with(p.parent().unwrap(), &format!("{c}_TASK.md.changed-")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 書き直しの途中で落ちた形（台帳・控え・事業のファイルのずれ）：控えの頭は台帳の頭の指紋と照らし、結果の欄は台帳から作るので、本文が返り、見回りで直る。
+    /// 起動したときの見回りで、着手より先に、台帳の指紋が新しくなる
+    #[test]
+    fn drift_after_a_crash_is_repaired_from_the_verified_head() {
+        let (hub, d) = mk_hub("hub-task14-");
+        let t = mk_t(&hub);
+        let (_r, c) = root_and_child(&hub, &t);
+        let start_only = |who: &str, n: u64| call_tool(&hub, "order_update", &json!({ "ref": n, "act": "start" }), Some(who));
+        let set_sha = |sha: &str| hub.store.data.lock().orders.iter_mut().find(|o| o.id == c).unwrap().task_sha = sha.to_string();
+        // (1) 控えと指示書の両方の末尾に、同じ 1 行を足す（台帳は触らない）
+        let o0 = order(&hub, c);
+        for p in [task_copy(&hub, c), task_file(&hub, &o0)] {
+            let mut x = std::fs::read_to_string(&p).unwrap();
+            x.push_str("- 足した行\n");
+            std::fs::write(&p, x).unwrap();
+        }
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v["text"].as_str().map(|x| !x.contains("足した行")).unwrap_or(false), "本文は、確かめた頭と台帳から：{v}");
+        ok(&start_only(&t.chief, c));
+        hub.org_tasks_patrol();
+        let co = order(&hub, c);
+        assert_eq!(sha_of(&task_copy(&hub, c)), co.task_sha, "控えは、台帳から書き直す");
+        assert_eq!(sha_of(&task_file(&hub, &co)), co.task_sha);
+        assert_eq!(co.task_moved, 1, "台帳の知らない字は、書き換えとして .changed- へ移す");
+        // (2) 台帳は新しく、控えと指示書は前のまま（台帳を書いたあと、控えの前に落ちた）
+        ok(&send(&hub, &t.chief, &t.dev_head, "途中", json!({ "act": "report", "ref": c, "result": "partial" })));
+        let old_copy = std::fs::read(task_copy(&hub, c)).unwrap();
+        let old_sha = order(&hub, c).task_sha;
+        hub.order_list(Some(&t.chief), &json!({ "ref": c }));
+        ok(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "return", "note": "落ちる前の理由" }), Some(&t.dev_head)));
+        std::fs::write(task_copy(&hub, c), &old_copy).unwrap();
+        std::fs::write(task_file(&hub, &co), &old_copy).unwrap();
+        assert_eq!(err(&start_only(&t.chief, c)), rule1_refusal(c));
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v["text"].as_str().unwrap_or("").contains("落ちる前の理由"), "{v}");
+        ok(&start_only(&t.chief, c));
+        // (3) 段階は hub.json に入ったが、台帳の指紋は前のまま（控えも前のまま）：受けた人の読んだ記録は前の指紋と同じ。
+        //     起動したときの見回りで指紋が新しくなり、読み直すまで着手できない
+        ok(&send(&hub, &t.chief, &t.dev_head, "途中 2", json!({ "act": "report", "ref": c, "result": "partial" })));
+        hub.order_list(Some(&t.chief), &json!({ "ref": c }));
+        let pre = order(&hub, c);
+        let pre_copy = std::fs::read(task_copy(&hub, c)).unwrap();
+        ok(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "return", "note": "二度目の理由" }), Some(&t.dev_head)));
+        set_sha(&pre.task_sha);
+        std::fs::write(task_copy(&hub, c), &pre_copy).unwrap();
+        std::fs::write(task_file(&hub, &co), &pre_copy).unwrap();
+        hub.org_tasks_patrol();
+        assert_ne!(order(&hub, c).task_sha, pre.task_sha);
+        assert_eq!(err(&start_only(&t.chief, c)), rule1_refusal(c));
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v["text"].as_str().unwrap_or("").contains("二度目の理由"), "{v}");
+        ok(&start_only(&t.chief, c));
+        // (4) 控えは新しく、台帳の指紋は前のまま（控えを書いたあと、台帳の前に落ちた形。品質保証の手順）：見回りで直る
+        ok(&send(&hub, &t.chief, &t.dev_head, "途中 3", json!({ "act": "report", "ref": c, "result": "partial" })));
+        let pre = order(&hub, c);
+        ok(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "return", "note": "三度目の理由" }), Some(&t.dev_head)));
+        set_sha(&pre.task_sha);
+        hub.org_tasks_patrol();
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v["text"].as_str().unwrap_or("").contains("三度目の理由"), "{v}");
+        ok(&start_only(&t.chief, c));
+        let _ = old_sha;
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 控えが無い（次の版へ引き継いだ：org/tasks/ は写らない）：事業の指示書の頭が台帳の頭の指紋と同じなら、そこから本文を返し、見回りが控えを戻す（印は付けない）
+    #[test]
+    fn missing_copies_are_restored_from_the_verified_task_file() {
+        let (hub, d) = mk_hub("hub-task15-");
+        let t = mk_t(&hub);
+        let (_r, c) = root_and_child(&hub, &t);
+        hub.order_list(Some(&t.chief), &json!({ "ref": c }));
+        ok(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "start" }), Some(&t.chief)));
+        ok(&send(&hub, &t.chief, &t.dev_head, "途中", json!({ "act": "report", "ref": c, "result": "partial" })));
+        std::fs::remove_dir_all(hub.store.dir().join("org").join("tasks")).unwrap();
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v["text"].as_str().unwrap_or("").contains("- 報告（一部完了）") && v["changed"] == json!(false), "{v}");
+        hub.org_tasks_patrol();
+        let co = order(&hub, c);
+        assert_eq!(sha_of(&task_copy(&hub, c)), co.task_sha);
+        assert_eq!((co.task_moved, co.task_changed_at), (0, 0));
+        assert!(audits(&hub).contains("控えを戻しました"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 控えの頭が書き換えられていたら、信じない：事業の指示書の頭が台帳と同じなら、そちらから戻す。両方とも違えば、本文を返さず、書き戻しもしない（印だけ）
+    #[test]
+    fn tampered_copy_heads_are_never_trusted() {
+        let (hub, d) = mk_hub("hub-task16-");
+        let t = mk_t(&hub);
+        let (_r, c) = root_and_child(&hub, &t);
+        let o = order(&hub, c);
+        let swap = |p: &std::path::Path| {
+            let x = std::fs::read_to_string(p).unwrap().replacen("- 題：", "- 題：にせの", 1);
+            std::fs::write(p, x).unwrap();
+        };
+        swap(&task_copy(&hub, c));
+        hub.org_tasks_patrol();
+        let co = order(&hub, c);
+        assert!(!std::fs::read_to_string(task_copy(&hub, c)).unwrap().contains("にせの"), "事業の指示書の頭から戻す");
+        assert_eq!((sha_of(&task_copy(&hub, c)), co.task_moved), (o.task_sha.clone(), 0));
+        swap(&task_copy(&hub, c));
+        swap(&task_file(&hub, &o));
+        let file_before = std::fs::read(task_file(&hub, &o)).unwrap();
+        let v = task_in(&hub.order_list(Some(&t.chief), &json!({ "ref": c })), c);
+        assert!(v.get("text").is_none() && v["textError"].as_str().unwrap_or("").contains("台帳の指紋と合いません"), "{v}");
+        assert_eq!(err(&call_tool(&hub, "order_update", &json!({ "ref": c, "act": "start" }), Some(&t.chief))), rule1_refusal(c));
+        hub.org_tasks_patrol();
+        assert!(order(&hub, c).task_changed_at > 0, "照らせないので、印を付ける");
+        assert_eq!(std::fs::read(task_file(&hub, &o)).unwrap(), file_before, "合わない頭からは、書き戻さない");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

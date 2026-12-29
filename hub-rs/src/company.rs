@@ -491,9 +491,9 @@ pub const HQ_DEPTS: &[&str] = &["hq", "secretary"];
 /// 社長・全体・戦略部門・秘書に、事前に許可する Hub の MCP のツール（読むだけ。ほかのセッションを動かすもの・書き込みは、含めない）。
 /// ほかの事業・人の会話を読むもの（session_read・work_board）は含めない（使うときは、Claude Code の確認を通る）。
 /// V10 ③：日報・数字・経営会議の、読むだけの道具（org_reports・org_metrics・meeting_list）も入れる（書き込みの daily_report・meeting_record は入れない）。
-/// 台帳を読む order_list（読むだけ。指示書の本文は、Hub が確かめた関係者にだけ返す）も入れる（ルール 1：着手の前に指示書を読む）。
-pub const LEAD_TOOLS: &[&str] = &["company_overview", "company_get", "directory", "whoami", "org_reports", "org_metrics", "meeting_list", ORDER_READ_TOOL];
-/// 部門長・課長・課員に、事前に許可する Hub の MCP のツール（これ 1 つだけ。名前そのもので、* は使わない）：台帳を読む order_list（ルール 1：着手の前に、自分の指示書を読む）
+pub const LEAD_TOOLS: &[&str] = &["company_overview", "company_get", "directory", "whoami", "org_reports", "org_metrics", "meeting_list"];
+/// 台帳に役のある人（社長・秘書・部門長・課長・課員）に、事前に許可する台帳を読む道具（名前そのもので、* は使わない。ルール 1：着手の前に、自分の指示書を読む）。
+/// 社長・秘書には LEAD_TOOLS に足し、部門長・課長・課員にはこれ 1 つだけ。前の版の社長（lead）は台帳に役が無いので、渡さない
 pub const ORDER_READ_TOOL: &str = "order_list";
 
 pub fn is_human_dept(d: &str) -> bool {
@@ -3494,7 +3494,7 @@ pub(crate) mod tests {
         assert!(SETUP_TOOLS.contains(&"company_overview") && SETUP_TOOLS.contains(&"company_get"));
         let mut lt = LEAD_TOOLS.to_vec();
         lt.sort();
-        assert_eq!(lt, vec!["company_get", "company_overview", "directory", "meeting_list", "order_list", "org_metrics", "org_reports", "whoami"]);
+        assert_eq!(lt, vec!["company_get", "company_overview", "directory", "meeting_list", "org_metrics", "org_reports", "whoami"]);
         assert_eq!(ORDER_READ_TOOL, "order_list");
         let mut ad = AGENT_DEPTS.to_vec();
         ad.sort();
@@ -4651,13 +4651,13 @@ pub(crate) mod tests {
         assert!(hub.identity_text(&sec_of(&hub, &hq_id)).contains("【部門：秘書】"));
         assert!(hub.sender_tag_v(Some(&sid), true).contains("【送信元の部門：秘書／全社（Hub が確かめた送信元）】"));
         assert_eq!(hub.directory(Some(&hq_id), false).iter().find(|x| x["id"] == sid).unwrap()["dept"], "秘書");
-        // 事前の許可は、全体・戦略部門と同じ読むだけのもの
+        // 事前の許可は、全体・戦略部門と同じ読むだけのもの（台帳に役があるので、台帳を読む order_list も）
         hub.start_session(&sid, By::Human).unwrap();
         let args = hub.ptys.mock.lock().as_ref().unwrap().started.iter().find(|(id, _)| id == &sid).unwrap().1.clone();
         let pos = args.iter().position(|x| x == "--allowedTools").expect("--allowedTools");
         let allowed: Vec<&String> = args[pos + 1..].iter().take_while(|x| x.starts_with("mcp__")).collect();
-        assert_eq!(allowed.len(), LEAD_TOOLS.len());
-        for t in LEAD_TOOLS {
+        assert_eq!(allowed.len(), LEAD_TOOLS.len() + 1);
+        for t in LEAD_TOOLS.iter().chain([&ORDER_READ_TOOL]) {
             assert!(allowed.iter().any(|x| **x == format!("mcp__buildersloop-hub__{t}")));
         }
         // 決まり・最初の指示に、確認の画面に使われる語を入れない

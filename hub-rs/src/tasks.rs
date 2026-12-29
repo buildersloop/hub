@@ -146,7 +146,7 @@ pub(crate) fn render_head(d: &Data, o: &Order, ex: &TaskExtra) -> String {
     let flow = match root {
         Some(r) => {
             let g: Vec<String> = r.gates.iter().map(|k| gate_label(k)).collect();
-            format!("{} → 社長の確認（いま：{}）", g.join(" → "), gate_label(&r.gate))
+            format!("{} → 社長の確認（出したとき：{}）", g.join(" → "), gate_label(&r.gate))
         }
         None => "（読めません）".into(),
     };
@@ -276,13 +276,65 @@ impl Hub {
         Ok(())
     }
 
-    /// Hub の控えを読み、台帳の指紋と照らす（合わなければ、書き戻しにも本文にも使わない）
-    fn task_read_copy(&self, o: &Order) -> Result<String> {
-        let b = std::fs::read(self.task_copy_path(o.id)).map_err(|e| anyhow!("Hub の控えを読めません（{e}）"))?;
-        if b.len() as u64 > FILE_MAX || sha_bytes_hex(&b) != o.task_sha {
+    /// 中身（b）の頭（「## 結果」の行まで）を取り出し、台帳の頭の指紋と照らす（合わなければ使わない）。
+    /// 結果の欄は信じない（台帳から作り直す）。頭の指紋の無い指示は、全体を台帳の指紋と照らす
+    fn task_head_of(o: &Order, b: &[u8]) -> Result<String> {
+        if b.len() as u64 > FILE_MAX {
+            bail!("大きすぎます");
+        }
+        let head = b.get(..o.task_head_len as usize).ok_or_else(|| anyhow!("頭が読めません"))?;
+        let ok = if o.task_head_sha.is_empty() { sha_bytes_hex(b) == o.task_sha } else { sha_bytes_hex(head) == o.task_head_sha };
+        if !ok {
+            bail!("台帳の指紋と合いません");
+        }
+        let head = std::str::from_utf8(head).map_err(|_| anyhow!("字が読めません"))?;
+        if !head.ends_with(RESULTS_HEAD) {
+            bail!("頭が読めません");
+        }
+        Ok(head.to_string())
+    }
+
+    /// 指示書の頭（確かめたもの）と、Hub の控えから取れたか。控えが無い・合わない（次の版へ引き継いだ・書き直しの途中で落ちた など）ときは、
+    /// 事業の指示書の頭が、台帳の頭の指紋と同じなら、それを使う（どちらも合わなければ Err：書き戻しにも本文にも使わない）
+    fn task_copy_head(&self, o: &Order) -> Result<(String, bool)> {
+        let copy = std::fs::read(self.task_copy_path(o.id)).map_err(|e| anyhow!("{e}")).and_then(|b| Self::task_head_of(o, &b));
+        let e = match copy {
+            Ok(h) => return Ok((h, true)),
+            Err(e) => e,
+        };
+        if !o.task_head_sha.is_empty() {
+            let file = self.task_place(o, false).and_then(|(dir, key, name)| read_in_dir(&dir, &key, &name, FILE_MAX));
+            if let Some(h) = file.ok().flatten().and_then(|b| Self::task_head_of(o, &b).ok()) {
+                return Ok((h, false));
+            }
+        }
+        bail!("Hub の控えが、台帳の指紋と合いません（{e}）")
+    }
+
+    /// 指示書の本文（台帳の指紋と同じもの）。控えがいまの指紋どおりならそのまま。控えが前の版のまま・無い（落ちた・次の版へ引き継いだ など）なら、
+    /// 確かめた頭と台帳の結果の欄から作り、台帳の指紋と合うときだけ返す（読むだけ。書き直しは見回りが行う）
+    fn task_text(&self, o: &Order) -> Result<String> {
+        if let Ok(b) = std::fs::read(self.task_copy_path(o.id)) {
+            if b.len() as u64 <= FILE_MAX && sha_bytes_hex(&b) == o.task_sha {
+                return String::from_utf8(b).map_err(|_| anyhow!("Hub の控えの字が読めません"));
+            }
+        }
+        let (head, _) = self.task_copy_head(o)?;
+        let results = {
+            let d = self.store.data.lock();
+            render_results(&d, o)
+        };
+        let content = format!("{head}{results}");
+        if sha_bytes_hex(content.as_bytes()) != o.task_sha {
             bail!("Hub の控えが、台帳の指紋と合いません");
         }
-        String::from_utf8(b).map_err(|_| anyhow!("Hub の控えの字が読めません"))
+        Ok(content)
+    }
+
+    /// 事業の指示書の中身が、Hub が書いた（書こうとした）ものか：いまの指紋・台帳の指紋・最後に書けた指紋のどれか
+    fn task_hub_wrote(o: &Order, sha_now: &str, b: &[u8]) -> bool {
+        let s = sha_bytes_hex(b);
+        s == sha_now || s == o.task_sha || (!o.task_file_sha.is_empty() && s == o.task_file_sha)
     }
 
     /// 指示書の置き場（事業の company/tasks/）と名前。片付けた事業には書かない
@@ -328,6 +380,8 @@ impl Hub {
                 x.task_path = rel;
                 x.task_sha = sha.clone();
                 x.task_head_len = head.len() as u64;
+                x.task_head_sha = sha_bytes_hex(head.as_bytes());
+                x.task_file_sha = sha.clone();
                 x.clone()
             })
         };
@@ -356,10 +410,12 @@ impl Hub {
         let _ = std::fs::remove_file(self.task_copy_path(o.id));
     }
 
-    /// 指示書を、控えの頭と台帳の結果の欄から作り直したものに合わせる（台帳の動きのあと・見回り）。
-    ///  - ファイルが台帳の指紋と違う（無い・リンク・読めないを含む）：書き換えられた。印の時刻を付け、変わった字を .changed- へ移してから書き戻す
-    ///    （1 つの指示で CHANGED_MAX まで。超えたら、書き戻さず印だけ）
-    ///  - 結果の欄が変わった：控えと指示書を書き直し、指紋を新しくする
+    /// 指示書を、控えの頭と台帳の結果の欄から作り直したものに合わせる（台帳の動きのあと・見回り）。順は、台帳 → 控え → 事業のファイル：
+    ///  1. 結果の欄が変わった：台帳の指紋を先に新しくし、すぐ hub.json に書く（事業のファイルが書けなくても・途中で落ちても、受けた人は読み直すまで着手できない）
+    ///  2. 控えが台帳の指紋と違う（前の版のまま・無い・結果の欄が違う）：確かめた頭と台帳の結果の欄から書き直す
+    ///  3. 事業のファイルが、Hub が書いたもの（いま・台帳・最後に書けた指紋）のどれとも違う（無い・リンク・読めないを含む）：書き換えられた。
+    ///     印の時刻を付け、変わった字を .changed- へ移してから書き戻す（1 つの指示で CHANGED_MAX まで。超えたら、書き戻さず印だけ）。
+    ///     Hub が書いた前の版のまま（書けなかった）なら、数えず・印も付けずに書き直す
     ///
     /// 返すのは、書き換えを見つけたか
     pub(crate) fn task_sync(&self, n: u64) -> Result<bool> {
@@ -371,17 +427,38 @@ impl Hub {
                 _ => return Ok(false),
             }
         };
-        let copy = self.task_read_copy(&o)?;
-        let head = copy.get(..o.task_head_len as usize).filter(|h| h.ends_with(RESULTS_HEAD)).ok_or_else(|| anyhow!("Hub の控えの頭が読めません"))?;
+        let (head, from_copy) = self.task_copy_head(&o)?;
         let content = format!("{head}{results}");
         let sha = sha_bytes_hex(content.as_bytes());
+        // 1. 台帳の指紋を先に（すぐ hub.json に書く。書けなければ、控えも事業のファイルも書かない：本文は、確かめた頭と台帳から返る）
+        if sha != o.task_sha {
+            {
+                let mut d = self.store.data.lock();
+                if let Some(x) = d.orders.iter_mut().find(|x| x.id == n) {
+                    x.task_sha = sha.clone();
+                }
+            }
+            self.store.save_now().map_err(|e| anyhow!("台帳を保存できません（{e}）"))?;
+        }
+        // 2. 控え
+        let copy_ok = std::fs::read(self.task_copy_path(n)).map(|b| sha_bytes_hex(&b) == sha).unwrap_or(false);
+        if !copy_ok {
+            self.task_write_copy(n, &content)?;
+            if !from_copy {
+                self.audit("Hub", "order", &format!("台帳 #{n}：Hub の控えが無い（または合わない）ので、事業の指示書の頭（台帳の頭の指紋と同じもの）と台帳から、控えを戻しました"));
+            } else if sha == o.task_sha {
+                self.audit("Hub", "order", &format!("台帳 #{n}：Hub の控えの結果の欄が台帳と合わなかったので、台帳から書き直しました"));
+            }
+        }
+        // 3. 事業のファイル
         let (dir, key, name) = self.task_place(&o, true)?;
         let cur = read_in_dir(&dir, &key, &name, FILE_MAX);
-        let tampered = !matches!(&cur, Ok(Some(b)) if sha_bytes_hex(b) == o.task_sha);
+        let tampered = !matches!(&cur, Ok(Some(b)) if Self::task_hub_wrote(&o, &sha, b));
+        let current = matches!(&cur, Ok(Some(b)) if sha_bytes_hex(b) == sha);
         let exists = !matches!(&cur, Ok(None));
-        let mut moved = o.task_moved;
         let mut can_write = true;
         if tampered {
+            let mut moved = o.task_moved;
             if moved >= CHANGED_MAX {
                 can_write = false;
             } else if exists {
@@ -397,23 +474,27 @@ impl Hub {
                     ),
                 );
             }
-        }
-        if sha != o.task_sha {
-            self.task_write_copy(n, &content)?;
-        }
-        {
-            let mut d = self.store.data.lock();
-            if let Some(x) = d.orders.iter_mut().find(|x| x.id == n) {
-                x.task_sha = sha.clone();
-                x.task_moved = moved;
-                if tampered {
+            {
+                let mut d = self.store.data.lock();
+                if let Some(x) = d.orders.iter_mut().find(|x| x.id == n) {
+                    x.task_moved = moved;
                     x.task_changed_at = now_ms();
                 }
             }
+            self.store.save();
         }
-        self.store.save();
-        if can_write && (tampered || sha != o.task_sha) {
+        if can_write && !current {
             write_in_dir(&dir, &key, &name, &content)?;
+        }
+        // 最後に書けた指紋（書き直した・もういまの中身だった）
+        if (can_write || current) && o.task_file_sha != sha {
+            {
+                let mut d = self.store.data.lock();
+                if let Some(x) = d.orders.iter_mut().find(|x| x.id == n && x.task_sha == sha) {
+                    x.task_file_sha = sha.clone();
+                }
+            }
+            self.store.save();
         }
         Ok(tampered)
     }
@@ -452,13 +533,14 @@ impl Hub {
     pub(crate) fn task_view(&self, o: &Order, with_text: bool) -> Value {
         let _io = TASK_IO.lock();
         let full = self.company_biz(&o.business).ok().map(|b| Path::new(&b.cwd).join(&o.task_path).to_string_lossy().to_string()).unwrap_or_default();
+        // 変わったか：Hub が書いたもの（台帳の指紋・最後に書けた指紋）のどれとも違う（書けなかったあいだの前の版は、変わったと数えない）
         let changed = match self.task_place(o, false) {
-            Ok((dir, key, name)) => !matches!(read_in_dir(&dir, &key, &name, FILE_MAX), Ok(Some(ref b)) if sha_bytes_hex(b) == o.task_sha),
+            Ok((dir, key, name)) => !matches!(read_in_dir(&dir, &key, &name, FILE_MAX), Ok(Some(ref b)) if Self::task_hub_wrote(o, &o.task_sha, b)),
             Err(_) => true,
         };
         let mut v = json!({ "path": full, "relPath": o.task_path, "sha": o.task_sha, "changed": changed, "readAt": o.task_read_at });
         if with_text {
-            match self.task_read_copy(o) {
+            match self.task_text(o) {
                 Ok(t) => v["text"] = json!(t),
                 Err(e) => v["textError"] = json!(e.to_string()),
             }

@@ -1212,10 +1212,15 @@ impl Hub {
             }
             // 社長・全体・戦略部門・秘書：経営の状況を読む Hub のツール（読むだけ）を、事前に許可する。ほかのセッションを動かすもの・書き込みは、含めない。
             let ed = self.dept_of(&s);
+            let role = self.org_role(&s);
             if is_human_dept(ed) && !s.args.iter().any(|x| x == "--allowedTools") {
                 id_args.push("--allowedTools".into());
                 id_args.extend(LEAD_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")));
-            } else if !s.args.iter().any(|x| x == "--allowedTools") && matches!(self.org_role(&s), OrgRole::Head(_) | OrgRole::Chief { .. } | OrgRole::Member { .. }) {
+                // 社長・秘書（台帳に役のある人）には、台帳を読む order_list も足す。前の版の社長（lead）は台帳に役が無く、指示を受けないので、足さない
+                if matches!(role, OrgRole::President | OrgRole::Secretary) {
+                    id_args.push(format!("mcp__buildersloop-hub__{ORDER_READ_TOOL}"));
+                }
+            } else if !s.args.iter().any(|x| x == "--allowedTools") && matches!(role, OrgRole::Head(_) | OrgRole::Chief { .. } | OrgRole::Member { .. }) {
                 // 部門長・課長・課員（役のある人だけ）：台帳を読む order_list の 1 つだけを、事前に許可する（ルール 1：着手の前に、自分の指示書を読む）。
                 // 名前そのもので渡す（* は使わない）。役の無い人・前の版の役には渡さない
                 id_args.push("--allowedTools".into());

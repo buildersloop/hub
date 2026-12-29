@@ -776,6 +776,12 @@ pub struct Order {
     /// 指示書の頭（「## 結果」の行まで）のバイト数。結果の欄は、台帳から、そのつど作り直す
     #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
     pub task_head_len: u64,
+    /// 指示書の頭の指紋（sha256）。頭は作ったあと変わらないので、Hub の控え（無ければ事業の指示書）の頭は、これと照らす（結果の欄は信じず、台帳から作り直す）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_head_sha: String,
+    /// 事業の指示書に、Hub が最後に書けた中身の指紋。書けなかったあいだ（ほかのプログラムが開いている など）の前の版を、書き換えと数えないため
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_file_sha: String,
     /// 受けた人が order_list で指示書を読んだ時刻と、そのときの指紋（ルール 1。着手は、いまの指紋を読んだ記録があるときだけ）
     #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
     pub task_read_at: i64,

@@ -1637,7 +1637,7 @@ function ledgerTaskBox(t) {
     + (t.changed ? '　⚠ Hub が書いたものと違います（見回りが Hub の控えで書き戻します）' : '')
     + (t.readAt ? `　受けた人が読んだ：${fmtAt(t.readAt)}` : '');
   const d = el('details', { className: 'ldtask' }, el('summary', { className: t.changed ? 'cowarn' : 'codim', textContent: head }));
-  if (typeof t.text === 'string') d.append(el('pre', { className: 'cobreak', style: 'white-space:pre-wrap;max-height:360px;overflow:auto;margin:4px 0', textContent: t.text }));
+  if (typeof t.text === 'string') d.append(el('pre', { className: 'cobreak', style: 'white-space:pre-wrap;line-height:1.6;max-height:360px;overflow:auto;margin:4px 0', textContent: t.text }));
   else if (t.textError) d.append(el('div', { className: 'cowarn', textContent: t.textError }));
   return d;
 }
