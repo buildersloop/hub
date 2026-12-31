@@ -697,6 +697,44 @@ public static class W {
     }
   }
 
+  // ---- タスクの一覧の名前（BACKLOG.md → TASK.md）：前の名前のままでも読める。名前を変える・戻すのは人の画面だけ。両方あるときは、決裁箱に差を出して断る
+  if (rustNow && tools.includes('company_get')) {
+    check('タスクの一覧：名前を変える・戻す・ようすを見る道具は、AI には無い', !tools.some((n) => /task_?(file|rename|restore|move)/i.test(n)), tools.filter((n) => /task/i.test(n)).join(','));
+    const ui = ship ? null : await screen();
+    if (ship) console.log('SKIP タスクの一覧の名前を変える・戻す（画面を使うので、試験用の版で確かめる）');
+    else if (ui) {
+      const co = path.join(WORK, 'company'), nf = path.join(co, 'TASK.md'), of = path.join(co, 'BACKLOG.md');
+      const inv = (ch, ...a) => ui.ev(`window.hub.invoke(${[ch, ...a].map((x) => JSON.stringify(x)).join(',')})`);
+      const got = async () => JSON.parse(txt(await call('company_get', { business: 'orgapp' })));
+      const until = async (f) => { for (let i = 0; i < 40; i++) { if (await f()) return true; await sleep(250); } return false; };
+      const press = (t) => ui.ev(`(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(t)}); if (!b) return false; b.click(); return true; })()`);
+      const body = '# 一覧\r\n\r\n## 未着手\r\n- [ ] [dev] P1 e2e の前の名前の行（2026-12-31）\r\n';
+      fs.mkdirSync(co, { recursive: true });
+      fs.writeFileSync(of, body);
+      let g = await got();
+      check('タスクの一覧：BACKLOG.md だけの事業も、そのまま読める', g.taskFile === 'BACKLOG.md' && g.taskBoth === false && g.counts.todo === 1, JSON.stringify(g.counts));
+      await ui.ev('window.__confirm = window.confirm; window.confirm = (t) => { window.__asked = t; return true; }; openCompany("orgapp")');
+      let ok = await until(() => press('TASK.md に名前を変える…')) && await until(() => fs.existsSync(nf));
+      check('タスクの一覧：画面のボタンで TASK.md に変わり、中身は同じ（押す前に、組織のルールと CLAUDE.md の字を確かめる文が出る）', ok && !fs.existsSync(of) && fs.readFileSync(nf, 'utf8') === body && /組織のルール/.test(await ui.ev('window.__asked')));
+      g = await got();
+      check('タスクの一覧：変えたあとも、AI の道具で同じ行が読める', g.taskFile === 'TASK.md' && g.counts.todo === 1, JSON.stringify(g.counts));
+      fs.writeFileSync(of, body.replace('前の名前の行', '作り直された行'));
+      await ui.ev('openCompany("all")');
+      ok = await until(() => ui.ev('!!document.querySelector("[data-taskboth=orgapp]")'));
+      const box = ok ? await ui.ev('document.querySelector("[data-taskboth=orgapp]").textContent') : '';
+      check('タスクの一覧：両方あるときは、決裁箱に差つきで出る', /両方があります/.test(box) && /作り直された行/.test(box), box.slice(0, 200));
+      const rs = [await inv('company:taskRename', 'orgapp'), await inv('company:taskRestore', 'orgapp')];
+      check('タスクの一覧：両方あるときは、変える・戻すを断り、どちらのファイルも変えない', rs.every((r) => r && r.ok === false && /もうあります/.test(r.error)) && fs.readFileSync(nf, 'utf8') === body && fs.readFileSync(of, 'utf8').includes('作り直された行'), JSON.stringify(rs));
+      fs.unlinkSync(of);
+      await ui.ev('openCompany("orgapp")');
+      ok = await until(() => press('BACKLOG.md に戻す…')) && await until(() => fs.existsSync(of));
+      check('タスクの一覧：画面のボタンで BACKLOG.md に戻る（中身は同じ）', ok && !fs.existsSync(nf) && fs.readFileSync(of, 'utf8') === body);
+      await ui.ev('window.confirm = window.__confirm; true');
+      fs.rmSync(co, { recursive: true, force: true });
+      ui.close();
+    } else check('タスクの一覧：画面につながる', false);
+  }
+
   // ---- 組織のルールのファイル：人が「置く」を押した事業の作業フォルダにだけ書き、書き換えられていたら、起こす前に止める（画面が要る）
   const ruleFile = path.join(WORK, '.claude', 'rules', 'buildersloop-hub', 'hub-org-rules.md');
   if (rustNow) {

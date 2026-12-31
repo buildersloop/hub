@@ -751,7 +751,7 @@ pub struct Order {
     pub result: String,
     #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
     pub returns: u32,
-    /// 結びつけた BACKLOG の行（データ）
+    /// 結びつけた、タスクの一覧（TASK.md）の行（データ。欄の名前は前のまま）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub backlog: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_vec")]

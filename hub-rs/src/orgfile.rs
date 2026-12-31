@@ -104,7 +104,7 @@ fn file_text(rules: &str) -> String {
 
 /// 確かめられなかった（git に入っているかどうか、分からない）
 fn unsure(why: &str) -> anyhow::Error {
-    anyhow!("git に入っていないことを確かめられません（{why}）。組織のルールが外に出ないように、書きません")
+    anyhow!("git に入っていないことを確かめられません（{why}）")
 }
 
 /// git の index から、入っている名前を読む（版 2・3・4）。読めない形・分かれた index（split index）は Err。戻り値：（名前の並び・まとめられたフォルダの並び〔sparse index〕）
@@ -183,12 +183,12 @@ fn parse_index(b: &[u8], oid: usize) -> Result<(Vec<String>, Vec<String>)> {
     Ok((names, dirs))
 }
 
-/// 作業フォルダ（cwd）の Hub のファイルが、git に入っているか。git の中でなければ false。確かめられなければ Err
-/// 作業フォルダはリンクをたどった実際の場所で見て、いちばん近い .git（上のリポジトリの中のフォルダなら、その上の .git）の index と、そこからの場所でくらべる
-fn in_git(cwd: &Path) -> Result<bool> {
-    let cwd = PathBuf::from(Hub::real(&cwd.to_string_lossy()));
-    let file = DIRS.iter().fold(cwd, |p, d| p.join(d)).join(FILE);
-    for root in file.ancestors().skip(1) {
+/// index に入っている名前（リポジトリの根・名前の並び・まとめられたフォルダの並び）
+type GitNames = (PathBuf, Vec<String>, Vec<String>);
+
+/// フォルダ（start。実際の場所）から上へ見て、いちばん近い .git の index を読む。git の中でない・まだ何も入れていないリポジトリなら None。確かめられなければ Err
+fn git_names(start: &Path) -> Result<Option<GitNames>> {
+    for root in start.ancestors() {
         let g = root.join(".git");
         let meta = match std::fs::symlink_metadata(&g) {
             Ok(m) => m,
@@ -219,7 +219,7 @@ fn in_git(cwd: &Path) -> Result<bool> {
             Ok(m) if is_link_meta(&m) || !m.is_file() => return Err(unsure("index がリンクです")),
             Ok(m) => m,
             // まだ何も入れていないリポジトリ（index が無い）。指す先そのものが無いときは、確かめられない
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join("HEAD").is_file() => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir.join("HEAD").is_file() => return Ok(None),
             Err(_) => return Err(unsure("index を読めません")),
         };
         if m.len() > INDEX_MAX {
@@ -227,14 +227,44 @@ fn in_git(cwd: &Path) -> Result<bool> {
         }
         let b = std::fs::read(&idx).map_err(|_| unsure("index を読めません"))?;
         let (names, dirs) = index_names(&b)?;
-        let rel = file.strip_prefix(root).map_err(|_| unsure("場所が分かりません"))?.to_string_lossy().replace('\\', "/").to_lowercase();
-        if names.iter().any(|n| n.to_lowercase() == rel) {
-            return Ok(true);
-        }
-        if dirs.iter().any(|d| rel.starts_with(&d.to_lowercase())) {
-            return Err(unsure("index で、フォルダごとまとめられています〔sparse index〕"));
-        }
-        return Ok(false);
+        return Ok(Some((root.to_path_buf(), names, dirs)));
+    }
+    Ok(None)
+}
+/// リポジトリの根からの場所（区切りは /。小文字）
+fn git_rel(root: &Path, p: &Path) -> Result<String> {
+    Ok(p.strip_prefix(root).map_err(|_| unsure("場所が分かりません"))?.to_string_lossy().replace('\\', "/").to_lowercase())
+}
+const SPARSE: &str = "index で、フォルダごとまとめられています〔sparse index〕";
+
+/// 作業フォルダ（cwd）の Hub のファイルが、git に入っているか。git の中でなければ false。確かめられなければ Err
+/// 作業フォルダはリンクをたどった実際の場所で見て、いちばん近い .git（上のリポジトリの中のフォルダなら、その上の .git）の index と、そこからの場所でくらべる
+fn in_git(cwd: &Path) -> Result<bool> {
+    let cwd = PathBuf::from(Hub::real(&cwd.to_string_lossy()));
+    let dir = DIRS.iter().fold(cwd, |p, d| p.join(d));
+    let Some((root, names, dirs)) = git_names(&dir)? else { return Ok(false) };
+    let rel = git_rel(&root, &dir.join(FILE))?;
+    if names.iter().any(|n| n.to_lowercase() == rel) {
+        return Ok(true);
+    }
+    if dirs.iter().any(|d| rel.starts_with(&d.to_lowercase())) {
+        return Err(unsure(SPARSE));
+    }
+    Ok(false)
+}
+
+/// フォルダ（dir）の中のものが 1 つでも git に入っているか（company/ のタスクの一覧の名前を変える前に見る）。見方は in_git と同じ。確かめられなければ Err
+pub(crate) fn dir_in_git(dir: &Path) -> Result<bool> {
+    let dir = PathBuf::from(Hub::real(&dir.to_string_lossy()));
+    let Some((root, names, dirs)) = git_names(&dir)? else { return Ok(false) };
+    let rel = git_rel(&root, &dir)?;
+    // そのフォルダ自身がリポジトリの根なら、入っているものは、どれも中のもの
+    let head = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+    if names.iter().chain(&dirs).any(|n| n.to_lowercase().starts_with(&head)) {
+        return Ok(true);
+    }
+    if dirs.iter().any(|d| head.starts_with(&d.to_lowercase())) {
+        return Err(unsure(SPARSE));
     }
     Ok(false)
 }
@@ -616,7 +646,7 @@ impl Hub {
         let f = DIRS.iter().fold(cwd.to_path_buf(), |p, d| p.join(d)).join(FILE);
         // git に入っていないことを、先に確かめる（フォルダも作らない）
         rules_dir(cwd, false)?;
-        if in_git(cwd)? {
+        if in_git(cwd).map_err(|e| anyhow!("{e}。組織のルールが外に出ないように、書きません"))? {
             bail!("{} は、もう git に入っています。組織のルールが外に出ないように、書きません（先に git から外してください：git rm --cached）", f.display());
         }
         let (dir, key) = (rules_dir(cwd, true)?, dir_key(&b.cwd));
@@ -935,7 +965,7 @@ fn notify_text(rules: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::company::tests::mk_co_hub;
     use std::process::Command;
@@ -1097,7 +1127,7 @@ mod tests {
     }
 
     /// 試験用の index を作る（名前・mode）。版 4 は、前の名前との差で詰める
-    fn index(ver: u32, oid: usize, names: &[(&str, u32)], ext: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    pub(crate) fn index(ver: u32, oid: usize, names: &[(&str, u32)], ext: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
         let mut b = b"DIRC".to_vec();
         b.extend(ver.to_be_bytes());
         b.extend((names.len() as u32).to_be_bytes());
@@ -1166,6 +1196,44 @@ mod tests {
         for b in [&b""[..], b"DIRC", b"PACK\0\0\0\x02", &index(5, 20, &names, &[]), &index(1, 20, &names, &[])] {
             assert!(index_names(b).is_err());
         }
+    }
+
+    /// フォルダの中のものが 1 つでも入っているか（company/ のタスクの一覧の名前を変える前に見る）
+    #[test]
+    fn folder_in_git_is_seen_from_the_nearest_repository() {
+        let (hub, d) = mk_co_hub("huborgf-dir-");
+        let c = cwd(&hub, "alpha");
+        let dir = c.join("company");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = 0o100644;
+        let repo = |root: &Path, names: &[(&str, u32)]| {
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            std::fs::write(root.join(".git").join("HEAD"), "x").unwrap();
+            let ext: &[(&[u8; 4], &[u8])] = if names.iter().any(|(_, m)| *m == 0o040000) { &[(b"sdir", b"")] } else { &[] };
+            std::fs::write(root.join(".git").join("index"), index(3, 20, names, ext)).unwrap();
+        };
+        assert!(!dir_in_git(&dir).unwrap(), "git の中でない");
+        repo(&c, &[("companyx/a", f), ("z/company/a", f)]);
+        assert!(!dir_in_git(&dir).unwrap());
+        repo(&c, &[("COMPANY/tasks/1_TASK.md", f)]);
+        assert!(dir_in_git(&dir).unwrap());
+        // まとめられたフォルダ：中のもの・それ自身なら「入っている」、上がまとめられていれば確かめられない
+        for n in ["company/", "company/reports/"] {
+            repo(&c, &[(n, 0o040000)]);
+            assert!(dir_in_git(&dir).unwrap(), "{n}");
+        }
+        // 上のリポジトリの中のフォルダ
+        std::fs::remove_dir_all(c.join(".git")).unwrap();
+        repo(&d, &[("work-alpha/company/BACKLOG.md", f)]);
+        assert!(dir_in_git(&dir).unwrap());
+        repo(&d, &[("work-alpha/", 0o040000)]);
+        assert!(dir_in_git(&dir).unwrap_err().to_string().contains("sparse index"));
+        // company/ 自身がリポジトリ
+        repo(&dir, &[]);
+        assert!(!dir_in_git(&dir).unwrap());
+        repo(&dir, &[("BACKLOG.md", f)]);
+        assert!(dir_in_git(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -1032,6 +1032,12 @@ mod tests {
             "chatapprove",
             "write_ordered",
             "company_add_task",
+            // タスクの一覧の名前（BACKLOG.md → TASK.md）を変える・戻す・ようすを見る も、人の画面だけ
+            "company_task_rename",
+            "company_task_restore",
+            "company_task_files",
+            "company_task_move",
+            "company:task",
             "company_set_stop",
             "company_set_global_stop",
             "company_install",

@@ -1567,6 +1567,57 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
+  // タスクの一覧の名前（BACKLOG.md → TASK.md。hub-rs/ui/tasklist.js）
+  const taskUi = (replies, yes = true) => {
+    const vm = require('vm');
+    const ui = path.join(__dirname, '..', 'hub-rs', 'ui');
+    const log = { sent: [], toast: [], asked: [] };
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), append(...k) { this.kids.push(...k); }, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
+    const ctx = vm.createContext({ el: mk, coH: (t) => mk('div', { textContent: t }), ibNone: () => mk('div', { textContent: 'なし' }), ibErr: (w, e) => mk('div', { textContent: `${w}：${e}` }), api() {}, openCompany() {}, coFocus: '',
+      goneBox: (g, t) => mk('div', { textContent: `${t}：${g.join('／')}` }), toast: (t) => log.toast.push(t), confirm: (t) => { log.asked.push(t); return yes; },
+      window: { hub: { invoke: async (...a) => { log.sent.push(a); return replies[a[1]] && a[0] === 'company:taskFiles' ? replies[a[1]] : { ok: true, value: { to: a[0] === 'company:taskRename' ? 'TASK.md' : 'BACKLOG.md' } }; } } } });
+    vm.runInContext(['linediff.js', 'tasklist.js'].map((x) => fs.readFileSync(path.join(ui, x), 'utf8')).join('\n') + '\n;Object.assign(globalThis, { taskNameRow, taskBothBox, taskListInfo, taskRenameList, taskBothInbox });', ctx);
+    const btns = (n) => [n].flat().flatMap((k) => (k.tag === 'button' ? [k] : btns(k.kids || [])));
+    return { ...ctx, log, btns };
+  };
+  await checkAsync('タスクの一覧の名前：前の名前なら「TASK.md に変える」、新しい名前なら「戻す」。git に入っている・確かめられない・両方あるときは、ボタンを出さない', async () => {
+    const F = (o) => ({ id: 'a', name: 'A', both: false, git: false, gitWhy: '', ...o });
+    let u = taskUi({}), done = 0;
+    let b = u.btns(u.taskNameRow(F({ file: 'BACKLOG.md' }), () => { done++; }));
+    assert.deepStrictEqual(b.map((x) => x.textContent), ['TASK.md に名前を変える…']);
+    await b[0].onclick();
+    assert.ok(done === 1 && JSON.stringify(u.log.sent) === '[["company:taskRename","a"]]' && /CLAUDE\.md/.test(u.log.asked[0]) && /組織のルール/.test(u.log.asked[0]), JSON.stringify(u.log));
+    b = u.btns(u.taskNameRow(F({ file: 'TASK.md' }), () => { done++; }));
+    assert.deepStrictEqual(b.map((x) => x.textContent), ['BACKLOG.md に戻す…']);
+    await b[0].onclick();
+    assert.ok(done === 2 && u.log.sent[1][0] === 'company:taskRestore');
+    // やめたら、送らない
+    u = taskUi({}, false);
+    await u.btns(u.taskNameRow(F({ file: 'BACKLOG.md' }), () => { done++; }))[0].onclick();
+    assert.ok(done === 2 && u.log.sent.length === 0);
+    const inGit = u.taskNameRow(F({ file: 'BACKLOG.md', git: true }));
+    assert.ok(u.btns(inGit).length === 0 && inGit[0].text.includes('git mv company/BACKLOG.md company/TASK.md'), inGit[0].text);
+    const unsure = u.taskNameRow(F({ file: 'BACKLOG.md', git: null, gitWhy: 'わけ' }));
+    assert.ok(u.btns(unsure).length === 0 && unsure[0].text.includes('わけ'));
+    for (const o of [{ file: 'TASK.md', git: true }, { file: 'TASK.md', both: true }, { file: '' }]) assert.strictEqual(u.taskNameRow(F(o)).length, 0, JSON.stringify(o));
+  });
+  await checkAsync('タスクの一覧が 2 つある事業：決裁箱に数え、BACKLOG.md にだけある行と差を出す。名前を変える所には、前の名前の事業だけを並べる', async () => {
+    const files = { a: { ok: true, value: { id: 'a', name: 'A', file: 'TASK.md', both: true, git: false, task: '共通\n新しい行', old: '共通\n古い行' } }, b: { ok: true, value: { id: 'b', name: 'B', file: 'BACKLOG.md', both: false, git: false } }, d: { ok: false, error: 'だめ' } };
+    const live = [{ id: 'a', name: 'A', taskFile: 'TASK.md', taskBoth: true }, { id: 'b', name: 'B', taskFile: 'BACKLOG.md', taskBoth: false }, { id: 'c', name: 'C', taskFile: 'TASK.md', taskBoth: false }, { id: 'd', name: 'D', taskFile: 'BACKLOG.md', taskBoth: false }];
+    const u = taskUi(files);
+    const ib = await u.taskBothInbox(live);
+    assert.strictEqual(ib.count, 1);
+    const t = ib.kids[0].text;
+    assert.ok(t.includes('BACKLOG.md にだけある行：古い行') && t.includes('+ 新しい行') && t.includes('- 古い行') && /TASK\.md だけ/.test(t), t);
+    assert.deepStrictEqual(u.btns(ib.kids[0]).map((x) => x.textContent), ['フォルダを開く'], '消す・まとめるボタンは無い');
+    assert.strictEqual((await u.taskBothInbox([live[1]])).count, 0);
+    const list = await u.taskRenameList(live);
+    const lt = list.map((x) => x.text).join('｜');
+    assert.ok(lt.includes('前の名前のままの事業 2') && lt.includes('だめ') && u.btns(list).length === 1, lt);
+    assert.strictEqual((await u.taskRenameList([live[0], live[2]])).length, 0);
+    assert.strictEqual((await u.taskListInfo('a'))[0].dataset.taskboth, 'a');
+    assert.strictEqual(inboxUi().coBadge({ pending: 0, plans: 0, proposals: 0, claudemd: 0, asks: 0, unverified: 0, tasks: 1 }).text, '🏛 経営 📥1（一覧 1）');
+  });
   await checkAsync('組織のルールのファイル：起こすのが止まったら、人に聞き、よければ同じ操作をもう一度送る。やめたら、送らない', async () => {
     const sent = [], asked = [];
     let answers = [], replies = [];
