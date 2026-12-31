@@ -92,8 +92,20 @@ fn not_for_file(rules: &str) -> Option<(usize, &'static str)> {
 }
 
 /// ファイルに書くルールの文：組織のルールと、そのあとに全社の必ず守るルール（RULES.md の、持ち主が確かめた控え。確かめていなければ足さない。crules.rs）
+/// 組織のルールのファイルに書く字：組織のルールと、全社のルールの控え。控えに、作業フォルダのファイルへ書けない字があるときは、
+/// 組織のルールの分だけ（控えのせいで、組織のルールの直しまで書けなくならないように。わけは rules_file_skip で画面に出す）
 fn file_rules(d: &Data) -> String {
-    format!("{}{}", d.settings.org_rules, crate::crules::rules_file_section(d))
+    let sec = crate::crules::rules_file_section(d);
+    if not_for_file(&sec).is_some() {
+        return d.settings.org_rules.clone();
+    }
+    format!("{}{sec}", d.settings.org_rules)
+}
+
+/// 全社のルールの控えを、組織のルールのファイルに書いていないわけ（書いていれば None）
+pub(crate) fn rules_file_skip(d: &Data) -> Option<String> {
+    let sec = crate::crules::rules_file_section(d);
+    not_for_file(&sec).map(|(_, what)| format!("全社のルール（RULES.md の、確かめた控え）に、{what}があるので、作業フォルダの組織のルールのファイルには、組織のルールの分だけを書いています（自己紹介・最初の指示には配っています。RULES.md から外して確かめ直すと、ファイルにも足します）"))
 }
 
 /// ファイルの中身
@@ -552,7 +564,8 @@ impl Hub {
                 json!({ "id": b.id, "name": clean_label(&b.name, 60), "archived": b.archived, "state": st.key(), "warn": st.warn(), "label": label_of(st, &why), "file": file, "blocks": st.blocks(), "refused": refused, "at": rec.map(|r| r.at).unwrap_or(0), "passes": rec.map(|r| r.passes.iter().map(|p| json!({ "at": p.at, "seen": cut_seen(&p.seen) })).collect::<Vec<_>>()).unwrap_or_default() })
             })
             .collect();
-        json!({ "items": items, "warn": warn, "running": self.org_rules_targets().len() })
+        let skip = rules_file_skip(&self.store.data.lock());
+        json!({ "items": items, "warn": warn, "running": self.org_rules_targets().len(), "rulesSkip": skip })
     }
 
     /// 置く・置き直す（人が画面で押した事業だけ）

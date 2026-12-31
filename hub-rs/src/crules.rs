@@ -30,6 +30,11 @@ pub struct RulesCopy {
     pub text: String,
 }
 
+/// 控えはあるのに、配れない形（字と指紋が合わない・形が違う など）。「まだ確かめていない」とは分けて出す
+pub(crate) fn rules_broken(d: &Data) -> bool {
+    d.extra.contains_key(KEY) && rules_copy(d).is_none()
+}
+
 /// 配ってよい控え。無い・形が違う・空・字と指紋が合わない・見えない文字がある・長すぎるときは None（配らない）
 pub(crate) fn rules_copy(d: &Data) -> Option<RulesCopy> {
     let c: RulesCopy = serde_json::from_value(d.extra.get(KEY)?.clone()).ok()?;
@@ -104,6 +109,8 @@ impl Hub {
     /// base：画面で読み込んだときのファイルの中身（そのあとに、ほかで変わっていたら、上書きしない）
     pub fn company_set_rules(&self, text: &str, base: Option<&str>) -> Result<Value> {
         let b = self.rules_biz()?;
+        // base は必ず受ける（無いファイルを開いた画面は ""。開いたあとに AI が書いたものを、気づかずに上書きしない）
+        let base = base.ok_or_else(|| anyhow!("画面に出した RULES.md の中身が届いていません。開き直してから、保存してください"))?;
         // 見えない文字は、除いて保存する（見た目と中身をそろえる。目標と同じ）
         let cleaned = strip_invisible(no_bom(text)).replace("\r\n", "\n");
         if cleaned.trim().is_empty() {
@@ -113,11 +120,9 @@ impl Hub {
         if n > RULES_MAX {
             bail!("全社のルールは {RULES_MAX} 文字まで（いま {n} 文字）");
         }
-        if let Some(base) = base {
-            let cur = self.company_read_for_edit(&b, &[FILE])?;
-            if no_bom(cur.as_deref().unwrap_or("")).replace("\r\n", "\n") != no_bom(base).replace("\r\n", "\n") {
-                bail!("RULES.md が、開いたあとに変わりました（ほかで書き換えられました）。開き直してから、保存してください");
-            }
+        let cur = self.company_read_for_edit(&b, &[FILE])?;
+        if no_bom(cur.as_deref().unwrap_or("")).replace("\r\n", "\n") != no_bom(base).replace("\r\n", "\n") {
+            bail!("RULES.md が、開いたあとに変わりました（ほかで書き換えられました）。開き直してから、保存してください");
         }
         self.company_write(&b, FILE, &cleaned)?;
         self.rules_record(&cleaned);
@@ -149,9 +154,20 @@ impl Hub {
 
     /// 確かめたあとのファイルのようす（決裁箱・company_overview）。全社の事業が無ければ None
     pub(crate) fn company_rules_verified(&self) -> Option<bool> {
+        self.rules_biz().ok()?;
         let copy = rules_copy(&self.store.data.lock());
         copy.as_ref()?;
         verified_of(copy.as_ref(), &self.rules_file())
+    }
+
+    /// 控えが壊れていて配っていない（決裁箱・company_overview）。全社の事業が無ければ false
+    pub(crate) fn company_rules_broken(&self) -> bool {
+        self.rules_biz().is_ok() && rules_broken(&self.store.data.lock())
+    }
+
+    /// 決裁箱の数：確かめたあとに変わった・控えが壊れている（どちらも、持ち主が見て確かめ直すもの）
+    pub(crate) fn company_rules_badge(&self) -> usize {
+        usize::from(self.company_rules_verified() == Some(false) || self.company_rules_broken())
     }
 
     /// company_get（全社の事業）に足す。MCP（ui=false）：控えの字（見出しの記号は除く）・rulesVerified・rulesAt。
@@ -163,7 +179,11 @@ impl Hub {
         o.insert("rules".into(), json!(copy.as_ref().map(|c| if ui { c.text.clone() } else { data_text(&c.text, RULES_MAX) }).unwrap_or_default()));
         o.insert("rulesVerified".into(), v.map(Value::Bool).unwrap_or(Value::Null));
         o.insert("rulesAt".into(), copy.as_ref().map(|c| json!(c.at)).unwrap_or(Value::Null));
+        // 控えはあるのに配れない形（null の「まだ確かめていない」とは別）
+        o.insert("rulesBroken".into(), json!(rules_broken(&self.store.data.lock())));
         if ui {
+            // 組織のルールのファイルに、控えを書いていないわけ（書いていれば null）
+            o.insert("rulesFileSkip".into(), json!(crate::orgfile::rules_file_skip(&self.store.data.lock())));
             match &file {
                 Ok(t) => {
                     o.insert("rulesFile".into(), t.as_deref().map(|x| json!(no_bom(x))).unwrap_or(Value::Null));
@@ -337,12 +357,79 @@ mod tests {
         names.sort();
         assert_eq!(names, vec![".gitignore", "hub-org-rules.md"], "ファイルは増やさない");
         assert_eq!(hub.org_files()["items"].as_array().unwrap().iter().find(|x| x["id"] == json!("alpha")).unwrap()["state"], json!("ok"));
-        // 作業フォルダのファイルに書けない字（メールのアドレスなど）が控えにあれば、書かない（理由を出す）
+        // 作業フォルダのファイルに書けない字（メールのアドレスなど）が控えにあれば、ファイルには組織のルールの分だけを書き、わけを画面に出す
+        let state = || hub.org_files()["items"].as_array().unwrap().iter().find(|x| x["id"] == json!("alpha")).unwrap()["state"].clone();
         std::fs::write(rules_path(&hub), "連絡は someone@mail.test へ\n").unwrap();
         hub.company_ack_rules(Some("連絡は someone@mail.test へ\n")).unwrap();
-        assert!(!std::fs::read_to_string(&own).unwrap().contains("someone"), "書き直さない");
+        let f = std::fs::read_to_string(&own).unwrap();
+        assert!(f.contains("組織のルールの字") && !f.contains("someone") && !f.contains("全社の必ず守るルール"), "{f}");
+        let skip = hub.org_files()["rulesSkip"].as_str().unwrap_or_default().to_string();
+        assert!(skip.contains("メールのアドレス") && skip.contains("組織のルールの分だけ"), "{skip}");
+        assert!(hub.company_get("beta", 1, true).unwrap()["rulesFileSkip"].as_str().unwrap_or_default().contains("組織のルールの分だけ"));
+        assert!(hub.company_rules_block().contains("someone@mail.test"), "自己紹介・最初の指示には配る");
+        assert_eq!(state(), json!("ok"));
+        hub.org_file_place("alpha", By::Human).unwrap();
+        // そのあとに組織のルールを直しても、組織のルールの分は書き直す（古いままにしない）
+        hub.set_org_rules("組織のルールの新しい字").unwrap();
+        let f = std::fs::read_to_string(&own).unwrap();
+        assert!(f.contains("組織のルールの新しい字") && !f.contains("someone"), "{f}");
+        assert_eq!(state(), json!("ok"));
+        // 書けない字を外して確かめ直すと、ファイルにも足し、わけは消える
+        std::fs::write(rules_path(&hub), R1).unwrap();
+        hub.company_ack_rules(Some(R1)).unwrap();
+        let f = std::fs::read_to_string(&own).unwrap();
+        assert!(f.contains("組織のルールの新しい字") && f.contains("## 全社の必ず守るルール（RULES.md。") && f.trim_end().ends_with("- ルール 1：指示書を読む"), "{f}");
+        assert!(hub.org_files()["rulesSkip"].is_null() && hub.company_get("beta", 1, true).unwrap()["rulesFileSkip"].is_null());
+        // 組織のルールそのものに書けない字があれば、いまどおり書かない（わけを出す）
+        hub.set_org_rules("連絡は owner@mail.test へ").unwrap();
         let e = hub.org_file_place("alpha", By::Human).unwrap_err().to_string();
-        assert!(e.contains("全社のルール（RULES.md の、確かめた控え）に、メールのアドレス"), "{e}");
+        assert!(e.contains("組織のルールの 1 行目に、メールのアドレス"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 控えが壊れた（字と指紋が合わない）・base の無い保存・全社の事業を外したとき
+    #[test]
+    fn broken_copy_missing_base_and_no_hq_are_shown_apart() {
+        let (hub, d) = mk_co_hub("hub-crules4-");
+        hub.company_set_hq("beta", None).unwrap();
+        let p = rules_path(&hub);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // base が届かなければ保存しない。無いファイルを開いた画面の base は ""：そのあとに AI が書いていたら、上書きしない
+        assert!(ipc(&hub, "company:setRules", &[json!(R1)]).unwrap_err().to_string().contains("届いていません"));
+        assert!(ipc(&hub, "company:setRules", &[json!(R1), Value::Null]).unwrap_err().to_string().contains("届いていません"));
+        std::fs::write(&p, "AI が書いた字\n").unwrap();
+        assert!(ipc(&hub, "company:setRules", &[json!(R1), json!("")]).unwrap_err().to_string().contains("開いたあとに変わりました"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "AI が書いた字\n");
+        std::fs::remove_file(&p).unwrap();
+        ipc(&hub, "company:setRules", &[json!(R1), json!("")]).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), R1);
+        let badge = || {
+            *hub.company_badge_cache.lock() = None;
+            hub.company_badge()["rules"].clone()
+        };
+        assert_eq!(badge(), json!(0));
+        // 控えの字だけを書き換えた（字と指紋が合わない）：配らず、「まだ確かめていない」とは別に出し、決裁箱に数える
+        hub.store.data.lock().extra.get_mut(KEY).unwrap()["text"] = json!("書き換えた字");
+        assert_eq!(hub.company_rules_block(), "");
+        for ui in [false, true] {
+            let g = hub.company_get("beta", 1, ui).unwrap();
+            assert!(g["rulesVerified"].is_null() && g["rulesBroken"] == json!(true), "{g}");
+        }
+        assert_eq!(hub.company_overview(false)["rulesBroken"], json!(true));
+        assert_eq!(badge(), json!(1));
+        // 確かめ直すと直る
+        ipc(&hub, "company:ackRules", &[json!(R1)]).unwrap();
+        assert_eq!(hub.company_get("beta", 1, false).unwrap()["rulesBroken"], json!(false));
+        assert_eq!(badge(), json!(0));
+        // 全社の事業の指定を外す：控えがあっても、ようすは null・決裁箱は 0（上の印と決裁箱を食い違わせない）
+        std::fs::write(&p, "変えた字\n").unwrap();
+        assert_eq!(badge(), json!(1));
+        hub.company_set_hq("", None).unwrap();
+        let ov = hub.company_overview(false);
+        assert!(ov["rulesVerified"].is_null() && ov["rulesBroken"] == json!(false), "{ov}");
+        assert_eq!(badge(), json!(0));
+        hub.store.data.lock().extra.get_mut(KEY).unwrap()["text"] = json!("壊れた字");
+        assert_eq!(badge(), json!(0), "全社の事業が無ければ、壊れた控えも数えない");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

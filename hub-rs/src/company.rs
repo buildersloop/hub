@@ -1942,6 +1942,8 @@ impl Hub {
             "agentLimits": self.agent_limits_info(),
             // 全社の必ず守るルール（RULES.md）：true 確かめた控えとファイルが同じ／false 確かめたあとに変わった（配るのは控えのまま）／null まだ確かめていない（配らない）
             "rulesVerified": self.company_rules_verified(),
+            // 控えはあるのに配れない形（字と指紋が合わない など。配っていない。持ち主が確かめ直す）
+            "rulesBroken": self.company_rules_broken(),
         });
         // 会話での承認の「入・切」（人の画面だけ。切り替えるボタンに使う）
         if ui {
@@ -2114,7 +2116,7 @@ impl Hub {
             // V10.1：オーナーがまだ決めていない組織の変更案の数（「🏛 経営」の印。中身は、人の画面の org:proposals で読む）
             "proposals": self.org_proposals_open(),
             // RULES.md が、持ち主が確かめたあとに変わった（1 か 0。決裁箱で差を見て、確かめ直すか、控えの字で書き戻す）
-            "rules": usize::from(self.company_rules_verified() == Some(false)),
+            "rules": self.company_rules_badge(),
         });
         *self.company_badge_cache.lock() = Some((now_ms(), v.clone()));
         v

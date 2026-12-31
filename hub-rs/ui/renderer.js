@@ -1174,7 +1174,8 @@ function coRulesBox(c, after) {
   const file = c.rulesFile == null ? null : String(c.rulesFile), copy = String(c.rules || '');
   const dr = coRulesDraft.d;
   const ta = el('textarea', { className: 'cogoals', value: dr ? dr.text : (file ?? copy), spellcheck: false });
-  ta.oninput = () => { coRulesDraft.d = { text: ta.value, base: coRulesDraft.d ? coRulesDraft.d.base : file }; };
+  // 保存の base：画面に出したファイルの中身（無いファイルは ""。null は渡さない。開いたあとに書かれたものを上書きしないため）
+  ta.oninput = () => { coRulesDraft.d = { text: ta.value, base: coRulesDraft.d ? coRulesDraft.d.base : (file ?? '') }; };
   const run = async (ask, ch, args, msg) => {
     if (!confirm(ask)) return;
     const r = await window.hub.invoke(ch, ...args);
@@ -1182,7 +1183,8 @@ function coRulesBox(c, after) {
     delete coRulesDraft.d; toast(msg); after();
   };
   const at = c.rulesAt ? new Date(c.rulesAt).toLocaleString() : '';
-  const state = c.rulesVerified === true ? el('div', { className: 'codim', textContent: `あなたが ${at} に確かめた版を、全セッションに配っています（自己紹介・最初の指示・組織のルールのファイルの、組織のルールのすぐあと。次に起動・再開したときから）。` })
+  const state = c.rulesBroken ? el('div', { className: 'costop', textContent: '⚠ Hub に控えた字が壊れています（字と指紋が合わない など）。いまは、どのセッションにも配っていません。中身を見て「保存して確かめる」か「いまのファイルを確かめる」で、確かめ直してください。' })
+    : c.rulesVerified === true ? el('div', { className: 'codim', textContent: `あなたが ${at} に確かめた版を、全セッションに配っています（自己紹介・最初の指示・組織のルールのファイルの、組織のルールのすぐあと。次に起動・再開したときから）。` })
     : c.rulesVerified === false ? el('div', { className: 'costop', textContent: `⚠ RULES.md が、${at} に確かめたあとに変わりました。配っているのは、確かめた版のままです。下の差を見て、いまのファイルを確かめ直すか、確かめた字でファイルを書き戻してください。` })
       : el('div', { className: 'costop', textContent: 'まだ確かめていません（いまは、どのセッションにも配っていません）。中身を見て「保存して確かめる」か「いまのファイルを確かめる」を押すと、その字を全セッションに配ります。' });
   let diff = [];
@@ -1198,6 +1200,7 @@ function coRulesBox(c, after) {
   const cando = file != null && c.rulesVerified !== true && !dr && !c.rulesFileInvisible;
   return [state,
     c.rulesFileError ? el('div', { className: 'costop', textContent: `RULES.md を読めません：${c.rulesFileError}` }) : '',
+    c.rulesFileSkip ? el('div', { className: 'costop', textContent: `⚠ ${c.rulesFileSkip}` }) : '',
     c.rulesFileInvisible ? el('div', { className: 'costop', textContent: '⚠ RULES.md に、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、「いまのファイルを確かめる」は使えません。中身を見て「保存して確かめる」と、見えない文字を除いて保存します。' }) : '',
     dr && dr.base !== file ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、RULES.md が変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
       : dr ? el('div', { className: 'codim', textContent: '（保存していない書きかけがあります）' }) : '',
@@ -1205,7 +1208,7 @@ function coRulesBox(c, after) {
     el('div', { className: 'codim', textContent: `組織のルールと食い違うときは、組織のルールが先です（RULES.md で、組織のルールの例外は作れません）。${c.rulesMax} 文字まで。` }),
     ta,
     el('div', { className: 'corow' },
-      el('button', { className: 'on', textContent: '保存して確かめる', onclick: () => run('この字を RULES.md に保存して、あなたが確かめた版として、全セッションに配ります（次に起動・再開したときから）。よいですか？', 'company:setRules', [ta.value, dr ? dr.base : file], '保存して、確かめました') }),
+      el('button', { className: 'on', textContent: '保存して確かめる', onclick: () => run('この字を RULES.md に保存して、あなたが確かめた版として、全セッションに配ります（次に起動・再開したときから）。よいですか？', 'company:setRules', [ta.value, (dr ? dr.base : file) ?? ''], '保存して、確かめました') }),
       dr ? el('button', { textContent: '書きかけを捨てる', onclick: () => { delete coRulesDraft.d; after(); } }) : '',
       cando ? el('button', { textContent: 'いまのファイルを確かめる', title: '上に出ているいまの RULES.md を、あなたが確かめた版として記録し、配ります', onclick: () => run('いまの RULES.md（上に出ている字）を、あなたが確かめた版として、全セッションに配ります。よいですか？', 'company:ackRules', [file], '確かめました') }) : '',
       c.rulesVerified === false && copy && !dr ? el('button', { textContent: '確かめた字でファイルを書き戻す', onclick: () => run('RULES.md を、あなたが前に確かめた字で書き戻します（いまのファイルの変更は消えます）。よいですか？', 'company:setRules', [copy, file ?? ''], '書き戻しました') }) : ''),
