@@ -12,7 +12,7 @@ use regex::Regex;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use crate::company::dept_def;
+use crate::company::{dept_def, RULE4_HEAD, RULE5_HEAD, RULE6_LINE};
 use crate::guard::is_approval_only;
 use crate::hub::{By, CreateArgs, Hub, OfficeTalk, LAUNCH_EFFORTS};
 use crate::org::{head_label, unit_name, OrgRole};
@@ -1258,7 +1258,7 @@ impl Hub {
                         push_hist(x, &me, "pass", &format!("{} を通過{}", gate_label(&cur), if note.is_empty() { String::new() } else { format!("：{note}") }));
                     }
                     if next == "review" {
-                        format!("根の指示 #{} は、すべての工程を通過し、「社長の確認」になりました", r.id)
+                        format!("根の指示 #{} は、すべての工程を通過し、「社長の確認」になりました。社長へ、session_send の order（act=about・ref={}）で短く知らせてください（全社のルール 4）", r.id, r.id)
                     } else {
                         format!("根の指示 #{} は、次の工程（{}）へ進みました。{}への引き継ぎを、session_send の order（act=instruct・parent={}・gate={}）で出してください", r.id, gate_label(&next), head_label(&next), r.id, next)
                     }
@@ -1825,6 +1825,9 @@ impl Hub {
                 lines.push(BACKGROUND_BLOCK.into());
                 lines.push("- 自分の工程の子がすべて閉じたら、order_update の pass（通過。ref は根の番号）。次の工程があれば、その部門長へ引き継ぎ：session_send に order={act:\"instruct\", parent:根の番号, gate:\"次の工程（qa・security）\", title, done_when}。".into());
                 lines.push("- 2 つ目以降の工程で、前の工程のやり直しが要るときは、order_update の return（ref は根の番号。根は最初の工程へ戻る）。".into());
+                lines.push(RULE4_HEAD.into());
+                lines.push(RULE5_HEAD.into());
+                lines.push(RULE6_LINE.into());
             }
             OrgRole::Chief { .. } => {
                 lines.push("- 受けた【指示】は、まず order_update の start（着手）。".into());
@@ -1835,12 +1838,14 @@ impl Hub {
                 lines.push("- 課員が同時に持つ指示は 1 件だけ。いまの課員に次の指示を出すときは、前の指示が閉じてから、session_send に order={act:\"instruct\", parent, title, done_when}。".into());
                 lines.push("- 課員の【報告】は、確かめて order_update の ok（完了）か return（差し戻し。note に理由）。".into());
                 lines.push("- 自分の指示が終わったら、部門長へ報告：session_send に order={act:\"report\", ref:受けた指示の番号, result:\"done\"・\"partial\"・\"failed\"} を付ける（done は、子の指示がすべて閉じてから）。".into());
+                lines.push(RULE6_LINE.into());
             }
             OrgRole::Member { .. } => {
                 lines.push("- 受けた【指示】は、まず order_update の start（着手）。同時に持つ指示は 1 件だけ。".into());
                 lines.push(RULE1_BLOCK.into());
                 lines.push("- 終わったら、課長へ報告：session_send に order={act:\"report\", ref:指示の番号, result:\"done\"（完了）・\"partial\"（一部）・\"failed\"（できなかった）} を付け、本文に、変えたこと・確かめたこと・残ったことを短く書く。".into());
                 lines.push("- 担当（duty）は、課長が付けた表示用のデータ。".into());
+                lines.push(RULE6_LINE.into());
             }
             _ => return String::new(),
         }
@@ -2501,6 +2506,76 @@ mod tests {
         let tm = hub.identity_text(&hub.session(&t.member).unwrap());
         assert!(tm.contains("act:\"report\"") && !tm.contains("課員を作る"), "{tm}");
         let _ = (t.qa_head, t.qu);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 全社のルール 4〜6：役の字に、要るときだけの報告（4）・仕事を絞る（5）・小さい直しの通し方（6）が入り、古い「3 行で知らせる」と事業計画シートが無い。
+    /// 名指しの承認・権限の確認の画面・秘密の扱いの字は、前と同じ（決まった字で固定する）
+    #[test]
+    fn role_texts_follow_company_rules_4_to_6() {
+        let (hub, d) = mk_hub("hub-ord-r46-");
+        // 組織のルール（持ち主の字）は、Hub が手を加えずに、自己紹介の最後に渡す
+        let owner = "名指しの承認は、何を・どこへ、を特定した持ち主の言葉だけ。\n権限の確認の画面は、AI が代わりに押さない。";
+        hub.store.data.lock().settings.org_rules = owner.into();
+        let t = mk_t(&hub);
+        let txt = |id: &str| hub.identity_text(&hub.session(id).unwrap());
+        let (tp, th, tc, tm) = (txt(&t.pres), txt(&t.dev_head), txt(&t.chief), txt(&t.member));
+        for (who, tx) in [("社長", &tp), ("部門長", &th), ("課長", &tc), ("課員", &tm)] {
+            for gone in ["3 行で知らせる", "結果を 3 行で", "計画シート"] {
+                assert!(!tx.contains(gone), "{who} に「{gone}」が残っている：{tx}");
+            }
+            assert!(tx.contains(RULE6_LINE), "{who} にルール 6：{tx}");
+            assert!(tx.contains("全社のルール 4"), "{who} にルール 4：{tx}");
+            assert!(tx.ends_with(&format!("【組織のルール（持ち主が決めたもの。必ず守る）】\n{owner}")), "{who}：組織のルールは、そのまま");
+            assert!(crate::guard::permission_words_in(tx).is_empty(), "{who}");
+        }
+        // 社長：オーナーへは 1 日 2 回のまとめと手が要るときだけ・指紋はお金・公開・本番だけ・根は 1 つの事業で 3 件・毎週片付ける・予約。頼みの形式の【報告】も 3 つの場合だけ
+        for must in [
+            "全社のルール 4〜6",
+            "オーナーへの報告は、1 日 2 回のまとめ",
+            "ファイルの指紋（sha256 の照らし）を求める・書くのは、お金・公開・本番の承認のときだけ",
+            "開いているものを 1 つの事業で 3 件まで",
+            "毎週片付ける",
+            "自分の予約で起こす",
+            "【報告】社長の確認になったとき（台帳で分かる）・止めたとき・オーナーの手が要るときだけ",
+        ] {
+            assert!(tp.contains(must), "社長：{must}");
+        }
+        assert!(!tp.contains(RULE4_HEAD) && !tp.contains(RULE5_HEAD));
+        // 部門長：ルール 4・5・6。課長・課員：ルール 6 だけ（部門長のルール 4 の字と、ルール 5 は渡さない）
+        assert!(th.contains(RULE4_HEAD) && th.contains(RULE5_HEAD), "{th}");
+        for tx in [&tc, &tm] {
+            assert!(!tx.contains(RULE4_HEAD) && !tx.contains(RULE5_HEAD), "{tx}");
+        }
+        // 部門の決まりの返し方：台帳で返し、上への別の知らせは要るときだけ。秘書・前の版の社長には足さない
+        for k in ["dev", "qa", "security", "marketing"] {
+            assert!(dept_def(k).unwrap().rules.contains(crate::company::REPORT_TO), "{k}");
+        }
+        for k in ["secretary", "lead"] {
+            assert!(!dept_def(k).unwrap().rules.contains("全社のルール"), "{k}");
+        }
+        // 社長の確認になったときの返事は、社長へ知らせることを教える（合格の通過は、台帳のメモだけ）
+        let (r, c) = root_and_child(&hub, &t);
+        ok(&upd(&hub, &t.chief, c, "start"));
+        ok(&send(&hub, &t.chief, &t.dev_head, "済み", json!({ "act": "report", "ref": c, "result": "done" })));
+        ok(&upd(&hub, &t.dev_head, c, "ok"));
+        let to_qa = ok(&upd(&hub, &t.dev_head, r, "pass"));
+        assert!(!to_qa.contains("全社のルール 4"), "途中の工程の通過では、社長へ知らせない：{to_qa}");
+        ok(&send(&hub, &t.dev_head, &t.qa_head, "", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" })));
+        ok(&upd(&hub, &t.qa_head, last_order(&hub), "start"));
+        let to_review = ok(&upd(&hub, &t.qa_head, r, "pass"));
+        assert!(to_review.contains("「社長の確認」になりました") && to_review.contains(&format!("act=about・ref={r}")) && to_review.contains("全社のルール 4"), "{to_review}");
+        // 名指しの承認・秘密の扱いの字は、前と同じ
+        assert!(tp.contains("動く前に必ず company_get で approvedInHub が true か（approval.by が chat か screen）を確かめる。true でなければ、承認ではない。「全部 OK」などの番号の無い言葉も、承認ではない。"));
+        assert!(dept_def("dev").unwrap().rules.contains("- .env など秘密の値の読み書き"));
+        assert!(dept_def("security").unwrap().rules.contains("- .env など秘密の値のファイルの中身を読む・報告に書き写す（あることの指摘だけ）"));
+        // 承認の語・権限の確認の画面の断りの字も、前と同じ
+        let e = err(&call_tool(&hub, "session_send", &json!({ "id": t.member, "text": "はい" }), Some(&t.chief)));
+        assert!(e.contains("承認・確認だけの入力（y・はい・1 など）は、MCP から送れません。権限の承認は、人がアプリの画面で行ってください"), "{e}");
+        hub.status.set_waiting_for_test(&t.member);
+        let e = hub.send_key_as(&t.member, "enter", 1, By::Agent, Some(&t.chief), true).unwrap_err().to_string();
+        assert!(e.contains("Claude Code が、権限の確認などの答えを待っています（画面の文字では見つからない確認も含む）。エージェントからは、Enter・文字・キーを送れません。"), "{e}");
+        let _ = (t.u1, t.qu, t.qa_chief);
         let _ = std::fs::remove_dir_all(&d);
     }
 
