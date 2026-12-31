@@ -1202,7 +1202,7 @@ function coRulesBox(c, after) {
     c.rulesFileError ? el('div', { className: 'costop', textContent: `RULES.md を読めません：${c.rulesFileError}` }) : '',
     c.rulesFileSkip ? el('div', { className: 'costop', textContent: `⚠ ${c.rulesFileSkip}` }) : '',
     c.rulesFileInvisible ? el('div', { className: 'costop', textContent: '⚠ RULES.md に、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、「いまのファイルを確かめる」は使えません。中身を見て「保存して確かめる」と、見えない文字を除いて保存します。' }) : '',
-    dr && dr.base !== file ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、RULES.md が変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
+    dr && dr.base !== (file ?? '') ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、RULES.md が変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
       : dr ? el('div', { className: 'codim', textContent: '（保存していない書きかけがあります）' }) : '',
     ...diff,
     el('div', { className: 'codim', textContent: `組織のルールと食い違うときは、組織のルールが先です（RULES.md で、組織のルールの例外は作れません）。${c.rulesMax} 文字まで。` }),
