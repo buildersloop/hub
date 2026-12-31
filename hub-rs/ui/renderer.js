@@ -1618,13 +1618,13 @@ function orderNewsActs(o, compact) {
   // 一覧の行（折り返さない列）は、短い印だけ（くわしい字は title）。付け外しは、木を開いたとき
   if (compact) {
     if (!o.news && !o.newsOrder && !o.newsError) return [];
-    const why = o.newsOrder ? `${o.newsLabel}のニュースの案 #${o.newsOrder} を作った` : o.newsMaking ? 'ルール 2：ニュースの案の指示を作っています' : o.newsError ? `${o.newsStopped ? "ルール 2：途中で止まった" : "ルール 2 の指示を作れなかった"}：${o.newsError}` : `ルール 2 の印：${o.newsLabel}`;
+    const why = o.newsOrder ? `${o.newsLabel}のニュースの案 #${o.newsOrder} を作った` : o.newsMaking ? 'ルール 2：ニュースの案の指示を作っています' : o.newsError ? `${newsHead(o, true)}：${o.newsError}` : `ルール 2 の印：${o.newsLabel}`;
     return [el('span', { className: o.newsError && !o.newsOrder ? 'cowarn' : 'codim', title: why, textContent: o.newsError && !o.newsOrder ? '📰⚠' : '📰' })];
   }
   const out = [];
   if (o.newsOrder) out.push(el('span', { className: 'codim', textContent: `📰 ${o.newsLabel}のニュースの案 #${o.newsOrder} を作った` }));
   if (o.newsMaking) out.push(el('span', { className: 'codim', textContent: '📰 ルール 2：ニュースの案の指示を作っています' }));
-  if (o.newsError) out.push(el('span', { className: 'cowarn', textContent: `📰 ${o.newsStopped ? "ルール 2：途中で止まった" : "ルール 2 の指示を作れなかった"}：${o.newsError}` }));
+  if (o.newsError) out.push(el('span', { className: 'cowarn', textContent: `📰 ${newsHead(o, true)}：${o.newsError}` }));
   if (!['done', 'canceled'].includes(o.state)) {
     const sel = el('select', { style: 'width:auto', title: 'ルール 2：この根を社長が完了にすると、Hub がマーケティング部長へ、ニュースの案の指示を作ります（公開・投稿はしません）' },
       ...NEWS_KINDS.map(([v, t]) => el('option', { value: v, textContent: t, selected: (o.news || '') === v })));

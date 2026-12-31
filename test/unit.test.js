@@ -1564,7 +1564,7 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
     const ctx = vm.createContext({ el: mk, UNV_WHY: '記録の無い [x]', ODD_WHY: '節と印が合わない', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk });', ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk, newsHead });', ctx);
     return ctx;
   };
   await checkAsync('組織のルールのファイル：起こすのが止まったら、人に聞き、よければ同じ操作をもう一度送る。やめたら、送らない', async () => {
@@ -1640,6 +1640,18 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const side = new Function('S', 'el', 'openCompany', `${/\nfunction bizCompanyBadge\(b\) \{[\s\S]*?\n\}\n/.exec(src)[0]}; return bizCompanyBadge;`)({ company: { by: { a: { pending: 2, unverified: 1, plans: 0 }, b: { pending: 0, unverified: 0, plans: 0 } } } }, (t, p) => p, () => {});
     assert.strictEqual(side({ id: 'a' })[0].textContent, '📋2⚠1');
     assert.deepStrictEqual(side({ id: 'b' }), []);
+  });
+  // ルール 2 の決裁箱と台帳の見出し：「先に台帳を見る」は、作っている途中で止まった根（sending）だけ。作る前に止まった根（wait）は、指示が作られていない
+  check('ルール 2：止まった根の見出しは、作っている途中（先に台帳を見る）と作る前（指示は作られていない）と作れなかったを分ける', () => {
+    const ui = inboxUi();
+    assert.deepStrictEqual(['sending', 'wait', '', undefined].map((k) => ui.newsHead({ newsStopped: k })), ['途中で止まった（先に台帳を見る）', '作る前に止まった（指示は作られていない）', '作れなかった理由', '作れなかった理由']);
+    assert.deepStrictEqual(['sending', 'wait', ''].map((k) => ui.newsHead({ newsStopped: k }, true)), ['ルール 2：途中で止まった', 'ルール 2：作る前に止まった', 'ルール 2 の指示を作れなかった']);
+    assert.ok(!ui.newsHead({ newsStopped: 'wait' }).includes('台帳を見る'), '作る前に止まった根に、台帳を見るよう言わない');
+    // 決裁箱と台帳の画面は、この見出しを使う（Hub の newsStopped を、真偽で読まない）
+    const rd = (f) => fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', f), 'utf8');
+    assert.ok(rd('inbox.js').includes('${newsHead(o)}：${o.newsError}'));
+    assert.strictEqual(rd('renderer.js').split('${newsHead(o, true)}：${o.newsError}').length - 1, 2);
+    assert.ok(!/newsStopped \?/.test(rd('renderer.js') + rd('inbox.js')));
   });
   check('決裁箱：棚の見出しは、決めるものの数と ⚠ の数を分けて出す。済んだの棚だけ、たたむ', () => {
     const ui = inboxUi();

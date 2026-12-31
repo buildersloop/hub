@@ -152,6 +152,13 @@ function chatSwitch(c, stop) {
     ...(!c.on && !c.ready ? [el('details', {}, el('summary', { className: 'codim', textContent: '「入」にするには、組織のルールの文を差し替えます' }), el('div', { className: 'codim', textContent: '左の「📜 組織のルール」で、経営の承認の文を、次の文に替えて保存すると、押せるようになります。' }), el('div', { className: 'cobox', textContent: c.rule }), el('button', { textContent: 'この文をコピー', onclick: () => copyText(c.rule) }))] : [])];
 }
 const chatAsk = (c) => `会話での承認を「入」にしますか？\n\nいまの組織のルールに、次の文があります：\n「${c.rule}」\n\n・社長の入力欄に、自分で打った「決-12 承認」（却下・取り消し も）が、この画面のボタンと同じに効きます。\n・入にしても、いまある承認は変わりません。\n・動いている社長に渡した役の文は、次に起動（再開）したときに変わります。\n・いつでも「切」に戻せます。`;
+// ルール 2 のニュースの案の指示が無い根の見出し（Hub の newsStopped で分ける。台帳の画面〔renderer.js〕も使う）。
+// 「先に台帳を見る」は、作っている途中で止まった根（sending。作られたかもしれない）だけ。作る前に止まった根（wait）は、指示が作られていない
+function newsHead(o, ledger) {
+  if (o.newsStopped === 'sending') return ledger ? 'ルール 2：途中で止まった' : '途中で止まった（先に台帳を見る）';
+  if (o.newsStopped === 'wait') return ledger ? 'ルール 2：作る前に止まった' : '作る前に止まった（指示は作られていない）';
+  return ledger ? 'ルール 2 の指示を作れなかった' : '作れなかった理由';
+}
 
 // 決裁箱：「🏛 全体」の上に置く箱
 async function coInbox(ov) {
@@ -185,7 +192,7 @@ async function coInbox(ov) {
     const bad = ((orr.value && orr.value.orders) || []).filter((o) => o.kind === 'root' && o.news && o.newsError && !o.newsOrder);
     secs.news = { count: bad.length, kids: bad.length ? bad.map((o) => el('div', { className: 'cobox warn' },
       el('div', { className: 'corow' }, el('b', { textContent: `#${o.id}` }), el('span', { textContent: o.title }), el('span', { className: 'codim', textContent: `（${o.businessName || o.business}・${o.newsLabel}）` })),
-      el('div', { textContent: `${o.newsStopped ? "途中で止まった（先に台帳を見る）" : "作れなかった理由"}：${o.newsError}` }),
+      el('div', { textContent: `${newsHead(o)}：${o.newsError}` }),
       el('div', { className: 'corow' }, el('span', { className: 'grow' }), el('button', { textContent: '印を外す', onclick: async () => {
         if (!confirm(`台帳 #${o.id} のルール 2 の印を外しますか？（ここから消えます。ニュースの案が要るときは、社長に新しい指示を頼んでください）`)) return;
         const r = await window.hub.invoke('org:orderNews', o.id, '');

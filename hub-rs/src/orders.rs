@@ -70,9 +70,20 @@ const RULE2_STOPPED_SENDING: &str = "ニュースの案の指示を作ってい�
 fn rule2_stopped_sending(root: u64, kind: &str) -> String {
     format!("{RULE2_STOPPED_SENDING}（作られたかもしれません。先に、台帳に同じ題「［ルール 2：ニュースの案］#{root} の{}」の指示が無いかを見てください。あれば、この印を外すだけ。無いときだけ、社長に新しい指示を頼んでください）", news_label(kind))
 }
-/// ルール 2 の指示を作る途中で Hub が止まった根か（画面は「作れなかった」ではなく「途中で止まった」と出す）
+/// ルール 2 の指示を作る所で Hub が止まった根の、止まった所（画面は「作れなかった」ではなく、これで見出しを分ける）。
+/// "wait"：作る前に止まった（指示は作られていない）・"sending"：作っている途中で止まった（作られたかもしれないので、先に台帳を見てもらう）・""：止まっていない
+pub(crate) fn news_stop_kind(o: &Order) -> &'static str {
+    if o.news_error == RULE2_STOPPED_WAIT {
+        "wait"
+    } else if o.news_error.starts_with(RULE2_STOPPED_SENDING) {
+        "sending"
+    } else {
+        ""
+    }
+}
+/// ルール 2 の指示を作る所で Hub が止まった根か
 pub(crate) fn news_stopped(o: &Order) -> bool {
-    o.news_error == RULE2_STOPPED_WAIT || o.news_error.starts_with(RULE2_STOPPED_SENDING)
+    !news_stop_kind(o).is_empty()
 }
 
 pub(crate) fn news_label(k: &str) -> &'static str {
@@ -1652,7 +1663,8 @@ impl Hub {
             // 作っている途中（Hub の内々の印）は、理由として出さない（newsMaking で示す）
             "newsError": if news_making(o) { "" } else { o.news_error.as_str() },
             "newsMaking": news_making(o),
-            "newsStopped": news_stopped(o),
+            // 止まった所（"wait"：作る前・"sending"：作っている途中・""：止まっていない）。画面の見出しを分ける
+            "newsStopped": news_stop_kind(o),
             "task": Self::task_brief(o),
             "stalled": stalled,
             "history": hist,
@@ -2430,7 +2442,7 @@ mod tests {
             assert!(ipc(&hub, "org:orderNews", &[json!(r), json!("")]).unwrap_err().to_string().contains("いま Hub が作っています"));
             let v = ipc(&hub, "org:orders", &[json!({ "ref": r })]).unwrap();
             let o = v["orders"].as_array().unwrap().iter().find(|o| o["id"] == json!(r)).unwrap().clone();
-            assert_eq!((o["newsMaking"].clone(), o["newsError"].clone(), o["newsStopped"].clone()), (json!(true), json!(""), json!(false)), "{o}");
+            assert_eq!((o["newsMaking"].clone(), o["newsError"].clone(), o["newsStopped"].clone()), (json!(true), json!(""), json!("")), "{o}");
             stopped.push(r);
         }
         assert_eq!(badge(), json!(2), "作っている途中は、決裁箱に入れない");
@@ -2453,6 +2465,7 @@ mod tests {
         assert!(!o5.news_error.contains("作れなかった"), "途中で止まった根は「作れなかった」と言わない");
         assert_eq!(o6.news_error, RULE2_STOPPED_WAIT);
         assert!(news_stopped(&o5) && news_stopped(&o6) && !news_stopped(&order(&hub, r3)));
+        assert_eq!((news_stop_kind(&o5), news_stop_kind(&o6), news_stop_kind(&order(&hub, r3))), ("sending", "wait", ""), "止まった所で見出しを分ける");
         assert!(o5.news_order == 0 && o6.news_order == 0 && o5.history.iter().any(|e| e.who == "hub" && e.what == "rule2"));
         hub2.company_badge_forget();
         assert_eq!(hub2.company_badge()["news"], json!(4), "次の起動で、決裁箱に出る");
@@ -2461,8 +2474,14 @@ mod tests {
         assert_eq!(stuck(&hub2), want, "決裁箱の行の数 ＝ 印の数");
         let v = ipc(&hub2, "org:orders", &[json!({ "ref": stopped[0] })]).unwrap();
         let o = v["orders"].as_array().unwrap().iter().find(|o| o["id"] == json!(stopped[0])).unwrap().clone();
-        assert_eq!((o["newsMaking"].clone(), o["newsStopped"].clone()), (json!(false), json!(true)), "{o}");
+        assert_eq!((o["newsMaking"].clone(), o["newsStopped"].clone()), (json!(false), json!("sending")), "{o}");
         assert!(o["newsError"].as_str().unwrap().contains("作られたかもしれません"), "{o}");
+        // 作る前に止まった根は "wait"（画面は「先に台帳を見る」を付けない。指示は作られていない）。作れなかった根は ""
+        for (r, want) in [(stopped[1], "wait"), (r3, "")] {
+            let v = ipc(&hub2, "org:orders", &[json!({ "ref": r })]).unwrap();
+            let o = v["orders"].as_array().unwrap().iter().find(|o| o["id"] == json!(r)).unwrap().clone();
+            assert_eq!(o["newsStopped"], json!(want), "{o}");
+        }
         // 作り直さない（印の字が替わったので、作る所は通らない）。外すのは、人の画面で
         let n2 = hub2.store.data.lock().orders.len();
         assert_eq!(hub2.rule2_news(stopped[0], &t.pres), "");
