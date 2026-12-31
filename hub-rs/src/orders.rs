@@ -2553,6 +2553,7 @@ mod tests {
             ("RULE6_LINE", RULE6_LINE, "hook、RULES.md、Hub の役の決まりの字）"),
             ("RULE6_LINE", RULE6_LINE, "（品質保証部長が自分で見てよい。"),
             ("RULE6_LINE", RULE6_LINE, "事業の CLAUDE.md（CLAUDE.local.md を含む）に、点検の人数などの決まりがあれば、そちらに従う（減らすには、持ち主の言葉が要る）。"),
+            ("RULE6_LINE", RULE6_LINE, "全社のルール（RULES.md）の控えが配られているときは、その字が正。この要点は、配られていないときの既定。"),
         ] {
             assert!(line.contains(must), "{name}：{must}");
         }
