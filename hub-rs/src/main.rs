@@ -23,6 +23,7 @@ mod metrics;
 mod memory;
 mod orders;
 mod org;
+mod orgfile;
 mod orgprop;
 mod platform;
 mod pty;
@@ -62,7 +63,11 @@ async fn hub_invoke(webview: tauri::WebviewWindow, state: tauri::State<'_, AppSt
     let r = tauri::async_runtime::spawn_blocking(move || ipc::dispatch(&hub, &info, &ch, &args)).await.map_err(|e| e.to_string())?;
     Ok(match r {
         Ok(v) => json!({ "ok": true, "value": v }),
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        // 組織のルールのファイルが違っていて起こさなかったとき：画面が、どうするかを聞く（orgfile.rs）
+        Err(e) => match e.downcast_ref::<orgfile::OrgFileBlocked>() {
+            Some(b) => json!({ "ok": false, "error": e.to_string(), "orgFile": b.public() }),
+            None => json!({ "ok": false, "error": e.to_string() }),
+        },
     })
 }
 
@@ -207,11 +212,8 @@ fn main() {
         });
     }
     // エージェントが操作する入口（MCP）。起動できなくても、画面は動かす（理由は、操作ログに出す）
-    let (port, token) = {
-        let d = store.data.lock();
-        (d.settings.mcp_port, d.settings.token.clone())
-    };
-    match mcp::start(hub.clone(), port, token) {
+    let port = store.data.lock().settings.mcp_port;
+    match mcp::start(hub.clone(), port) {
         Ok(()) => println!("[hub] MCP: http://127.0.0.1:{port}/mcp"),
         Err(e) => {
             eprintln!("[hub] MCP を起動できません：{e}");

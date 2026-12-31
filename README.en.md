@@ -95,6 +95,13 @@ V9 rewrote Hub in Rust with Tauri 2 (`hub-rs/`, same for V10). It keeps the same
 - `%APPDATA%\buildersloop-hub-v<n>\hub.json`: projects, sessions and settings (one folder per version; a new version copies the previous version's settings on first start).
 - Conversations stay in Claude Code's usual place (`~\.claude\projects\…`). Hub reads those transcripts to build the coordination board.
 
+### Regenerating the MCP token
+`hub.json` holds Hub's shared MCP token. If it may have been seen by someone else or another AI (a screenshot or log showed it, or you lost the PC or drive), regenerate it:
+1. In the UI, "MCP" → "🔑 合言葉を作り直す…" → read the note and press "作り直す". The old token stops working at once. The new token is not shown on screen or in logs.
+2. Sessions that Hub starts use per-session tokens, so they keep working (the default once a version has been inherited). If Hub is set not to pass its MCP server to sessions, restart the running sessions after step 3 (sessions started with "Hub の MCP だけ" use per-session tokens and keep working).
+3. Re-register anything you added outside Hub with `claude mcp add`: "コマンドをコピー" → in a terminal, `claude mcp remove buildersloop-hub -s user` → run the copied command → restart that Claude Code → copy some other text to overwrite the clipboard (if you use clipboard history, Win+V, delete that entry too).
+- Only a person pressing the button can regenerate the token. No MCP tool can regenerate or read it.
+
 ## Feedback and contributing
 - Feature requests and bugs: [Issues](https://github.com/buildersloop/hub/issues) (English or Japanese is fine).
 - How to send changes: [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -241,6 +241,29 @@ pub struct CompanyGoalRec {
     pub at: i64,
 }
 
+/// 組織のルールのファイル（hub.json の orgRuleFiles。orgfile.rs）：Hub が書いた中身の指紋・時刻・書いたフォルダ
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRuleFile {
+    #[serde(default, deserialize_with = "lenient")]
+    pub hash: String,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub dir: String,
+    /// 中身が違うまま、人が「そのまま起こす」を押した記録（新しい 20 件。時刻と、そのときの中身の指紋）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_vec")]
+    pub passes: Vec<OrgFilePass>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgFilePass {
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub seen: String,
+}
+
 /// 緊急停止の記録（hub.json の companyStops・companyGlobalStop）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +324,11 @@ fn lenient_company_goals<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Str
         }
     }
     Ok(out)
+}
+/// 指紋かフォルダの無いものは、捨てる
+fn lenient_org_rule_files<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, OrgRuleFile>, D::Error> {
+    let Value::Object(map) = Value::deserialize(d)? else { return Ok(BTreeMap::new()) };
+    Ok(map.into_iter().filter_map(|(k, v)| serde_json::from_value::<OrgRuleFile>(v).ok().map(|r| (k, r))).filter(|(_, r)| !r.hash.is_empty() && !r.dir.is_empty()).collect())
 }
 fn lenient_company_stops<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, CompanyStopRec>, D::Error> {
     let v = Value::deserialize(d)?;
@@ -455,6 +483,9 @@ pub struct Data {
     /// 経営：人が画面で保存・確認した目標のハッシュ（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_goals")]
     pub company_goals: BTreeMap<String, CompanyGoalRec>,
+    /// 組織のルールのファイル（事業の id → Hub が書いたもの。orgfile.rs）。人が画面で「置く」を押した事業だけ
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_org_rule_files")]
+    pub org_rule_files: BTreeMap<String, OrgRuleFile>,
     /// 経営：事業ごとの緊急停止（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_stops")]
     pub company_stops: BTreeMap<String, CompanyStopRec>,

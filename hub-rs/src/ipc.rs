@@ -89,6 +89,13 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.set_org_rules(&opt_s(a, 0))?;
             ui_settings(hub, info)
         }
+        // 組織のルールのファイル（事業の作業フォルダ）：置く・外す・そのまま起こす・動いているセッションに知らせる は、人（画面）だけ（orgfile.rs。不変条件 23）
+        "settings:orgFiles" => hub.org_files(),
+        "settings:orgFilePlace" => hub.org_file_place(&s(a, 0)?, By::Human)?,
+        "settings:orgFileRemove" => hub.org_file_remove(&s(a, 0)?, By::Human)?,
+        "settings:orgFileShow" => hub.org_file_show(&s(a, 0)?)?,
+        "settings:orgFileAllow" => hub.org_file_allow(&s(a, 0)?, &s(a, 1)?, By::Human)?,
+        "settings:orgRulesNotify" => hub.org_rules_notify(By::Human)?,
         "session:create" => {
             let o = obj(a, 0);
             let args = CreateArgs {
@@ -245,11 +252,21 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "mcp:info" => {
             let (port, cmd) = mcp_command(hub);
-            json!({ "port": port, "cmd": cmd })
+            // 画面には、合言葉を渡さない（伏せた形だけ。本物は「コマンドをコピー」でクリップボードにだけ入る）
+            let tok = hub.store.data.lock().settings.token.clone();
+            let cmd = if tok.is_empty() { cmd } else { cmd.replace(&tok, "●●●●●●（コピーすると、本物が入ります）") };
+            // override：Hub が起動するセッションに、Hub の MCP を渡す設定か（作り直したあとの案内を分けるため）
+            let over = hub.store.data.lock().settings.mcp_override;
+            json!({ "port": port, "cmd": cmd, "override": over })
         }
         "mcp:copyCommand" => {
             let (_, cmd) = mcp_command(hub);
             platform::set_clipboard(&cmd)?;
+            json!(true)
+        }
+        // 共通の合言葉を作り直す（人の画面だけ。新しい値は返さない。#227）
+        "mcp:regenToken" => {
+            hub.regen_global_token()?;
             json!(true)
         }
         // ---- アプリ内ブラウザ（人の画面）

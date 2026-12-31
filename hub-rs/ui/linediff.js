@@ -1,3 +1,13 @@
+// 消える行：前にあって後ろに無い行（同じ行が減った数だけ。空の行は除く）。場所が変わっただけの行は入れない。行の数が多くても使える
+function goneLines(a, b) {
+  const left = new Map();
+  for (const x of String(b ?? '').split('\n')) { const k = x.trim(); left.set(k, (left.get(k) || 0) + 1); }
+  return String(a ?? '').split('\n').filter((x) => {
+    const k = x.trim(), n = left.get(k) || 0;
+    if (!k || n > 0) { left.set(k, n - 1); return false; }
+    return true;
+  });
+}
 // ---------------------------------------------------------------- 行単位の差分（CLAUDE.md の変更案。決裁箱）
 // 前と後ろの同じ行を先に除き、残りに LCS をかける（ふつうの大きい編集でも、差分を出せるように）。
 // 残りが大きすぎる（行の数の積が LINE_DIFF_MAX を超える）ときは null を返す。呼ぶ側は、差分の代わりに案の全文を出す
@@ -25,4 +35,4 @@ function lineDiff(a, b) {
   for (const x of A.slice(ea)) out.push({ t: ' ', s: x });
   return out;
 }
-if (typeof module !== 'undefined') module.exports = { lineDiff, LINE_DIFF_MAX };
+if (typeof module !== 'undefined') module.exports = { lineDiff, goneLines, LINE_DIFF_MAX };
