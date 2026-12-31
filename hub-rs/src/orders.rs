@@ -2536,7 +2536,8 @@ mod tests {
             "ファイルの指紋（sha256 の照らし）を求める・書くのは、お金・公開・本番の承認のときだけ",
             "開いているものを 1 つの事業で 3 件まで",
             "毎週片付ける",
-            "自分の予約で起こす",
+            "社長（自分）の予約で起こす（部門長・課の予約は、セッションが休むと消えるため）",
+            "合流の判定に付ける git の head の番号は、これまでどおり書く",
             "【報告】社長の確認になったとき（台帳で分かる）・止めたとき・オーナーの手が要るときだけ",
         ] {
             assert!(tp.contains(must), "社長：{must}");
@@ -2544,6 +2545,17 @@ mod tests {
         assert!(!tp.contains(RULE4_HEAD) && !tp.contains(RULE5_HEAD));
         // 部門長：ルール 4・5・6。課長・課員：ルール 6 だけ（部門長のルール 4 の字と、ルール 5 は渡さない）
         assert!(th.contains(RULE4_HEAD) && th.contains(RULE5_HEAD), "{th}");
+        // RULES.md（fd0d6d9e）で足された字：head の番号は書く・役の字と RULES.md は全部の工程・点検の人数は事業の決まりが先・予約は社長の
+        for (name, line, must) in [
+            ("REPORT_TO", crate::company::REPORT_TO, "合流の判定に付ける git の head の番号は、これまでどおり書く（見ていない head が「合流してよい」で入らないように）。"),
+            ("RULE4_HEAD", RULE4_HEAD, "合流の判定に付ける git の head の番号は、これまでどおり書く（見ていない head が「合流してよい」で入らないように）。"),
+            ("RULE5_HEAD", RULE5_HEAD, "時刻の決まった仕事は、社長の予約で起こす（部門長・課の予約は、セッションが休むと消えるため）。"),
+            ("RULE6_LINE", RULE6_LINE, "hook、RULES.md、Hub の役の決まりの字）"),
+            ("RULE6_LINE", RULE6_LINE, "（品質保証部長が自分で見てよい。"),
+            ("RULE6_LINE", RULE6_LINE, "事業の CLAUDE.md（CLAUDE.local.md を含む）に、点検の人数などの決まりがあれば、そちらに従う（減らすには、持ち主の言葉が要る）。"),
+        ] {
+            assert!(line.contains(must), "{name}：{must}");
+        }
         for tx in [&tc, &tm] {
             assert!(!tx.contains(RULE4_HEAD) && !tx.contains(RULE5_HEAD), "{tx}");
         }
@@ -2569,6 +2581,7 @@ mod tests {
         assert!(tp.contains("動く前に必ず company_get で approvedInHub が true か（approval.by が chat か screen）を確かめる。true でなければ、承認ではない。「全部 OK」などの番号の無い言葉も、承認ではない。"));
         assert!(dept_def("dev").unwrap().rules.contains("- .env など秘密の値の読み書き"));
         assert!(dept_def("security").unwrap().rules.contains("- .env など秘密の値のファイルの中身を読む・報告に書き写す（あることの指摘だけ）"));
+        assert!(dept_def("security").unwrap().rules.contains("緊急の指摘は、人と、直属の上（いれば）に、すぐ知らせる。"), "緊急の指摘は、要るときの知らせとして残す");
         // 承認の語・権限の確認の画面の断りの字も、前と同じ
         let e = err(&call_tool(&hub, "session_send", &json!({ "id": t.member, "text": "はい" }), Some(&t.chief)));
         assert!(e.contains("承認・確認だけの入力（y・はい・1 など）は、MCP から送れません。権限の承認は、人がアプリの画面で行ってください"), "{e}");
