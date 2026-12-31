@@ -7,7 +7,7 @@ const IB_KINDS = [
   ['plans', '計画の承認待ち', '計画を出して、端末で答えを待っている Claude Code です。答え（進める・直してもらう）は、端末に出ている選択肢で選びます（Hub は代わりに選びません）。'],
   ['orgprop', '組織の変更案', 'AI がまとめて出した、組織の形の変更です。出しただけでは何も変わりません。中身を見て、選んだ項目だけを反映するか、却下します。'],
   ['claudemd', 'CLAUDE.md の変更案', 'AI が出した、CLAUDE.md（その場所で起動した Claude Code が最初に読む指示書）の書き換えの案です。差分を見てから、反映か却下を選びます。'],
-  ['news', 'ルール 2：ニュースの案を作れなかった根', '社長が「📰」の印を付けた根を完了にしたのに、Hub がマーケティング部長へのニュースの案の指示を作れなかったものです（理由つき。Hub は作り直しません）。理由を直してから、社長に新しい指示を頼むか、「印を外す」で、ここから消します。'],
+  ['news', 'ルール 2：ニュースの案を作れなかった・途中で止まった根', '社長が「📰」の印を付けた根を完了にしたのに、Hub がマーケティング部長へのニュースの案の指示を作れなかった・作る途中で止まったものです（理由つき。Hub は作り直しません）。途中で止まった根は、指示がもう台帳にあるかもしれないので、先に台帳で同じ題の指示を探します。あれば「印を外す」だけ。無いときや、作れなかった根は、理由を直してから、社長に新しい指示を頼むか、「印を外す」で、ここから消します。'],
   ['asks', '会議の「持ち主が決めること」', '経営会議で、社長があなたに聞いたことです。印（対応した・見送る）は、社長に知らせるだけで、承認ではありません。'],
 ];
 const ibUser = {};   // 種類ごとに、人が開いた（true）・たたんだ（false）。開き直しても、そのまま。件数が 0 の種類は、人が開いたとき・直前の操作の結果を見せるときだけ開く
@@ -51,7 +51,7 @@ const apCell = (b) => [b.pendingItems.length || '', b.unverifiedItems.filter(apW
 function coBadge(v) {
   const u = Number(v.unverified) || 0;
   // 決裁箱の種類ごと（短い名前・くわしい名前・数）。0 件の種類は出さない
-  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['ルール 2', 'ニュースの案を作れなかった根', v.news], ['会議', '会議の「持ち主が決めること」', v.asks]]
+  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['ルール 2', 'ニュースの案を作れなかった・途中で止まった根', v.news], ['会議', '会議の「持ち主が決めること」', v.asks]]
     .filter((x) => Number(x[2]) > 0);
   const total = kinds.reduce((n, x) => n + Number(x[2]), 0);
   const parts = [...(v.globalStop ? ['⏸ 全体停止中'] : []), ...kinds.map((x) => `${x[0]} ${x[2]}`)];
@@ -161,7 +161,7 @@ async function coInbox(ov) {
     window.hub.invoke('business:pendingList'),
     window.hub.invoke('org:meetings', { limit: 10 }),
     typeof orgPropInbox === 'function' ? orgPropInbox() : { count: 0, nodes: [] },
-    window.hub.invoke('org:orders', { state: 'done', limit: 300 }),
+    window.hub.invoke('org:orders', { newsStuck: true, limit: 300 }),   // ルール 2 の作れなかった根だけ（Hub の側で絞る。印の数と同じ判定）
   ]);
   const secs = {};
   // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）を、棚ごとに。画面の承認の記録が無い行も、棚に入れる（⚠ の数は、決めるものの数と分ける）
@@ -185,7 +185,7 @@ async function coInbox(ov) {
     const bad = ((orr.value && orr.value.orders) || []).filter((o) => o.kind === 'root' && o.news && o.newsError && !o.newsOrder);
     secs.news = { count: bad.length, kids: bad.length ? bad.map((o) => el('div', { className: 'cobox warn' },
       el('div', { className: 'corow' }, el('b', { textContent: `#${o.id}` }), el('span', { textContent: o.title }), el('span', { className: 'codim', textContent: `（${o.businessName || o.business}・${o.newsLabel}）` })),
-      el('div', { textContent: `作れなかった理由：${o.newsError}` }),
+      el('div', { textContent: `${o.newsStopped ? "途中で止まった（先に台帳を見る）" : "作れなかった理由"}：${o.newsError}` }),
       el('div', { className: 'corow' }, el('span', { className: 'grow' }), el('button', { textContent: '印を外す', onclick: async () => {
         if (!confirm(`台帳 #${o.id} のルール 2 の印を外しますか？（ここから消えます。ニュースの案が要るときは、社長に新しい指示を頼んでください）`)) return;
         const r = await window.hub.invoke('org:orderNews', o.id, '');

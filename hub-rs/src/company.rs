@@ -2125,7 +2125,8 @@ impl Hub {
             // V10.1：オーナーがまだ決めていない組織の変更案の数（「🏛 経営」の印。中身は、人の画面の org:proposals で読む）
             "proposals": self.org_proposals_open(),
             // #461 PR 5：ルール 2 のニュースの案の指示を作れなかった根の数（決裁箱。印を外すと消える）
-            "news": self.store.data.lock().orders.iter().filter(|o| o.kind == "root" && !o.news.is_empty() && !o.news_error.is_empty() && o.news_order == 0).count(),
+            // 決裁箱の行（org:orders の newsStuck）と同じ判定で数える（作っている途中は入れない）
+            "news": self.store.data.lock().orders.iter().filter(|o| crate::orders::news_stuck(o)).count(),
         });
         *self.company_badge_cache.lock() = Some((now_ms(), v.clone()));
         v

@@ -49,6 +49,32 @@ pub(crate) const RULE2_DONE: &str = "ホームページのニュースの案（�
 /// 社長の台帳の節：ルール 2
 pub(crate) const RULE2_PRES: &str = "- ルール 2：新しい版・新しい事業の根の指示には、order に news（release＝新しい版／business＝新しい事業）を付ける。その根を完了（done）にすると、Hub が、あなたからマーケティング部長へ、ニュースの案の根の指示（工程：マーケ → 品質保証）を作る。外に出す（公開・投稿）のは、いまどおり持ち主の名指しの承認のあと。作れなかったときは、完了の返事と決裁箱に理由が出る（Hub は作り直さない）";
 
+/// ルール 2：完了の鍵の中で付ける「これから作る」の印（Hub の内々の印。画面には「作っています」と出し、決裁箱には入れない）
+pub(crate) const RULE2_WAIT: &str = "（ルール 2：これから作る）";
+/// ルール 2：作り始めるときに、鍵の中で「これから作る」から替える「作っている途中」の印（2 度目の呼び出しは、これを見て作らない）
+pub(crate) const RULE2_SENDING: &str = "（ルール 2：作っている途中）";
+/// ルール 2：起動のときに「これから作る」が残っていた根の理由（作る前に止まった。指示は作られていない）
+pub(crate) const RULE2_STOPPED_WAIT: &str = "ニュースの案の指示を作る前に、Hub が止まりました（指示は作られていません。要るときは、社長に新しい指示を頼んでから、この印を外してください）";
+
+/// ルール 2 の印が「作っている」（Hub の内々の印）か
+pub(crate) fn news_making(o: &Order) -> bool {
+    o.news_error == RULE2_WAIT || o.news_error == RULE2_SENDING
+}
+/// ルール 2 の指示を作れなかった根（決裁箱と印の数。作っている途中のものは入れない）
+pub(crate) fn news_stuck(o: &Order) -> bool {
+    o.kind == "root" && !o.news.is_empty() && o.news_order == 0 && !o.news_error.is_empty() && !news_making(o)
+}
+/// ルール 2：起動のときに「作っている途中」が残っていた根の理由の頭
+const RULE2_STOPPED_SENDING: &str = "ニュースの案の指示を作っている途中で、Hub が止まりました";
+/// ルール 2：起動のときに「作っている途中」が残っていた根の理由（作られたかもしれないので、2 件目を頼む前に台帳を見てもらう）
+fn rule2_stopped_sending(root: u64, kind: &str) -> String {
+    format!("{RULE2_STOPPED_SENDING}（作られたかもしれません。先に、台帳に同じ題「［ルール 2：ニュースの案］#{root} の{}」の指示が無いかを見てください。あれば、この印を外すだけ。無いときだけ、社長に新しい指示を頼んでください）", news_label(kind))
+}
+/// ルール 2 の指示を作る途中で Hub が止まった根か（画面は「作れなかった」ではなく「途中で止まった」と出す）
+pub(crate) fn news_stopped(o: &Order) -> bool {
+    o.news_error == RULE2_STOPPED_WAIT || o.news_error.starts_with(RULE2_STOPPED_SENDING)
+}
+
 pub(crate) fn news_label(k: &str) -> &'static str {
     match k {
         "release" => "新しい版",
@@ -1367,7 +1393,9 @@ impl Hub {
                     let x = &mut d.orders[i];
                     set_state(x, "done");
                     push_hist(x, &me, "done", &note);
+                    // ルール 2：鍵の中で「これから作る」の印を先に付け（完了と一緒に保存する）、作るのは鍵の外（rule2_news）
                     if !x.news.is_empty() && x.news_order == 0 && x.news_error.is_empty() {
+                        x.news_error = RULE2_WAIT.to_string();
                         news_root = n;
                     }
                     format!("根の指示 #{n} を完了にしました")
@@ -1467,6 +1495,9 @@ impl Hub {
             if x.news_order > 0 && !is_open(x) {
                 bail!("#{n} のニュースの案の指示 #{} は、もう作りました", x.news_order);
             }
+            if news_making(x) {
+                bail!("#{n} のニュースの案の指示を、いま Hub が作っています（少し待ってから、もう一度）");
+            }
             let note = if kind.is_empty() { "ルール 2 の印を外した".to_string() } else { format!("ルール 2 の印：{}", news_label(kind)) };
             x.news = kind.to_string();
             x.news_error.clear();
@@ -1502,12 +1533,17 @@ impl Hub {
     /// 作れなければ、理由を根に残し（決裁箱に出す）、作り直さない。返すのは、完了の返事に足す 1 文
     fn rule2_news(self: &Arc<Self>, root: u64, me: &str) -> String {
         let (kind, title, nb, head) = {
-            let d = self.store.data.lock();
-            let Some(r) = d.orders.iter().find(|o| o.id == root) else { return String::new() };
-            if r.news.is_empty() || r.news_order != 0 || !r.news_error.is_empty() {
+            let mut d = self.store.data.lock();
+            let nb = d.settings.news_business.clone();
+            let head = d.org_heads.get("marketing").cloned().unwrap_or_default();
+            let Some(r) = d.orders.iter_mut().find(|o| o.id == root) else { return String::new() };
+            // 2 度は作らない：完了の鍵の中で付けた「これから作る」の印があるときだけ、鍵の中で「作っている途中」に替えてから、鍵の外で送る
+            // （同じ根に 2 つの流れからほぼ同時に呼ばれても、替えられるのは 1 つだけ）
+            if r.news.is_empty() || r.news_order != 0 || r.news_error != RULE2_WAIT {
                 return String::new();
             }
-            (r.news.clone(), r.title.clone(), d.settings.news_business.clone(), d.org_heads.get("marketing").cloned().unwrap_or_default())
+            r.news_error = RULE2_SENDING.to_string();
+            (r.news.clone(), r.title.clone(), nb, head)
         };
         let what = news_label(&kind);
         let t = format!("［ルール 2：ニュースの案］#{root} の{what}");
@@ -1530,6 +1566,7 @@ impl Hub {
             match &made {
                 Ok(id) => {
                     x.news_order = *id;
+                    x.news_error.clear();
                     push_hist(x, "hub", "rule2", &format!("ルール 2：ニュースの案の指示 #{id} を作った"));
                     format!("ルール 2：{what}のニュースの案の指示 #{id} を、あなたからマーケティング部長へ作りました（工程：マーケ → 品質保証 → 社長の確認。公開・投稿はしない）")
                 }
@@ -1546,6 +1583,25 @@ impl Hub {
         self.company_badge_forget();
         self.emit_ui();
         out
+    }
+
+    /// ルール 2：起動のときに、Hub の内々の印（これから作る・作っている途中）が残った根を、途中で止まった理由に替えて、決裁箱に出す。
+    /// 作り直さない（「作っている途中」は、指示がもう台帳にあるかもしれないので、2 件目を頼む前に台帳を見てもらう字にする）
+    pub(crate) fn rule2_recover(&self) {
+        let mut n = 0;
+        {
+            let mut d = self.store.data.lock();
+            for x in d.orders.iter_mut().filter(|o| o.kind == "root" && news_making(o)) {
+                let why = if x.news_error == RULE2_WAIT { RULE2_STOPPED_WAIT.to_string() } else { rule2_stopped_sending(x.id, &x.news) };
+                push_hist(x, "hub", "rule2", &clean_label(&why, NOTE_MAX));
+                x.news_error = why;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.store.save();
+            self.audit("Hub", "order", &format!("ルール 2：途中で止まった根 {n} 件を、決裁箱に出しました（作り直さない）"));
+        }
     }
 
     // ---- 読む（MCP の order_list・画面）
@@ -1593,7 +1649,10 @@ impl Hub {
             "news": o.news,
             "newsLabel": news_label(&o.news),
             "newsOrder": if o.news_order > 0 { json!(o.news_order) } else { Value::Null },
-            "newsError": o.news_error,
+            // 作っている途中（Hub の内々の印）は、理由として出さない（newsMaking で示す）
+            "newsError": if news_making(o) { "" } else { o.news_error.as_str() },
+            "newsMaking": news_making(o),
+            "newsStopped": news_stopped(o),
             "task": Self::task_brief(o),
             "stalled": stalled,
             "history": hist,
@@ -1622,6 +1681,8 @@ impl Hub {
         let unit = f.get("unit").and_then(|v| v.as_str()).filter(|x| !x.is_empty());
         let n = num_of(f.get("ref"));
         let limit = f.get("limit").and_then(|v| v.as_u64()).map(|x| x.clamp(1, 300) as usize).unwrap_or(100);
+        // ルール 2 の指示を作れなかった根だけ（決裁箱の行。印の数と同じ判定。完了した指示が多くても抜けないように、Hub の側で絞る）
+        let stuck_only = f.get("newsStuck").and_then(|v| v.as_bool()).unwrap_or(false);
         let d = self.store.data.lock();
         let tree_root = if n > 0 { d.orders.iter().find(|o| o.id == n).map(|o| o.root) } else { None };
         let mut list: Vec<&Order> = d
@@ -1631,10 +1692,11 @@ impl Hub {
                 Some(r) => o.root == r,
                 None => n == 0,
             })
-            .filter(|o| n > 0 || state == "all" || (state == "open" && is_open(o)) || o.state == state)
+            .filter(|o| n > 0 || stuck_only || state == "all" || (state == "open" && is_open(o)) || o.state == state)
             .filter(|o| !mine || me.map(|m| o.from == m || o.to == m).unwrap_or(false))
             .filter(|o| biz.map(|b| o.business == b).unwrap_or(true))
             .filter(|o| unit.map(|u| o.unit == u).unwrap_or(true))
+            .filter(|o| !stuck_only || news_stuck(o))
             .collect();
         list.sort_by_key(|o| (o.stall.is_empty() || !is_open(o), std::cmp::Reverse(o.id)));
         let total = list.len();
@@ -2297,6 +2359,30 @@ mod tests {
         let n = count();
         assert_eq!(hub.rule2_news(r2, &t.pres), "", "作った根は、2 度は作らない");
         assert!(count() == n);
+        assert!(order(&hub, r2).news_error.is_empty(), "作れたら、途中の印は残さない");
+        // 2 度は作らない：完了の鍵の中で「これから作る」の印を付け、作り始めるときに鍵の中で「作っている途中」に替えてから、鍵の外で送る。
+        // 同じ根に 2 つの流れからほぼ同時に呼ばれても、作るのは 1 件だけ（完了の鍵の中の印まで付けた形を作り、2 つの流れで呼ぶ）
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "V2.5 を出す", "news": "release" })));
+        let r5 = last_order(&hub);
+        to_review(&hub, &t, r5);
+        {
+            let mut d = hub.store.data.lock();
+            let x = d.orders.iter_mut().find(|o| o.id == r5).unwrap();
+            set_state(x, "done");
+            x.news_error = RULE2_WAIT.to_string();
+        }
+        let n = count();
+        let outs: Vec<String> = std::thread::scope(|s| {
+            let a = s.spawn(|| hub.rule2_news(r5, &t.pres));
+            let b = s.spawn(|| hub.rule2_news(r5, &t.pres));
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(count(), n + 1, "{outs:?}");
+        assert_eq!(outs.iter().filter(|m| m.contains("ニュースの案の指示 #")).count(), 1, "{outs:?}");
+        assert_eq!(outs.iter().filter(|m| m.is_empty()).count(), 1, "{outs:?}");
+        let o5 = order(&hub, r5);
+        assert!(o5.news_order > 0 && o5.news_error.is_empty(), "{}", o5.news_error);
+        assert_eq!(o5.history.iter().filter(|e| e.what == "rule2").count(), 1);
         // 作った根の印は、もう外せない（閉じた根で、作ったあと）
         assert!(ipc(&hub, "org:orderNews", &[json!(r2), json!("")]).unwrap_err().to_string().contains("もう作りました"));
         // 送れる事業の外（hqTargets）：作らず、理由を残す
@@ -2317,6 +2403,75 @@ mod tests {
         let m = ok(&upd(&hub, &t.pres, r4, "done"));
         assert!(m.contains("マーケティング部長がいません"), "{m}");
         assert_eq!(badge(), json!(2));
+        // 作る前・作っている途中で Hub が落ちた形（完了と内々の印だけが保存された根）：
+        // 動いている間は、決裁箱にも印の数にも入れず（作っています）、作り直さない。次の起動で「途中で止まった」理由に替えて、決裁箱に出す
+        ipc(&hub, "org:setHead", &[json!("marketing"), json!(mkt)]).unwrap();
+        let mut stopped = Vec::new();
+        for (k, mark) in [("V5 を出す", RULE2_SENDING), ("V6 を出す", RULE2_WAIT)] {
+            ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": k, "news": "release" })));
+            let r = last_order(&hub);
+            to_review(&hub, &t, r);
+            {
+                let mut d = hub.store.data.lock();
+                let x = d.orders.iter_mut().find(|o| o.id == r).unwrap();
+                set_state(x, "done");
+                x.news_error = mark.to_string();
+            }
+            let n = count();
+            if mark == RULE2_WAIT {
+                // 「これから作る」のまま（作る前に止まった）は、完了がもう通らないので、ひとりでには作られない
+                let e = err(&upd(&hub, &t.pres, r, "done"));
+                assert!(e.contains("閉じています"), "{e}");
+            } else {
+                assert_eq!(hub.rule2_news(r, &t.pres), "", "作っている途中の印があれば、作らない");
+            }
+            assert!(count() == n && order(&hub, r).news_order == 0);
+            // 作っている間は、印を外せない（作り終えたあとに、印の無い根に番号が付くのを防ぐ）
+            assert!(ipc(&hub, "org:orderNews", &[json!(r), json!("")]).unwrap_err().to_string().contains("いま Hub が作っています"));
+            let v = ipc(&hub, "org:orders", &[json!({ "ref": r })]).unwrap();
+            let o = v["orders"].as_array().unwrap().iter().find(|o| o["id"] == json!(r)).unwrap().clone();
+            assert_eq!((o["newsMaking"].clone(), o["newsError"].clone(), o["newsStopped"].clone()), (json!(true), json!(""), json!(false)), "{o}");
+            stopped.push(r);
+        }
+        assert_eq!(badge(), json!(2), "作っている途中は、決裁箱に入れない");
+        // 決裁箱の行は、Hub の側で絞る（印の数と同じ判定。完了した指示が多くても抜けない）
+        let stuck = |h: &Arc<Hub>| -> Vec<u64> {
+            let v = ipc(h, "org:orders", &[json!({ "newsStuck": true, "limit": 300 })]).unwrap();
+            let mut ids: Vec<u64> = v["orders"].as_array().unwrap().iter().map(|o| o["id"].as_u64().unwrap()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(stuck(&hub), vec![r3, r4]);
+        // 落ちたあとの起動（保存したファイルから、Hub を開き直す）
+        hub.store.save_now().unwrap();
+        let (store2, _) = Store::open(d.join("data").join("hub.json"), Some(d.join("work-default"))).unwrap();
+        let (hub2, _rx2) = Hub::new(store2, Box::new(|_, _| {}));
+        let o5 = hub2.store.data.lock().orders.iter().find(|o| o.id == stopped[0]).unwrap().clone();
+        let o6 = hub2.store.data.lock().orders.iter().find(|o| o.id == stopped[1]).unwrap().clone();
+        assert!(o5.news_error.starts_with("ニュースの案の指示を作っている途中で、Hub が止まりました") && o5.news_error.contains("作られたかもしれません"), "{}", o5.news_error);
+        assert!(o5.news_error.contains(&format!("「［ルール 2：ニュースの案］#{} の新しい版」の指示が無いか", stopped[0])), "台帳で探す題を出す：{}", o5.news_error);
+        assert!(!o5.news_error.contains("作れなかった"), "途中で止まった根は「作れなかった」と言わない");
+        assert_eq!(o6.news_error, RULE2_STOPPED_WAIT);
+        assert!(news_stopped(&o5) && news_stopped(&o6) && !news_stopped(&order(&hub, r3)));
+        assert!(o5.news_order == 0 && o6.news_order == 0 && o5.history.iter().any(|e| e.who == "hub" && e.what == "rule2"));
+        hub2.company_badge_forget();
+        assert_eq!(hub2.company_badge()["news"], json!(4), "次の起動で、決裁箱に出る");
+        let mut want = vec![r3, r4, stopped[0], stopped[1]];
+        want.sort();
+        assert_eq!(stuck(&hub2), want, "決裁箱の行の数 ＝ 印の数");
+        let v = ipc(&hub2, "org:orders", &[json!({ "ref": stopped[0] })]).unwrap();
+        let o = v["orders"].as_array().unwrap().iter().find(|o| o["id"] == json!(stopped[0])).unwrap().clone();
+        assert_eq!((o["newsMaking"].clone(), o["newsStopped"].clone()), (json!(false), json!(true)), "{o}");
+        assert!(o["newsError"].as_str().unwrap().contains("作られたかもしれません"), "{o}");
+        // 作り直さない（印の字が替わったので、作る所は通らない）。外すのは、人の画面で
+        let n2 = hub2.store.data.lock().orders.len();
+        assert_eq!(hub2.rule2_news(stopped[0], &t.pres), "");
+        assert_eq!(hub2.rule2_news(stopped[1], &t.pres), "");
+        assert_eq!(hub2.store.data.lock().orders.len(), n2);
+        ipc(&hub2, "org:orderNews", &[json!(stopped[0]), json!("")]).unwrap();
+        hub2.company_badge_forget();
+        assert_eq!(hub2.company_badge()["news"], json!(3));
+        drop(hub2);
         // 社長の台帳の節に、ルール 2
         let ps = hub.store.data.lock().sessions.iter().find(|x| x.id == t.pres).unwrap().clone();
         assert!(hub.org_ledger_block(&ps).contains(RULE2_PRES));

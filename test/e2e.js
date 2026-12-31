@@ -709,6 +709,13 @@ public static class W {
           const good = await inv('org:setNews', 'orgapp');
           const ls = JSON.parse(txt(await tcall(pc, 'order_list', {})));
           check('ルール 2：ニュースの事業は人の画面で決め（無い事業は断る）、MCP の order_list で読める', bad.ok === false && good.ok === true && ls.settings.newsBusiness === 'orgapp', JSON.stringify(ls.settings || {}).slice(0, 200));
+          // 決裁箱の行は、Hub の側で絞る（作れなかった・途中で止まった根だけ。印の数と同じ判定。開いている根は入らない）
+          const stuck = await inv('org:orders', { newsStuck: true, limit: 300 });
+          const bdg = await inv('company:badge');
+          const rows = (stuck.value && stuck.value.orders) || [];
+          check('ルール 2：決裁箱の行（newsStuck）は、印の数と同じで、開いている根を入れない',
+            stuck.ok === true && bdg.ok === true && rows.length === bdg.value.news && !rows.some((o) => o.id === nn) && rows.every((o) => o.kind === 'root' && o.news && o.newsError && !o.newsOrder && !o.newsMaking),
+            JSON.stringify({ n: rows.length, badge: bdg.value && bdg.value.news }));
           const off = await inv('org:orderNews', nn, '');
           check('ルール 2：持ち主は、画面で印を外せる', off.ok === true && (await on()).news === '', JSON.stringify(off).slice(0, 200));
           await inv('org:setNews', '');

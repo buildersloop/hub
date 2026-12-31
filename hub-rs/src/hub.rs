@@ -341,6 +341,8 @@ impl Hub {
         });
         hub.sync_attached();
         hub.chat_load();
+        // ルール 2（#461 PR 5）：ニュースの案の指示を作る途中で止まった根を、決裁箱に出す（作り直さない）
+        hub.rule2_recover();
         (hub, rx)
     }
 
