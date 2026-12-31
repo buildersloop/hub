@@ -1634,6 +1634,42 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.deepStrictEqual(names, ['buildersloop_hub_v10::hub::Hub::start_session', 'buildersloop_hub_v11::crash::read_mark']);
     assert.deepStrictEqual(hubNames(Buffer.from('core::fmt::write std::rt::lang_start', 'latin1')), []);
   });
+  check('配る前の確かめ（test/release-check.js）：リポジトリと部品の置き場の実のパスを数え、パスも、渡したファイルの場所も出さない', () => {
+    const { countPath, pathForms } = require('./release-check.js');
+    const { spawnSync } = require('child_process');
+    const S = path.sep;
+    const dir = ['D:', 'bh-test', '日本 語', 'repo'].join(S);
+    const buf = Buffer.concat([
+      Buffer.from('\0' + dir + S + 'hub-rs\0' + dir.toUpperCase().split(S).join('/') + '/src\0' + dir.split(S).join(S + S) + '\0D:/bh-test/other\0', 'utf8'),
+      Buffer.from([0x41]), Buffer.from(dir + S + 'x\0', 'utf16le')]);
+    assert.strictEqual(countPath(buf, dir), 4, '大文字・小文字、区切りの向きと重なり、UTF-16 も数える');
+    assert.strictEqual(countPath(Buffer.from('/hub/hub-rs/src/main.rs /cargo/registry'), dir), 0);
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'blh-relcheck-'));
+    try {
+      const repo = path.resolve(__dirname, '..');
+      const home = path.join(d, 'cargo-home'); fs.mkdirSync(home);
+      const run = (tool, args, ch) => { const r = spawnSync(process.execPath, [path.join(__dirname, tool), ...args], { encoding: 'utf8', env: { ...process.env, CARGO_HOME: ch || home } }); return { status: r.status, out: r.stdout + r.stderr }; };
+      const secret = (out) => [repo, d, home].some((p) => out.toLowerCase().includes(p.toLowerCase()) || out.toLowerCase().includes(path.basename(p).toLowerCase() + S));
+      const w = (name, text) => { const p = path.join(d, name); fs.writeFileSync(p, text); return p; };
+      const clean = run('release-check.js', [w('ok.exe', 'xx /hub/hub-rs/src/a.rs /cargo/registry/b.rs')]);
+      assert.ok(clean.status === 0 && clean.out.includes('リポジトリの実のパス：0 回') && clean.out.includes('部品の置き場（CARGO_HOME）の実のパス：0 回'), clean.out);
+      const r1 = run('release-check.js', [w('repo.exe', 'xx ' + repo + S + 'hub-rs\0')]);
+      assert.ok(r1.status === 1 && /リポジトリの実のパス：[1-9]\d* 回/.test(r1.out) && r1.out.includes('よくない'), r1.out);
+      const r2 = run('release-check.js', [w('home.exe', Buffer.from(fs.realpathSync.native(home) + S + 'registry', 'utf16le'))]);
+      assert.ok(r2.status === 1 && /CARGO_HOME）の実のパス：[1-9]\d* 回/.test(r2.out), r2.out);
+      // 部品の置き場が無ければ、「0 回」と言わずに止まる
+      const r3 = run('release-check.js', [path.join(d, 'ok.exe')], path.join(d, 'no-such-home'));
+      assert.ok(r3.status === 2 && r3.out.includes('読めません：ENOENT'), r3.out);
+      assert.throws(() => pathForms(path.join(d, 'no-such-home')), /ENOENT/);
+      // 読めないとき：エラーの種類だけ。渡したパスは出さない
+      const gone = path.join(d, 'gone.exe');
+      for (const r of [run('release-check.js', [gone]), run('pdb-id.js', [gone, gone])]) assert.ok(r.status === 2 && r.out.trim().endsWith('読めません：ENOENT') && !r.out.includes('gone'), r.out);
+      const bad = run('pdb-id.js', [w('bad.exe', Buffer.alloc(0x200)), gone]);
+      assert.ok(bad.status === 2 && bad.out.trim() === '読めません：中身の形が違います', bad.out);
+      for (const r of [r1, r3, bad]) assert.ok(!secret(r.out), r.out);
+      assert.ok(!r2.out.includes('registry') || !secret(r2.out), r2.out);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
   check('配る exe の組み立て（test/build-release.js）：部品の置き場・リポジトリ・外の出力先を、中立の名前に置き換える', () => {
     const { remapFlags } = require('./build-release.js');
     const home = path.resolve('D:/bh-test/home/.cargo'); const root = path.resolve('D:/bh-test/repo');

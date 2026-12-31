@@ -28,6 +28,7 @@ V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/ma
 1. リポジトリの直下で `npm ci`（`package-lock.json` のとおりの部品だけを入れるため。画面の xterm を `node_modules` から写すため）。
 2. `cd hub-rs` → `cargo test --locked`（単体）→ リポジトリの直下に戻って `node test/build-release.js`（中身は `cargo build --release --locked` に、パスの置き換えを足したもの。`--locked` は、`Cargo.lock` のとおりの部品だけで組み立てるため。`cargo test` にも付ける：付けないと、`Cargo.toml` とずれているときに `Cargo.lock` を黙って書き換え、そのあとの `--locked` の組み立てが通ってしまう）。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
    - **配る exe は、`cargo build` を直に打たず、この台本で作る**：exe に入る場所の文字（panic の場所など）の、部品の置き場（`CARGO_HOME`）・リポジトリ・外の出力先を、`/cargo`・`/hub`・`/target` に置き換える（`--remap-path-prefix`）。組み立てた PC の利用者名・フォルダの名前を、exe に入れないため。出力先を変えるときは、`node test/build-release.js --target-dir <場所>`。`RUSTFLAGS` が入っていると、混ざらないよう止まる。台本は置き換えを `CARGO_ENCODED_RUSTFLAGS` で渡すので、`.cargo/config(.toml)` の `rustflags` は使われない（いまは、どこにも無い）。config に `rustflags` を足すときは、台本にも足す。
+   - **組み立ては、利用者のフォルダ（`C:\Users\…`）の外で行う**：リポジトリと出力先を、利用者名の入らない場所（例：`D:\` の下のフォルダ）に置く。部品が、組み立てのときのフォルダの場所を文字として exe に入れることがあり、そこには上の置き換えが効かないため。
    - **配る exe は、`--features test-hooks` を付けずに作る**（付けると、試験用のしかけ〔画面で JavaScript を動かす〕が入る。付けた版は、計測などの手元の試験だけに使う）。
    - 先に、公開の接尾辞の一覧（部品 `psl`。一覧は部品の版に入っている）を新しくする：`hub-rs/Cargo.toml` の `psl = "=…"` を、crates.io のいちばん新しい版に書き換え、`cargo test` を流して、`Cargo.lock` と一緒に PR で入れる。この部品は、自動で数日ごとに版が出るので、上げるたびに前の版と比べて確かめ、PR に書く：① 持ち主が同じ ② `build = false` と `#![forbid(unsafe_code)]` のまま ③ 依存が `psl-types` だけ ④ 変わったのが `data/rules.txt` と `src/list.rs`（と版の番号）だけ。違えば、上げずに中を見る。
    - 画面（WebView2）の起動の設定の環境変数（`WEBVIEW2_…`）を使うのも、試験用の版だけ。配る exe は、起動のときに外す。
@@ -36,7 +37,7 @@ V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/ma
    - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --locked --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
    - **配る exe**（同じ試験から、画面に打鍵を送るものを除く。画面の起動の設定を環境から受け取らないことも確かめる）：`E2E_EXE=<配る exe> E2E_SHIP=1 node test/e2e.js`
    - 試験用の版を、配るフォルダに写さない（試験用の版は、起動のたびに「試験用に作った版」と画面に出す）。
-   - 配る exe を、出す前に `node test/release-check.js <配る exe> <PDB>` で確かめる。「よい」（値 0）が出るまで出さない。exe の中に利用者のフォルダのパス（`\Users\`）が 0 か所で、PDB が同じ組み立てで、Hub の関数の名前が入っていることを見る（読むだけ。見つけたパスは、利用者名を伏せて出す）。
+   - 配る exe を、出す前に `node test/release-check.js <配る exe> <PDB>` で確かめる。「よい」（値 0）が出るまで出さない。exe の中に、利用者のフォルダのパス（`\Users\`）が 0 か所、リポジトリの実のパスと部品の置き場（`CARGO_HOME`）の実のパスが 0 回で、PDB が同じ組み立てで、Hub の関数の名前が入っていることを見る（読むだけ。見つけた利用者のフォルダのパスは、利用者名を伏せて出し、リポジトリと部品の置き場は、数だけを出す）。組み立てたのと同じリポジトリで、同じ `CARGO_HOME` のまま動かす。
    - 2 つの exe を組み立てたら、リポジトリの直下で `git diff --exit-code HEAD -- package-lock.json hub-rs/Cargo.lock` を流し、lock のファイルが 1 バイトも変わっていないことを見る（`HEAD` を付けて、`git add` 済みの変更も見る）（変わっていれば止める。どの手順が書き換えても、ここで気づける）。
 4. 版ごとのフォルダ（例：`<出力先>\V9\`）に exe を写す。起動中の exe は上書きできない。
 5. 配る exe と同じ組み立ての PDB（`hub-rs/target/release/buildersloop_hub_v<n>.pdb`。`--target-dir`〔`CARGO_TARGET_DIR`〕を変えたときは、その下の `release`）を、公開しない所（git に入れないフォルダ。例：`private/pdb/<版>/`）に写して残す。

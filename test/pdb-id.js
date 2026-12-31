@@ -1,6 +1,6 @@
 // 配る exe と PDB が、同じ組み立てのものかを照らす（docs/RELEASING.md の手順 5）。部品は使わない。
 // exe の中の記録（デバッグ情報の RSDS）の GUID・age と、PDB の情報の流れ（MSF 7.00 の stream 1）の GUID・age をくらべる。
-// 使い方：node test/pdb-id.js <exe> <PDB>   … 合えば「合う」と出して 0 で終わる。違えば「違う」と出して 1。読めないときは 2
+// 使い方：node test/pdb-id.js <exe> <PDB>   … 合えば「合う」と出して 0 で終わる。違えば「違う」と出して 1。読めないときは 2（渡したパスは出さず、エラーの種類だけを出す）
 'use strict';
 const fs = require('fs');
 
@@ -64,13 +64,16 @@ function pdbId(file) {
   }
 }
 
+// 読めなかったわけ：エラーの種類（ENOENT など）だけ。e.message には渡したパスが入るので、出さない
+function why(e) { return e.code || '中身の形が違います'; }
+
 if (require.main === module) {
   const [exe, pdb] = process.argv.slice(2);
   if (!exe || !pdb) { console.error('使い方：node test/pdb-id.js <exe> <PDB>'); process.exit(2); }
   let a; let b;
-  try { a = exeId(exe); b = pdbId(pdb); } catch (e) { console.error(`読めません：${e.message}`); process.exit(2); }
+  try { a = exeId(exe); b = pdbId(pdb); } catch (e) { console.error(`読めません：${why(e)}`); process.exit(2); }
   const same = a.guid === b.guid && a.age === b.age;
   console.log(`exe：${a.guid}・age ${a.age}\nPDB：${b.guid}・age ${b.age}\n${same ? '合う' : '違う'}`);
   process.exit(same ? 0 : 1);
 }
-module.exports = { exeId, pdbId };
+module.exports = { exeId, pdbId, why };

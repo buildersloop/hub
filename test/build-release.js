@@ -13,8 +13,11 @@ const path = require('path');
 const os = require('os');
 const { spawnSync } = require('child_process');
 
+// 部品の置き場（CARGO_HOME。無ければ ~/.cargo）
+function cargoHomeOf(env) { return path.resolve(env.CARGO_HOME || path.join(os.homedir(), '.cargo')); }
+
 function remapFlags(env, root, args) {
-  const cargoHome = path.resolve(env.CARGO_HOME || path.join(os.homedir(), '.cargo'));
+  const cargoHome = cargoHomeOf(env);
   const pairs = [[cargoHome, '/cargo'], [path.resolve(root), '/hub']];
   const i = args.indexOf('--target-dir');
   const target = i >= 0 ? args[i + 1] : (args.find((a) => a.startsWith('--target-dir=')) || '').slice('--target-dir='.length) || env.CARGO_TARGET_DIR;
@@ -42,4 +45,4 @@ if (require.main === module) {
   if (r.error) { console.error(`cargo を動かせません：${r.error.message}`); process.exit(2); }
   process.exit(r.status === null ? 1 : r.status);
 }
-module.exports = { remapFlags };
+module.exports = { remapFlags, cargoHomeOf };
