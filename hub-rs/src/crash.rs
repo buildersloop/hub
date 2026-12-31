@@ -146,10 +146,11 @@ impl Hub {
     }
 
     /// 画面（人）に出す：前回落ちたときに止まったセッションのうち、いま止まっていて、片付けていないもの。無ければ null。
-    /// 行は 1 セッションずつ（あとで、行ごとに「どの会話の記録で再開するか」を足せる形。#215）
+    /// 行は 1 セッションずつ（あとで、行ごとに「どの会話の記録で再開するか」を足せる形。#215）。
+    /// stopped：停止中の事業（全体の停止・停止中の事業のフォルダも）のセッション。画面は「停止中」と出し、既定では選ばない
     pub fn crash_info(&self) -> Value {
         let Some(c) = self.crash.lock().clone() else { return Value::Null };
-        let rows: Vec<(String, Value)> = {
+        let rows: Vec<(crate::store::Session, Value)> = {
             let d = self.store.data.lock();
             let hq = Self::hq_id_locked(&d);
             c.ids
@@ -158,11 +159,19 @@ impl Hub {
                 .filter(|s| !s.archived)
                 .map(|s| {
                     let org = Self::org_role_locked(&d, &hq, s);
-                    (s.id.clone(), json!({ "id": s.id, "name": clean_label(&s.name, 80), "businessId": s.business_id, "kind": s.kind, "org": org.key() }))
+                    (s.clone(), json!({ "id": s.id, "name": clean_label(&s.name, 80), "businessId": s.business_id, "kind": s.kind, "org": org.key() }))
                 })
                 .collect()
         };
-        let rows: Vec<Value> = rows.into_iter().filter(|(id, _)| !self.ptys.is_running(id)).map(|(_, v)| v).collect();
+        // 停止中かは、データの鍵を放したあとで見る（stopped_for が鍵を取る）
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .filter(|(s, _)| !self.ptys.is_running(&s.id))
+            .map(|(s, mut v)| {
+                v["stopped"] = json!(self.stopped_for(&s));
+                v
+            })
+            .collect();
         if rows.is_empty() {
             return Value::Null;
         }
@@ -203,7 +212,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Store;
+    use crate::store::{CompanyStopRec, Store};
 
     fn hub_in(dir: &Path) -> Arc<Hub> {
         std::fs::create_dir_all(dir).unwrap();
@@ -292,6 +301,39 @@ mod tests {
         assert_eq!(hub2.crash_start(), None);
         assert_eq!(hub2.crash_info(), Value::Null);
         hub2.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sessions_of_a_stopped_business_are_marked_as_stopped() {
+        // 停止中の事業のセッションも一覧には出すが、停止中の印を付ける（画面は、印のあるものを既定では選ばない）
+        let d = tmp();
+        let hub = hub_in(&d);
+        add(&hub, "s-run", Some(1_000), false);
+        add(&hub, "s-held", Some(1_000), false);
+        {
+            let mut g = hub.store.data.lock();
+            let mut b = g.businesses[0].clone();
+            b.id = "held".into();
+            b.name = "止めた事業".into();
+            g.businesses.push(b);
+            g.sessions.iter_mut().find(|s| s.id == "s-held").unwrap().business_id = "held".into();
+        }
+        hub.store.save_now().unwrap();
+        write_mark(&d, &AliveMark { started_at: 1, alive_at: 2_000, running: 2 }).unwrap();
+        hub.crash_start().unwrap();
+        let marks = |hub: &Hub| -> Vec<(String, bool)> {
+            hub.crash_info()["rows"].as_array().unwrap().iter().map(|r| (r["id"].as_str().unwrap().to_string(), r["stopped"].as_bool().unwrap())).collect()
+        };
+        assert_eq!(marks(&hub), [("s-run".to_string(), false), ("s-held".to_string(), false)]);
+        hub.store.data.lock().company_stops.insert("held".into(), CompanyStopRec { at: 1 });
+        assert_eq!(marks(&hub), [("s-run".to_string(), false), ("s-held".to_string(), true)], "止めた事業のものだけ");
+        hub.store.data.lock().company_stops.remove("held");
+        assert_eq!(marks(&hub)[1].1, false, "停止を解けば、ふつうの行");
+        hub.store.data.lock().company_global_stop = Some(CompanyStopRec { at: 1 });
+        assert!(marks(&hub).iter().all(|(_, s)| *s), "全体の停止なら、すべて");
+        assert!(hub.ptys.running_pids().is_empty(), "印を付けるだけで、起こさない");
+        hub.shutdown();
         let _ = std::fs::remove_dir_all(&d);
     }
 
