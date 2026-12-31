@@ -8,6 +8,7 @@ const IB_KINDS = [
   ['orgprop', '組織の変更案', 'AI がまとめて出した、組織の形の変更です。出しただけでは何も変わりません。中身を見て、選んだ項目だけを反映するか、却下します。'],
   ['claudemd', 'CLAUDE.md の変更案', 'AI が出した、CLAUDE.md（その場所で起動した Claude Code が最初に読む指示書）の書き換えの案です。差分を見てから、反映か却下を選びます。'],
   ['asks', '会議の「持ち主が決めること」', '経営会議で、社長があなたに聞いたことです。印（対応した・見送る）は、社長に知らせるだけで、承認ではありません。'],
+  ['rules', '全社のルール（RULES.md）の変更', 'RULES.md が、あなたが確かめたあとに書き換えられました。配っているのは、確かめた版のままです。差を見て、確かめ直すか、確かめた字でファイルを書き戻します。'],
 ];
 const ibUser = {};   // 種類ごとに、人が開いた（true）・たたんだ（false）。開き直しても、そのまま。件数が 0 の種類は、人が開いたとき・直前の操作の結果を見せるときだけ開く
 const ibSeen = {};   // CLAUDE.md の変更案ごとに、差分を出したか（差分を見るまでは、反映を押せない）
@@ -50,7 +51,7 @@ const apCell = (b) => [b.pendingItems.length || '', b.unverifiedItems.filter(apW
 function coBadge(v) {
   const u = Number(v.unverified) || 0;
   // 決裁箱の種類ごと（短い名前・くわしい名前・数）。0 件の種類は出さない
-  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['会議', '会議の「持ち主が決めること」', v.asks]]
+  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['会議', '会議の「持ち主が決めること」', v.asks], ['RULES', '全社のルール（RULES.md）の変更', v.rules]]
     .filter((x) => Number(x[2]) > 0);
   const total = kinds.reduce((n, x) => n + Number(x[2]), 0);
   const parts = [...(v.globalStop ? ['⏸ 全体停止中'] : []), ...kinds.map((x) => `${x[0]} ${x[2]}`)];
@@ -188,6 +189,12 @@ async function coInbox(ov) {
       ...(asks.length ? asks : askOpen ? [] : [ibNone()]),
       el('div', { className: 'codim', textContent: '印を付けたもの・会議の中身・日報は、下の「経営会議」のタブにあります。' })] };
   } else secs.asks = { count: null, kids: [ibErr('会議の「持ち主が決めること」', mr.error)] };
+
+  // 6. 全社のルール（RULES.md）が、確かめたあとに変わった（全社の事業の画面と同じ部品。crules.rs）
+  if (ov.rulesVerified === false && ov.hq) {
+    const rg = await window.hub.invoke('company:get', ov.hq);
+    secs.rules = rg.ok ? { count: 1, kids: coRulesBox(rg.value, () => ibRefresh('rules')) } : { count: null, kids: [ibErr('全社のルール（RULES.md）', rg.error)] };
+  } else secs.rules = { count: 0, kids: [ibNone()] };
 
   const total = IB_KINDS.reduce((n, [k]) => n + (secs[k].count || 0), 0);
   const box = el('div', { className: 'cobox ibox' + (total || secs.approvals.warn ? ' warn' : '') });
