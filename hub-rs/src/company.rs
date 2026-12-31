@@ -2124,6 +2124,8 @@ impl Hub {
             "limitTotal": limit_total,
             // V10.1：オーナーがまだ決めていない組織の変更案の数（「🏛 経営」の印。中身は、人の画面の org:proposals で読む）
             "proposals": self.org_proposals_open(),
+            // #461 PR 5：ルール 2 のニュースの案の指示を作れなかった根の数（決裁箱。印を外すと消える）
+            "news": self.store.data.lock().orders.iter().filter(|o| o.kind == "root" && !o.news.is_empty() && !o.news_error.is_empty() && o.news_order == 0).count(),
         });
         *self.company_badge_cache.lock() = Some((now_ms(), v.clone()));
         v

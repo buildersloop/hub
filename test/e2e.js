@@ -696,6 +696,25 @@ public static class W {
         check('ルール 3：日報を書いたあとは、通過できる', !r.isError && /工程|社長の確認/.test(txt(r)), txt(r));
         r = await tcall(pc, 'order_update', { ref: n, act: 'cancel' });
         check('指示書：出した社長は、指示を取り消せる（後片付け）', !r.isError, txt(r));
+        // ルール 2：社長は根に印（news）を付けられる。印の付け外しとニュースの事業は、人の画面の口だけ（MCP の道具は無い）
+        if (tools.includes('order_list') && (await inv('org:settings')).value.newsBusiness !== undefined) {
+          r = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e のルール 2', order: { act: 'instruct', business: 'orgapp', title: 'e2e の新しい版', news: 'blog' } });
+          check('ルール 2：印は release・business だけ', r.isError === true && /release/.test(txt(r)), txt(r));
+          r = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e のルール 2', order: { act: 'instruct', business: 'orgapp', title: 'e2e の新しい版', news: 'release' } });
+          const nn = Number((/台帳 #(\d+)/.exec(txt(r)) || [])[1] || 0);
+          const on = async () => ((await inv('org:orders', { ref: nn })).value.orders || []).find((o) => o.id === nn) || {};
+          check('ルール 2：社長の根の指示に、印が付く', !r.isError && nn > 0 && (await on()).news === 'release', txt(r));
+          check('ルール 2：MCP に、印やニュースの事業を変える道具は無い', !tools.some((x) => /news/i.test(x)));
+          const bad = await inv('org:setNews', 'e2e-no-such');
+          const good = await inv('org:setNews', 'orgapp');
+          const ls = JSON.parse(txt(await tcall(pc, 'order_list', {})));
+          check('ルール 2：ニュースの事業は人の画面で決め（無い事業は断る）、MCP の order_list で読める', bad.ok === false && good.ok === true && ls.settings.newsBusiness === 'orgapp', JSON.stringify(ls.settings || {}).slice(0, 200));
+          const off = await inv('org:orderNews', nn, '');
+          check('ルール 2：持ち主は、画面で印を外せる', off.ok === true && (await on()).news === '', JSON.stringify(off).slice(0, 200));
+          await inv('org:setNews', '');
+          r = await tcall(pc, 'order_update', { ref: nn, act: 'cancel' });
+          check('ルール 2：後片付け（社長が取り消す）', !r.isError, txt(r));
+        } else console.log('SKIP ルール 2（道具が無い版）');
         await pc.close(); await hc.close();
       }
       for (const id of [ORG.pres, ORG.head]) await inv('session:stop', id);

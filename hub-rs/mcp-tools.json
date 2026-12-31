@@ -235,6 +235,11 @@
        },
        "description": "instruct（根の指示）：足したい工程（Hub が足すものは減らせない）"
       },
+      "news": {
+       "type": "string",
+       "enum": ["release", "business"],
+       "description": "instruct（根の指示・社長だけ）：ルール 2 の印。release＝新しい版・business＝新しい事業。その根を完了（done）にすると、Hub が、社長からマーケティング部長へ、ニュースの案の根の指示を作る（公開・投稿はしない）"
+      },
       "title": {
        "type": "string",
        "description": "instruct：題（1 行 80 字まで）"

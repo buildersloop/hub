@@ -551,6 +551,9 @@ pub struct Settings {
     /// 経営：全体・戦略の事業の id。人が画面で決める
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub hq_business: String,
+    /// 経営：ルール 2（#461 PR 5）のニュースの案を作る事業の id。人が画面で決める（IPC の org:setNews。MCP は読むだけ）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub news_business: String,
     /// 経営：AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。人が画面で決める（MCP は読むだけ）
     #[serde(default, skip_serializing_if = "AgentLimits::is_empty", deserialize_with = "lenient")]
     pub agent_limits: AgentLimits,
@@ -754,6 +757,14 @@ pub struct Order {
     /// 結びつけた BACKLOG の行（データ）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub backlog: String,
+    /// 根だけ：ルール 2 の印（release＝新しい版・business＝新しい事業・空）。付けるのは、根を出す社長と、持ち主（画面）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub news: String,
+    /// 根だけ：ルール 2 で Hub が作った指示の番号（作ったら、2 度は作らない）と、作れなかった理由（決裁箱に出す。作り直さない）
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub news_order: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub news_error: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_vec")]
     pub history: Vec<OrderEvent>,
     /// 止まっている印（Hub の見回りが付ける。理由の種類）と、付けた時刻

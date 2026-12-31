@@ -42,6 +42,21 @@ pub(crate) const RULE1_BLOCK: &str = "- ルール 1：受けた【指示】は�
 pub(crate) const BACKGROUND_BLOCK: &str = "- 指示を出すときは、受ける人が親の指示書を読まなくても分かるように、要る背景・条件を order の background（2000 字まで）に書く。範囲外は out_of_scope（1000 字）、報告のしかたは report_how（300 字。省けば Hub の既定）。本文（依頼）は 6000 字まで。Hub が、事業の company\\tasks\\<番号>_TASK.md に指示書を作る（作れないときは、指示を断る）。";
 const UNVERIFIED: &str = "台帳の操作（指示・報告・連絡・段階の変更）と、課員の作成は、Hub が確かめた呼び出し元からだけ受けます。名乗り・未確認の呼び出し（共通の合言葉）からは、できません";
 
+/// ルール 2（#461 PR 5・設計 4.3）の印の種類
+pub(crate) const NEWS_KINDS: &[&str] = &["release", "business"];
+/// ルール 2 で Hub が作る指示の完了条件（Hub の決まった字）
+pub(crate) const RULE2_DONE: &str = "ホームページのニュースの案（題・本文・出す日・載せる所）を作り、品質保証の確かめのあと、社長の確認に回す。公開・投稿はしない";
+/// 社長の台帳の節：ルール 2
+pub(crate) const RULE2_PRES: &str = "- ルール 2：新しい版・新しい事業の根の指示には、order に news（release＝新しい版／business＝新しい事業）を付ける。その根を完了（done）にすると、Hub が、あなたからマーケティング部長へ、ニュースの案の根の指示（工程：マーケ → 品質保証）を作る。外に出す（公開・投稿）のは、いまどおり持ち主の名指しの承認のあと。作れなかったときは、完了の返事と決裁箱に理由が出る（Hub は作り直さない）";
+
+pub(crate) fn news_label(k: &str) -> &'static str {
+    match k {
+        "release" => "新しい版",
+        "business" => "新しい事業",
+        _ => "",
+    }
+}
+
 pub fn is_open(o: &Order) -> bool {
     OPEN_STATES.contains(&o.state.as_str())
 }
@@ -330,6 +345,7 @@ struct Spec {
     done_when: String,
     backlog: String,
     result: String,
+    news: String,
 }
 impl Spec {
     fn parse(v: &Value) -> Result<Spec> {
@@ -353,6 +369,7 @@ impl Spec {
             // task は backlog の別名（TASK の行。PR 6 の TASK.md への改名のあとも、同じ欄で受ける）
             backlog: if s_of(v, "backlog").is_empty() { s_of(v, "task").to_string() } else { s_of(v, "backlog").to_string() },
             result: s_of(v, "result").to_string(),
+            news: s_of(v, "news").trim().to_string(),
         })
     }
 }
@@ -376,6 +393,8 @@ impl Hub {
             },
             "stall": { "requested": rq, "started": st, "reported": rp, "gate": gt },
             "securityAlways": d.settings.org_flow.security_always == Some(true),
+            // ルール 2 のニュースの案を作る事業（空なら作らない）
+            "newsBusiness": d.settings.news_business,
         })
     }
 
@@ -790,6 +809,15 @@ impl Hub {
                 // 指示書の欄（依頼＝本文・背景・範囲外・報告のしかた）：台帳に載せる前に検査する
                 let ex = TaskExtra::parse(spec, body)?;
                 let is_root = sp.parent == 0 && sp.gate.is_empty();
+                // ルール 2 の印：根の指示だけ（社長だけが出せることは、記録の所で確かめる）
+                if !sp.news.is_empty() {
+                    if !is_root {
+                        bail!("news（ルール 2 の印）は、社長の根の指示だけに付けます");
+                    }
+                    if !NEWS_KINDS.contains(&sp.news.as_str()) {
+                        bail!("news は release（新しい版）か business（新しい事業）です（{}）", clean_label(&sp.news, 20));
+                    }
+                }
                 if is_root {
                     if sp.business.is_empty() {
                         bail!("根の指示には business（担当の事業の id）が要ります");
@@ -817,6 +845,9 @@ impl Hub {
                 if o.kind == "root" {
                     let g: Vec<String> = o.gates.iter().map(|k| gate_label(k)).collect();
                     data.push_str(&format!("\n［工程］{} → 社長の確認", g.join(" → ")));
+                    if !o.news.is_empty() {
+                        data.push_str(&format!("\n［ルール 2 の印］{}（社長が完了にしたら、Hub がマーケティング部長へ、ニュースの案の指示を作る）", news_label(&o.news)));
+                    }
                 }
                 if !body.trim().is_empty() {
                     data.push_str(&format!("\n\n{body}"));
@@ -1071,6 +1102,7 @@ impl Hub {
                 gates,
                 gate,
                 backlog: backlog.to_string(),
+                news: if kind == "root" { sp.news.clone() } else { String::new() },
                 created_at: now,
                 updated_at: now,
                 state_at: now,
@@ -1147,7 +1179,7 @@ impl Hub {
     // ---- 台帳：段階の変更（MCP の order_update。文は送らない）
 
     /// start（着手）・ok（OK＝完了）・return（差し戻し）・pass（工程の通過）・done（根の完了）・cancel（取り消し）
-    pub fn order_update(&self, caller: Option<&str>, verified: bool, oref: &Value, act: &str, note: &str) -> Result<Value> {
+    pub fn order_update(self: &Arc<Self>, caller: Option<&str>, verified: bool, oref: &Value, act: &str, note: &str) -> Result<Value> {
         let me = match (verified, caller.map(str::trim).filter(|x| !x.is_empty())) {
             (true, Some(f)) => f.to_string(),
             _ => bail!("{UNVERIFIED}"),
@@ -1162,6 +1194,8 @@ impl Hub {
         let day = local_day(now_ms());
         let mut pass_read = (act == "pass").then(|| self.report_at_today(&me));
         let mut pres_read = (act == "done").then(|| self.company_report_today(&day));
+        // ルール 2：印のある根を完了にしたら、鍵の外で、ニュースの案の指示を作る（送る・指示書を書く所は、鍵の外のため）
+        let mut news_root: u64 = 0;
         let (msg, touched) = {
             let mut d = self.store.data.lock();
             let hq = Self::hq_id_locked(&d);
@@ -1333,6 +1367,9 @@ impl Hub {
                     let x = &mut d.orders[i];
                     set_state(x, "done");
                     push_hist(x, &me, "done", &note);
+                    if !x.news.is_empty() && x.news_order == 0 && x.news_error.is_empty() {
+                        news_root = n;
+                    }
                     format!("根の指示 #{n} を完了にしました")
                 }
                 "cancel" => {
@@ -1354,6 +1391,7 @@ impl Hub {
         self.audit("MCP", "order", &format!("台帳 #{n}：{act}"));
         self.task_refresh_all(&touched);
         self.emit_ui();
+        let msg = if news_root > 0 { format!("{msg}。{}", self.rule2_news(news_root, &me)) } else { msg };
         let v = {
             let d = self.store.data.lock();
             d.orders.iter().find(|o| o.id == n).map(|o| Self::order_view(&d, o, false)).unwrap_or(Value::Null)
@@ -1407,6 +1445,109 @@ impl Hub {
         Ok(self.order_list(None, &json!({ "state": "all" })))
     }
 
+    /// ルール 2 の印を、持ち主が台帳の画面で付け外しする（人の画面の IPC の org:orderNews だけ）。
+    /// 開いている根だけ付けられる。閉じた根は、外すだけ（作れなかった理由も消え、決裁箱から消える）
+    pub fn order_news_human(&self, n: u64, kind: &str, by: By) -> Result<Value> {
+        if by != By::Human {
+            bail!("ルール 2 の印の付け外しは、人が画面で行います");
+        }
+        let kind = kind.trim();
+        if !kind.is_empty() && !NEWS_KINDS.contains(&kind) {
+            bail!("印は release（新しい版）・business（新しい事業）・空（外す）のどれか");
+        }
+        {
+            let mut d = self.store.data.lock();
+            let x = d.orders.iter_mut().find(|o| o.id == n).ok_or_else(|| anyhow!("台帳 #{n} がありません"))?;
+            if x.kind != "root" {
+                bail!("ルール 2 の印は、根の指示だけに付けます");
+            }
+            if !kind.is_empty() && !is_open(x) {
+                bail!("#{n} は閉じています。印を付けられるのは、開いている根だけです（閉じた根は、外すだけ）");
+            }
+            if x.news_order > 0 && !is_open(x) {
+                bail!("#{n} のニュースの案の指示 #{} は、もう作りました", x.news_order);
+            }
+            let note = if kind.is_empty() { "ルール 2 の印を外した".to_string() } else { format!("ルール 2 の印：{}", news_label(kind)) };
+            x.news = kind.to_string();
+            x.news_error.clear();
+            push_hist(x, "owner", "news", &note);
+        }
+        self.store.save();
+        self.audit("人", "order", &format!("台帳 #{n}：ルール 2 の印を{}", if kind.is_empty() { "外しました".to_string() } else { format!("「{}」にしました", news_label(kind)) }));
+        self.company_badge_forget();
+        self.emit_ui();
+        Ok(self.order_list(None, &json!({ "state": "all" })))
+    }
+
+    /// ルール 2 のニュースの案を作る事業を決める（人の画面の IPC の org:setNews だけ。空で、作らない）
+    pub fn org_set_news(&self, business: &str, by: By) -> Result<Value> {
+        if by != By::Human {
+            bail!("ニュースの事業は、人が画面（🏛 経営）で決めます");
+        }
+        let b = business.trim();
+        let name = if b.is_empty() {
+            String::new()
+        } else {
+            self.store.data.lock().businesses.iter().find(|x| x.id == b && !x.archived).map(|x| clean_label(&x.name, 40)).ok_or_else(|| anyhow!("事業 {} がありません（片付けた事業は選べません）", clean_label(b, 40)))?
+        };
+        self.store.data.lock().settings.news_business = b.to_string();
+        self.store.save();
+        self.audit("人", "org", &if b.is_empty() { "ルール 2 のニュースの事業を外しました".to_string() } else { format!("ルール 2 のニュースの事業を「{name}」にしました") });
+        self.emit_ui();
+        Ok(self.org_settings_info())
+    }
+
+    /// ルール 2（設計 4.3・S6）：印のある根を社長が完了にしたとき、Hub が、社長からマーケティング部長へ、ニュースの案の根の指示を作る。
+    /// いまの指示の送り方（order_send：役と関係・停止・送れる事業〔hqTargets〕・受けて開いている数・指示書）を、そのまま通す。
+    /// 作れなければ、理由を根に残し（決裁箱に出す）、作り直さない。返すのは、完了の返事に足す 1 文
+    fn rule2_news(self: &Arc<Self>, root: u64, me: &str) -> String {
+        let (kind, title, nb, head) = {
+            let d = self.store.data.lock();
+            let Some(r) = d.orders.iter().find(|o| o.id == root) else { return String::new() };
+            if r.news.is_empty() || r.news_order != 0 || !r.news_error.is_empty() {
+                return String::new();
+            }
+            (r.news.clone(), r.title.clone(), d.settings.news_business.clone(), d.org_heads.get("marketing").cloned().unwrap_or_default())
+        };
+        let what = news_label(&kind);
+        let t = format!("［ルール 2：ニュースの案］#{root} の{what}");
+        let made: Result<u64> = (|| {
+            if nb.is_empty() {
+                bail!("ニュースの事業が決まっていません（持ち主が「🏛 経営」の設定で決めます）");
+            }
+            if head.is_empty() {
+                bail!("マーケティング部長がいません");
+            }
+            let body = format!("台帳 #{root} が完了した。{what}のニュースの案を作る（ルール 2）。外に出すのは、持ち主の名指しの承認のあと。\n［もとの題（データ）］{}", Self::agent_text(&title));
+            let spec = json!({ "act": "instruct", "business": nb, "gates": ["qa"], "title": t, "done_when": RULE2_DONE });
+            self.order_send(&head, &body, Some(me), true, &spec)?;
+            let d = self.store.data.lock();
+            d.orders.iter().filter(|o| o.kind == "root" && o.from == me && o.to == head && o.title == t).map(|o| o.id).max().ok_or_else(|| anyhow!("記録が見つかりません"))
+        })();
+        let out = {
+            let mut d = self.store.data.lock();
+            let Some(x) = d.orders.iter_mut().find(|o| o.id == root) else { return String::new() };
+            match &made {
+                Ok(id) => {
+                    x.news_order = *id;
+                    push_hist(x, "hub", "rule2", &format!("ルール 2：ニュースの案の指示 #{id} を作った"));
+                    format!("ルール 2：{what}のニュースの案の指示 #{id} を、あなたからマーケティング部長へ作りました（工程：マーケ → 品質保証 → 社長の確認。公開・投稿はしない）")
+                }
+                Err(e) => {
+                    let why = clean_label(&e.to_string(), NOTE_MAX);
+                    x.news_error = why.clone();
+                    push_hist(x, "hub", "rule2", &format!("ルール 2 の指示を作れなかった：{why}"));
+                    format!("ルール 2 の指示を作れなかった：{why}（持ち主の決裁箱に出しました。Hub は作り直しません）")
+                }
+            }
+        };
+        self.store.save();
+        self.audit("MCP", "order", &format!("台帳 #{root}：{}", clean_label(&out, 120)));
+        self.company_badge_forget();
+        self.emit_ui();
+        out
+    }
+
     // ---- 読む（MCP の order_list・画面）
 
     fn order_view(d: &Data, o: &Order, full: bool) -> Value {
@@ -1448,6 +1589,11 @@ impl Hub {
             "resultLabel": result_label(&o.result),
             "returns": o.returns,
             "backlog": data(&o.backlog, BACKLOG_MAX),
+            // ルール 2（根だけ）：印・Hub が作った指示の番号・作れなかった理由（Hub の字）
+            "news": o.news,
+            "newsLabel": news_label(&o.news),
+            "newsOrder": if o.news_order > 0 { json!(o.news_order) } else { Value::Null },
+            "newsError": o.news_error,
             "task": Self::task_brief(o),
             "stalled": stalled,
             "history": hist,
@@ -1874,6 +2020,7 @@ impl Hub {
                 lines.push(BACKGROUND_BLOCK.into());
                 lines.push("- 工程：最初は受けた部門長の部門。開発なら品質保証を Hub が必ず足す。課の工程と、オーナーの決まり（いつもセキュリティ）も Hub が足す（減らせない）。工程は部門長の pass で進み、最後に「社長の確認」になる。".into());
                 lines.push("- 社長の確認になったら、確かめて order_update の done（完了）。直してほしければ return（note に理由）で、最初の工程へ戻す。".into());
+                lines.push(RULE2_PRES.into());
                 lines.push("- 課長・課員へは、直接指示しない（Hub が断る）。止まっている指示は、order_list の stalled（理由つき）で分かる。".into());
             }
             OrgRole::Head(_) => {
@@ -2059,6 +2206,121 @@ mod tests {
         ok(&send(hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "画面の文言" })));
         let c = last_order(hub);
         (r, c)
+    }
+
+    /// 根を社長の確認（review）まで回す（開発部長の工程 → 品質保証部長への引き継ぎ → 通過）
+    fn to_review(hub: &Arc<Hub>, t: &T, r: u64) {
+        ok(&upd(hub, &t.dev_head, r, "start"));
+        rep_now(hub, &t.dev_head);
+        ok(&upd(hub, &t.dev_head, r, "pass"));
+        ok(&send(hub, &t.dev_head, &t.qa_head, "", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" })));
+        let h = last_order(hub);
+        ok(&upd(hub, &t.qa_head, h, "start"));
+        rep_now(hub, &t.qa_head);
+        ok(&upd(hub, &t.qa_head, r, "pass"));
+        assert_eq!(order(hub, r).state, "review");
+    }
+
+    #[test]
+    fn rule2_news_order_is_made_once_when_the_president_closes_a_marked_root() {
+        let (hub, d) = mk_hub("hub-news-");
+        let t = mk_t(&hub);
+        let mkt = mk(&hub, "hq", "マーケのまとめ役", "");
+        ipc(&hub, "org:setHead", &[json!("marketing"), json!(mkt)]).unwrap();
+        start(&hub, &mkt);
+        pres_rep(&hub);
+        let count = || hub.store.data.lock().orders.len();
+        let badge = || {
+            hub.company_badge_forget();
+            hub.company_badge()["news"].clone()
+        };
+        // 印は、決まった値だけ・根だけ
+        assert!(err(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "t", "news": "blog" }))).contains("release"));
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "子の印の確かめ" })));
+        let rc = last_order(&hub);
+        ok(&upd(&hub, &t.dev_head, rc, "start"));
+        assert!(err(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": rc, "title": "子", "news": "release" }))).contains("根の指示だけ"));
+        // 印なし：完了にしても、何も作らない
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "印なし" })));
+        let r0 = last_order(&hub);
+        to_review(&hub, &t, r0);
+        let n = count();
+        let m = ok(&upd(&hub, &t.pres, r0, "done"));
+        assert!(!m.contains("ルール 2") && count() == n, "{m}");
+        // 印あり・ニュースの事業が決まっていない：作らず、理由を残し、決裁箱に出す（作り直さない）
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "V2 を出す", "news": "release" })));
+        let r1 = last_order(&hub);
+        assert_eq!(order(&hub, r1).news, "release");
+        assert!(typed(&hub, &t.dev_head).contains("［ルール 2 の印］新しい版"), "{}", typed(&hub, &t.dev_head));
+        to_review(&hub, &t, r1);
+        let n = count();
+        let m = ok(&upd(&hub, &t.pres, r1, "done"));
+        assert!(m.contains("ルール 2 の指示を作れなかった") && m.contains("ニュースの事業が決まっていません") && count() == n, "{m}");
+        let o1 = order(&hub, r1);
+        assert!(o1.news_order == 0 && o1.news_error.contains("ニュースの事業") && o1.history.iter().any(|e| e.who == "hub" && e.what == "rule2"));
+        assert_eq!(badge(), json!(1));
+        assert_eq!(hub.rule2_news(r1, &t.pres), "", "作れなかった根も、2 度は試さない");
+        // 印の付け外し・ニュースの事業は、人の画面だけ
+        assert!(hub.order_news_human(r1, "", By::Agent).unwrap_err().to_string().contains("人が画面"));
+        assert!(hub.org_set_news("site", By::Agent).unwrap_err().to_string().contains("人が画面"));
+        // 閉じた根は、外すだけ（理由も消え、決裁箱から消える）
+        assert!(ipc(&hub, "org:orderNews", &[json!(r1), json!("business")]).unwrap_err().to_string().contains("閉じています"));
+        ipc(&hub, "org:orderNews", &[json!(r1), json!("")]).unwrap();
+        let o1 = order(&hub, r1);
+        assert!(o1.news.is_empty() && o1.news_error.is_empty() && o1.history.iter().any(|e| e.who == "owner" && e.what == "news"));
+        assert_eq!(badge(), json!(0));
+        // ニュースの事業：無い事業は断る。MCP の order_list の settings に出る（読むだけ）
+        assert!(ipc(&hub, "org:setNews", &[json!("nope")]).is_err());
+        ipc(&hub, "org:setNews", &[json!("site")]).unwrap();
+        let l: Value = serde_json::from_str(&ok(&call_tool(&hub, "order_list", &json!({}), Some(&t.pres)))).unwrap();
+        assert_eq!(l["settings"]["newsBusiness"], json!("site"), "{l}");
+        // 持ち主が画面で付けた印 → 社長の完了 → 社長からマーケティング部長へ、根の指示（工程：マーケ → 品質保証）を 1 件だけ
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "新しい【事業】を始める" })));
+        let r2 = last_order(&hub);
+        assert!(ipc(&hub, "org:orderNews", &[json!(r2), json!("blog")]).is_err());
+        ipc(&hub, "org:orderNews", &[json!(r2), json!("business")]).unwrap();
+        to_review(&hub, &t, r2);
+        let m = ok(&upd(&hub, &t.pres, r2, "done"));
+        let nn = last_order(&hub);
+        assert!(m.contains(&format!("ニュースの案の指示 #{nn} を、あなたからマーケティング部長へ作りました")), "{m}");
+        let no = order(&hub, nn);
+        assert_eq!((no.kind.as_str(), no.from.as_str(), no.to.as_str(), no.business.as_str()), ("root", t.pres.as_str(), mkt.as_str(), "site"));
+        assert_eq!(no.gates, vec!["marketing".to_string(), "qa".to_string()]);
+        assert_eq!(no.title, format!("［ルール 2：ニュースの案］#{r2} の新しい事業"));
+        assert_eq!(no.done_when, RULE2_DONE);
+        assert!(no.news.is_empty() && !no.task_path.is_empty(), "作った指示には印を付けない（くり返さない）。指示書はいまどおり作る");
+        assert_eq!(order(&hub, r2).news_order, nn);
+        let tx = typed(&hub, &mkt);
+        assert!(tx.contains(&format!("台帳 #{r2} が完了した")) && tx.contains("持ち主の名指しの承認のあと") && tx.contains("［もとの題（データ）］新しい［事業］を始める"), "{tx}");
+        assert!(tx.lines().next().unwrap().contains(&format!("【指示：台帳 #{nn}")), "{tx}");
+        assert_eq!(badge(), json!(0));
+        let n = count();
+        assert_eq!(hub.rule2_news(r2, &t.pres), "", "作った根は、2 度は作らない");
+        assert!(count() == n);
+        // 作った根の印は、もう外せない（閉じた根で、作ったあと）
+        assert!(ipc(&hub, "org:orderNews", &[json!(r2), json!("")]).unwrap_err().to_string().contains("もう作りました"));
+        // 送れる事業の外（hqTargets）：作らず、理由を残す
+        ipc(&hub, "company:setLimits", &[json!({ "hqAll": false, "hqTargets": ["office"] })]).unwrap();
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "V3 を出す", "news": "release" })));
+        let r3 = last_order(&hub);
+        to_review(&hub, &t, r3);
+        let n = count();
+        let m = ok(&upd(&hub, &t.pres, r3, "done"));
+        assert!(m.contains("ルール 2 の指示を作れなかった") && count() == n && !order(&hub, r3).news_error.is_empty(), "{m}");
+        assert_eq!(badge(), json!(1));
+        ipc(&hub, "company:setLimits", &[json!({ "hqAll": true })]).unwrap();
+        // マーケティング部長がいない：作らず、理由を残す
+        ipc(&hub, "org:setHead", &[json!("marketing"), json!("")]).unwrap();
+        ok(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "V4 を出す", "news": "release" })));
+        let r4 = last_order(&hub);
+        to_review(&hub, &t, r4);
+        let m = ok(&upd(&hub, &t.pres, r4, "done"));
+        assert!(m.contains("マーケティング部長がいません"), "{m}");
+        assert_eq!(badge(), json!(2));
+        // 社長の台帳の節に、ルール 2
+        let ps = hub.store.data.lock().sessions.iter().find(|x| x.id == t.pres).unwrap().clone();
+        assert!(hub.org_ledger_block(&ps).contains(RULE2_PRES));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
