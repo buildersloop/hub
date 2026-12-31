@@ -1813,6 +1813,22 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.ok(keys.includes('frontenddist') && keys.includes('csp'), '設定を読めている');
     assert.ok(!keys.includes('devurl') && !keys.includes('devcsp'), keys.join());
   });
+  check('配る exe の組み立て：TAURI_CONFIG・RUSTFLAGS が入っていれば、cargo を動かす前に止まる（値は出さない）', () => {
+    const { blockedEnv } = require('./build-release.js');
+    const conf = '{"build":{"devUrl":"http://himitsu.example"}}';
+    for (const e of [{ TAURI_CONFIG: conf }, { TAURI_CONFIG: '' }, { tauri_config: conf }]) assert.strictEqual(blockedEnv(e), 'TAURI_CONFIG', JSON.stringify(e));
+    for (const e of [{ RUSTFLAGS: '-g' }, { CARGO_ENCODED_RUSTFLAGS: '-g' }]) assert.strictEqual(blockedEnv(e), 'RUSTFLAGS', JSON.stringify(e));
+    for (const e of [{}, { RUSTFLAGS: '' }, { TAURI_CONFIG_X: 'a', PATH: 'x' }]) assert.strictEqual(blockedEnv(e), null, JSON.stringify(e));
+    // 動かした形：PATH を空のフォルダだけにして、cargo は動かさない（止まらなければ「cargo を動かせません」になる）
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-nocargo-'));
+    try {
+      const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(path|tauri_config|rustflags|cargo_encoded_rustflags)$/i.test(k)));
+      const run = (o) => { const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'build-release.js')], { cwd: empty, env: { ...base, PATH: empty, ...o }, encoding: 'utf8' }); return { status: r.status, out: r.stdout + r.stderr }; };
+      for (const v of [conf, '']) { const r = run({ TAURI_CONFIG: v }); assert.ok(r.status === 2 && r.out.includes('止めます：TAURI_CONFIG') && !r.out.includes('himitsu') && !r.out.includes('パスの置き換え：'), r.out); }
+      const rf = run({ RUSTFLAGS: '-g' }); assert.ok(rf.status === 2 && rf.out.includes('止めます：RUSTFLAGS'), rf.out);
+      const none = run({}); assert.ok(none.out.includes('パスの置き換え：') && none.out.includes('cargo を動かせません') && !none.out.includes('止めます'), none.out);
+    } finally { fs.rmSync(empty, { recursive: true, force: true }); }
+  });
   check('配る exe の組み立て（test/build-release.js）：部品の置き場・リポジトリ・外の出力先を、中立の名前に置き換える', () => {
     const { remapFlags } = require('./build-release.js');
     const home = path.resolve('D:/bh-test/home/.cargo'); const root = path.resolve('D:/bh-test/repo');
