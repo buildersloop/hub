@@ -89,6 +89,13 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.set_org_rules(&opt_s(a, 0))?;
             ui_settings(hub, info)
         }
+        // 組織のルールのファイル（事業の作業フォルダ）：置く・外す・そのまま起こす・動いているセッションに知らせる は、人（画面）だけ（orgfile.rs。不変条件 23）
+        "settings:orgFiles" => hub.org_files(),
+        "settings:orgFilePlace" => hub.org_file_place(&s(a, 0)?, By::Human)?,
+        "settings:orgFileRemove" => hub.org_file_remove(&s(a, 0)?, By::Human)?,
+        "settings:orgFileShow" => hub.org_file_show(&s(a, 0)?)?,
+        "settings:orgFileAllow" => hub.org_file_allow(&s(a, 0)?, &s(a, 1)?, By::Human)?,
+        "settings:orgRulesNotify" => hub.org_rules_notify(By::Human)?,
         "session:create" => {
             let o = obj(a, 0);
             let args = CreateArgs {
@@ -245,11 +252,21 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         }
         "mcp:info" => {
             let (port, cmd) = mcp_command(hub);
-            json!({ "port": port, "cmd": cmd })
+            // 画面には、合言葉を渡さない（伏せた形だけ。本物は「コマンドをコピー」でクリップボードにだけ入る）
+            let tok = hub.store.data.lock().settings.token.clone();
+            let cmd = if tok.is_empty() { cmd } else { cmd.replace(&tok, "●●●●●●（コピーすると、本物が入ります）") };
+            // override：Hub が起動するセッションに、Hub の MCP を渡す設定か（作り直したあとの案内を分けるため）
+            let over = hub.store.data.lock().settings.mcp_override;
+            json!({ "port": port, "cmd": cmd, "override": over })
         }
         "mcp:copyCommand" => {
             let (_, cmd) = mcp_command(hub);
             platform::set_clipboard(&cmd)?;
+            json!(true)
+        }
+        // 共通の合言葉を作り直す（人の画面だけ。新しい値は返さない。#227）
+        "mcp:regenToken" => {
+            hub.regen_global_token()?;
             json!(true)
         }
         // ---- アプリ内ブラウザ（人の画面）
@@ -397,7 +414,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "org:settings" => hub.org_settings_info(),
         "org:setAgentLaunch" => hub.org_set_agent_launch(&obj(a, 0), By::Human)?,
         "org:setStall" => hub.org_set_stall(&obj(a, 0), By::Human)?,
-        "org:orders" => hub.order_list(None, a.first().filter(|v| v.is_object()).unwrap_or(&json!({ "state": "all", "limit": 300 }))),
+        // 人の画面の口：指示書の本文も返す（MCP の order_list の共通の合言葉〔呼び出し元なし〕とは分ける）
+        "org:orders" => hub.order_list_for_screen(a.first().filter(|v| v.is_object()).unwrap_or(&json!({ "state": "all", "limit": 300 }))),
         "org:orderCancel" => hub.order_cancel_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
         "org:orderMemo" => hub.order_memo_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
         // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。

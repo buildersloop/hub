@@ -168,7 +168,11 @@ impl Hub {
         let bytes = std::fs::read(&f)?;
         Ok(json!({ "file": f.to_string_lossy(), "exists": true, "content": String::from_utf8_lossy(&bytes) }))
     }
-    fn backup_dir(&self) -> PathBuf {
+    /// プロファイルの起動で、その項目だけ飛ばすもの：AI の枠・組織のルールのファイルで断った AI の起動（人のときは、画面が聞くので、エラーのまま返す）
+    fn start_refused(e: &anyhow::Error, by: By) -> bool {
+        e.downcast_ref::<crate::limits::LimitRefused>().is_some() || (by == By::Agent && e.downcast_ref::<crate::orgfile::OrgFileBlocked>().is_some())
+    }
+    pub(crate) fn backup_dir(&self) -> PathBuf {
         let d = self.store.dir().join("claudemd-backups");
         let _ = std::fs::create_dir_all(&d);
         d
@@ -605,7 +609,7 @@ impl Hub {
                 // 上で確かめたあとに、別の起動が入って枠に達したときは、その項目だけ飛ばす（プロファイル全体をエラーにしない）
                 match self.start_session_as(&ex.id, if by == By::Agent { By::Agent } else { By::Human }, from, from_verified) {
                     Ok(_) => res.push(json!({ "name": it_name, "action": "続きから再開", "id": ex.id })),
-                    Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id })),
+                    Err(e) if Self::start_refused(&e, by) => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）"), "id": ex.id })),
                     Err(e) => return Err(e),
                 }
                 continue;
@@ -642,7 +646,7 @@ impl Hub {
             match made {
                 Ok(s) => res.push(json!({ "name": it_name, "action": "新規に起動", "id": s["id"] })),
                 // 上で確かめたあとに、別の起動が入って枠に達した：その項目だけ飛ばす（セッションは作られていない）
-                Err(e) if e.downcast_ref::<crate::limits::LimitRefused>().is_some() => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") })),
+                Err(e) if Self::start_refused(&e, by) => res.push(json!({ "name": it_name, "action": format!("飛ばした（{e}）") })),
                 Err(e) => return Err(e),
             }
         }

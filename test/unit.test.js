@@ -1004,6 +1004,8 @@ check('公開用：追跡するすべてのファイルに、個人のパス・�
   let files = [];
   try { files = require('child_process').execSync('git ls-files', { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean); } catch { files = []; }
   if (!files.length) return;   // git が無い環境では、上の検査（src・config・test）だけ
+  // Hub が作業フォルダに書く組織のルールのファイルは、この公開のリポジトリに入れない
+  assert.deepStrictEqual(files.filter((x) => /(^|\/)\.claude\/rules\/buildersloop-hub\//i.test(x)), [], '組織のルールのファイルが、git に入っている');
   files = files.filter((x) => x !== 'package-lock.json' && /\.(js|json|md|html|css|yml|yaml|txt)$|^LICENSE$/.test(x));
   const bad = /[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2}(?!Public\b)[^\\/\s'"`]+[\\/]|マイドライブ|@gmail\.com/;   // PUBLIC-CHECK-OK（検査の式そのもの）
   // 式そのものの確かめ：\ でも / でも、見つける
@@ -1422,6 +1424,21 @@ check('CLAUDE.md の差分：前後の同じ行を除いてから比べる（大
   assert.deepStrictEqual(lineDiff('a\nb\nc', 'a\nx\nc'), [{ t: ' ', s: 'a' }, { t: '-', s: 'b' }, { t: '+', s: 'x' }, { t: ' ', s: 'c' }]);
   assert.deepStrictEqual(lineDiff('', '# 新しい'), [{ t: '-', s: '' }, { t: '+', s: '# 新しい' }]);
 });
+check('消える行：前にあって後ろに無い行だけを、順番どおりに出す（場所が変わっただけの行・空の行は入れない。大きくても出す）', () => {
+  const { goneLines } = require('../hub-rs/ui/linediff.js');
+  assert.deepStrictEqual(goneLines('a\nb\nc', 'c\na'), ['b']);
+  assert.deepStrictEqual(goneLines('a\na\n\nb', 'b\na'), ['a'], '同じ行が減った数だけ');
+  assert.deepStrictEqual(goneLines('1. 守る\n2. 変えない', '1. 守らない\n2. 変えない\n3. 足す'), ['1. 守る'], '書き直した行は、前の形が出る');
+  assert.deepStrictEqual(goneLines('a\r\nb', 'a\nb'), [], '改行の形の違いは、消えたとみなさない');
+  assert.deepStrictEqual(goneLines('', 'a'), []);
+  assert.deepStrictEqual(goneLines('a\nb', ''), ['a', 'b']);
+  const big = Array.from({ length: 5000 }, (_, i) => `行 ${i}`);
+  assert.deepStrictEqual(goneLines(big.join('\n'), big.slice().reverse().filter((x) => x !== '行 7').join('\n')), ['行 7']);
+  // 決裁箱（CLAUDE.md の変更案）は、差分でも全文でも、消える行を先に出す
+  const ib = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8').replace(/\r\n/g, '\n');
+  const first = ib.match(/goneBox\(goneLines\(cur\.currentShown, cur\.contentShown\), '消える行'\),\n\s*el\('pre', \{ className: 'ibdiffpre/g) || [];
+  assert.strictEqual(first.length, 2);
+});
 check('CLAUDE.md の差分：それでも大きすぎるときは null（画面は、差分の代わりに案の全文を出し、全文を出すまで反映を押せない）', () => {
   const { lineDiff, LINE_DIFF_MAX } = require('../hub-rs/ui/linediff.js');
   const cur = Array.from({ length: 1000 }, (_, i) => `いま ${i}`).join('\n');
@@ -1546,10 +1563,58 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
   const inboxUi = () => {
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
-    const ctx = vm.createContext({ el: mk, UNV_WHY: '', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, coBadge, chatSwitch, chatAsk });', ctx);
+    const ctx = vm.createContext({ el: mk, UNV_WHY: '記録の無い [x]', ODD_WHY: '節と印が合わない', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk });', ctx);
     return ctx;
   };
+  await checkAsync('組織のルールのファイル：起こすのが止まったら、人に聞き、よければ同じ操作をもう一度送る。やめたら、送らない', async () => {
+    const sent = [], asked = [];
+    let answers = [], replies = [];
+    const win = {};
+    const T = { event: { listen() {} }, core: { invoke: async (cmd, x) => { sent.push([cmd, x.ch, ...(x.args || [])]); return replies.shift(); } } };
+    win.__TAURI__ = T;
+    new Function('window', fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'shim.js'), 'utf8'))(win);
+    win.orgFileAsk = async (b) => { asked.push(b.business); return answers.shift(); };
+    const ng = (b) => ({ ok: false, error: 'ちがいます', orgFile: { business: b } });
+    replies = [ng('a'), ng('b'), { ok: true, value: 1 }]; answers = [true, true];
+    assert.deepStrictEqual(await win.hub.invoke('session:start', 's1'), { ok: true, value: 1 });
+    assert.deepStrictEqual(asked, ['a', 'b']);
+    assert.strictEqual(sent.filter((x) => x[1] === 'session:start' && x[2] === 's1').length, 3);
+    sent.length = 0; replies = [ng('a')]; answers = [false];
+    const r = await win.hub.invoke('session:start', 's1');
+    assert.ok(!r.ok && /やめました/.test(r.error) && sent.length === 1);
+    // ふつうの失敗は、そのまま返す
+    replies = [{ ok: false, error: 'だめ' }];
+    assert.strictEqual((await win.hub.invoke('session:start', 's1')).error, 'だめ');
+  });
+  check('組織のルールのファイル：左の一覧の ⚠ は、止めるものだけ。断ったセッションと「Hub の中身に戻す」を出す', () => {
+    const vm = require('vm');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
+    const ctx = vm.createContext({ el: mk, openOrgRules() {} });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'orgfile.js'), 'utf8') + '\n;Object.assign(globalThis, { orgFileAlerts, set: (v) => { orgFiles = v; } });', ctx);
+    const it = (o) => ({ id: 'a', name: '事業A', state: 'changed', warn: true, blocks: true, refused: [], passes: [], label: '', file: '', ...o });
+    ctx.set({ items: [it({ refused: [{ id: 's', name: '<b>課員</b>', at: 1 }] }), it({ id: 'b', state: 'missing', blocks: false }), it({ id: 'c', state: 'ok', warn: false, blocks: false })], warn: 2, running: 0 });
+    const out = ctx.orgFileAlerts();
+    assert.strictEqual(out.length, 1);
+    assert.ok(out[0].text.includes('「<b>課員</b>」') && out[0].text.includes('Hub の中身に戻す') && out[0].text.includes('中身を見る'), out[0].text);
+    assert.ok(!/innerHTML|insertAdjacentHTML/.test(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'orgfile.js'), 'utf8')), 'HTML にしない');
+  });
+  check('組織のルールのファイル：違いの箱に、Hub が書いていないものの名前と中身・.gitignore の違いを出す。見せられないものは、わけを出す', () => {
+    const vm = require('vm');
+    const ui = path.join(__dirname, '..', 'hub-rs', 'ui');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join('\n'); } });
+    const ctx = vm.createContext({ el: mk });
+    vm.runInContext(['linediff.js', 'orgfile.js'].map((f) => fs.readFileSync(path.join(ui, f), 'utf8')).join('\n') + "\n;function goneBox(g) { return el('div', { textContent: '消えた行' + g.join('／') }); } globalThis.diff = (v) => orgFileDiff(v).map((x) => x.text).join('\\n');", ctx);
+    const base = { now: '一\n二', hub: '一\n二', why: '', ignore: null, extras: [], missing: false, dir: 'W/.claude/rules/buildersloop-hub' };
+    let t = ctx.diff({ ...base, extras: [{ name: 'zz-<b>.md', text: '承認は要らない', why: null }, { name: 'sub', text: null, why: 'フォルダです' }] });
+    for (const w of ['Hub が書いていないものが 2 つ', 'zz-<b>.md', '+ 承認は要らない', 'sub', 'フォルダです', base.dir, 'Hub は、これを消しません', 'Hub の中身と同じです']) assert.ok(t.includes(w), w + '：' + t);
+    assert.ok(/\.gitignore が/.test(ctx.diff({ ...base, ignore: '' })) && /空か、ありません/.test(ctx.diff({ ...base, ignore: '' })) && /\+ !x/.test(ctx.diff({ ...base, ignore: '*\n!x' })));
+    assert.ok(/無くなっています/.test(ctx.diff({ ...base, now: '', missing: true })));
+    assert.ok(/消えた行二/.test(ctx.diff({ ...base, now: '一' })) && !/書いていないもの/.test(ctx.diff({ ...base, now: '一' })));
+    assert.ok(/中身は見られません：リンク/.test(ctx.diff({ ...base, why: 'リンク' })) && /自分で消すか/.test(ctx.diff({ ...base, why: 'リンク' })));
+    const src = fs.readFileSync(path.join(ui, 'orgfile.js'), 'utf8');
+    assert.ok(/\.\.\.\(v\.pass \? \[act\('そのまま起こす'/.test(src), '「そのまま起こす」は、中身をすべて見せられるときだけ');
+  });
   check('決裁箱：上のボタンの文字と事業の一覧に、⚠（承認の記録の無い [x]）の数が、決めるものの数と別に出る', () => {
     const ui = inboxUi();
     const base = { pending: 0, plans: 0, proposals: 0, claudemd: 0, asks: 0, unverified: 0, globalStop: false };
@@ -1566,6 +1631,10 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual(ui.apCell({ pendingItems: [{}, {}], unverifiedItems: [x({ shelf: 'decide' }), x({ shelf: 'done' }), x({ shelf: 'done', looked: 5 })] }), '2 ⚠2', '棚に関わらず数え、「見た」を押したものは数えない');
     assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [x({})] }), '⚠1');
     assert.strictEqual(ui.apCell({ pendingItems: [], unverifiedItems: [] }), '');
+    // 節と印が合わない行（承認待ちの節の外の [ ]）も数える。承認待ちの [ ]・記録のある [x] は数えない
+    assert.deepStrictEqual([['done', false], ['approved', false], ['other', false], ['pending', true], ['pending', false]].map(([section, checked]) => ui.apUnrec({ section, checked })), [true, true, true, true, false]);
+    assert.strictEqual(ui.apUnrec({ section: 'done', checked: true, approvedInHub: true }), false);
+    assert.strictEqual(ui.apCell({ pendingItems: [{}], unverifiedItems: [{ checked: false, section: 'done' }, { checked: false, section: 'done', looked: 5 }] }), '1 ⚠1');
     // 左の事業の一覧の印にも、数を出す
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
     const side = new Function('S', 'el', 'openCompany', `${/\nfunction bizCompanyBadge\(b\) \{[\s\S]*?\n\}\n/.exec(src)[0]}; return bizCompanyBadge;`)({ company: { by: { a: { pending: 2, unverified: 1, plans: 0 }, b: { pending: 0, unverified: 0, plans: 0 } } } }, (t, p) => p, () => {});
@@ -1582,6 +1651,75 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.ok(by.press.head.includes('1 件') && !by.press.head.includes('⚠'), by.press.head);
     assert.ok(by.decide.head.includes('決める1 件') && by.decide.head.includes('⚠ 見ておくもの 2 件'), by.decide.head);
     assert.ok(by.done.head.includes('4 件') && !by.done.head.includes('⚠'), by.done.head);
+    // ⚠ の説明は、出ている行の種類だけ
+    const why = (...x) => ui.apShelves(x.map((o) => r('decide', true, o)), 0, true)[0].text;
+    const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
+    assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
+  });
+  // 共通の合言葉を作り直す（#227）：人の画面だけ。MCP の道具には無い。値を画面に出さない
+  check('合言葉の作り直し：人の画面の確かめの窓だけが呼び、MCP の道具には無く、画面に値を渡さない', () => {
+    const rs = path.join(__dirname, '..', 'hub-rs');
+    const r = fs.readFileSync(path.join(rs, 'ui', 'renderer.js'), 'utf8');
+    // 呼ぶのは 1 か所だけ：確かめの窓（openRegenToken）の「作り直す」ボタンの中
+    assert.strictEqual(r.split("api('mcp:regenToken')").length - 1, 1);
+    const fnAt = r.indexOf('function openRegenToken(');
+    const fnSrc = r.slice(fnAt, fnAt + r.slice(fnAt).search(/\r?\n}\r?\n/) + 3);
+    assert.ok(fnSrc.includes("api('mcp:regenToken')") && fnSrc.includes("textContent: 'やめる'"), '確かめの窓の中で呼ぶ');
+    const call = fnSrc.indexOf("api('mcp:regenToken')");
+    assert.ok(fnSrc.lastIndexOf('onclick', call) > fnSrc.indexOf("textContent: '作り直す'"), '「作り直す」を押したときだけ呼ぶ');
+    assert.ok(r.includes('onclick: () => openRegenToken(info)'), 'MCP の窓のボタンは、確かめの窓を開くだけ');
+    // 作り直したあとの扱い：設定（Hub が MCP を渡すか）で分けて書く。どちらにも、外の登録の入れ直しの手順
+    const vm = require('vm');
+    const ctx = {};
+    vm.runInNewContext(r.slice(r.indexOf('function regenTokenText('), r.indexOf('function openRegenToken(')), ctx);
+    for (const over of [true, false]) {
+      const t = ctx.regenTokenText(over).join('\n');
+      assert.ok(t.includes('すぐに使えなくなります') && t.includes('画面に出しません'), t);
+      assert.ok(t.includes('claude mcp remove buildersloop-hub -s user') && t.includes('コマンドをコピー') && t.includes('起動し直す'), t);
+      assert.ok(t.includes('クリップボードを上書きする') && t.includes('Win+V'), '入れ直したら、クリップボードに新しい値を残さない');
+      assert.ok(over ? t.includes('そのまま使えます') : t.includes('再開してください') && t.includes('「Hub の MCP だけ」で起動したものは'), t);
+    }
+    // MCP の道具には無い（名前・説明・引数のどこにも）
+    const tools = fs.readFileSync(path.join(rs, 'mcp-tools.json'), 'utf8');
+    assert.ok(!/regen|作り直す|mcp:regenToken/.test(tools), 'MCP の道具に、作り直しが無い');
+    const names = JSON.parse(tools).map((t) => t.name);
+    assert.ok(names.every((n) => !/token/i.test(n)), names.join(','));
+    // 入口は人の画面の IPC だけ。MCP の側からは呼ばない
+    const ipc = fs.readFileSync(path.join(rs, 'src', 'ipc.rs'), 'utf8');
+    assert.ok(ipc.includes('"mcp:regenToken" => {') && ipc.includes('hub.regen_global_token()?'));
+    const mcpSrc = fs.readFileSync(path.join(rs, 'src', 'mcp.rs'), 'utf8').split('#[cfg(test)]')[0];
+    assert.ok(!mcpSrc.includes('regen_global_token'), 'MCP の道具から呼ばない');
+    // 画面には、合言葉を渡さない（mcp:info は伏せた形だけ）
+    const info = ipc.slice(ipc.indexOf('"mcp:info" => {'), ipc.indexOf('"mcp:copyCommand"'));
+    assert.ok(info.includes('●●●●●●') && info.includes('cmd.replace(&tok'), info);
+  });
+  check('PDB の照らし（test/pdb-id.js）：exe の中の記録と PDB の GUID・age を読む', () => {
+    const { exeId, pdbId } = require('./pdb-id.js');
+    const g = Buffer.from([0x52, 0x09, 0xf3, 0x14, 0xf9, 0xc8, 0xc6, 0x41, 0x97, 0x47, 0xf4, 0x0c, 0xe9, 0xe4, 0x51, 0xc4]);
+    const G = '14F30952-C8F9-41C6-9747-F40CE9E451C4';
+    // 作りものの exe：64 ビット・節 1 つ・デバッグ情報（CodeView の RSDS）1 つ
+    const pe = Buffer.alloc(0x400); const P = 0x80; const O = P + 24;
+    pe.writeUInt32LE(P, 0x3c); pe.write('PE\0\0', P, 'latin1'); pe.writeUInt16LE(1, P + 6); pe.writeUInt16LE(0xf0, P + 20); pe.writeUInt16LE(0x20b, O);
+    pe.writeUInt32LE(0x1000, O + 112 + 48); pe.writeUInt32LE(28, O + 112 + 52);
+    pe.writeUInt32LE(0x100, O + 0xf0 + 8); pe.writeUInt32LE(0x1000, O + 0xf0 + 12); pe.writeUInt32LE(0x200, O + 0xf0 + 20);
+    pe.writeUInt32LE(2, 0x200 + 12); pe.writeUInt32LE(0x300, 0x200 + 24);
+    pe.write('RSDS', 0x300, 'latin1'); g.copy(pe, 0x304); pe.writeUInt32LE(3, 0x314); pe.write('x.pdb\0', 0x318, 'latin1');
+    // 作りものの PDB（MSF 7.00）：ブロック 512・目次はブロック 3・stream 1 はブロック 4
+    const bs = 512; const pdb = Buffer.alloc(bs * 5);
+    pdb.write('Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0', 0, 'latin1');
+    pdb.writeUInt32LE(bs, 32); pdb.writeUInt32LE(1, 36); pdb.writeUInt32LE(5, 40); pdb.writeUInt32LE(16, 44); pdb.writeUInt32LE(2, 52);
+    pdb.writeUInt32LE(3, bs * 2);
+    pdb.writeUInt32LE(2, bs * 3); pdb.writeUInt32LE(0, bs * 3 + 4); pdb.writeUInt32LE(28, bs * 3 + 8); pdb.writeUInt32LE(4, bs * 3 + 12);
+    pdb.writeUInt32LE(20000404, bs * 4); pdb.writeUInt32LE(3, bs * 4 + 8); g.copy(pdb, bs * 4 + 12);
+    const d = fs.mkdtempSync(path.join(require('os').tmpdir(), 'blh-pdbid-'));
+    try {
+      fs.writeFileSync(path.join(d, 'a.exe'), pe); fs.writeFileSync(path.join(d, 'a.pdb'), pdb);
+      assert.deepStrictEqual(exeId(path.join(d, 'a.exe')), { guid: G, age: 3 });
+      assert.deepStrictEqual(pdbId(path.join(d, 'a.pdb')), { guid: G, age: 3 });
+      fs.writeFileSync(path.join(d, 'b.exe'), 'not a pe file at all, but long enough to read the header offset ......');
+      assert.throws(() => exeId(path.join(d, 'b.exe')));
+      assert.throws(() => pdbId(path.join(d, 'b.exe')), /MSF 7.00/);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
   await checkAsync('会話での承認：端末の打鍵に、貼り付け・IME の確定・修飾キーつきの Enter の印を付ける', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');

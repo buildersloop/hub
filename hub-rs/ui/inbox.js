@@ -38,8 +38,12 @@ const AP_SHELVES = [
 ];
 const AP_HEAD = 80;  // 要約の下に、いつも出す本文の頭の長さ
 const apOpen = {};   // 棚（s:事業か全体:棚）と本文（b:番号）ごとに、人が開いた・たたんだ
-// ⚠ 見ておくもの：承認の記録の無い [x] で、まだ「見た」を押していないもの（棚・節に関わらず数える。「あなたが決めるもの」の数には混ぜない）
-const apWarn = (x) => !!x.checked && !x.approvedInHub && !x.looked;
+// 節と印が合わない行：承認待ちの節の外（実行待ち・実行済みなど）にある [ ]
+const apOdd = (x) => !x.checked && x.section !== 'pending';
+// 承認の記録の無い行：記録の無い [x] と、節と印が合わない [ ]（Hub の inbox.rs の unrecorded と同じ）
+const apUnrec = (x) => (x.checked ? !x.approvedInHub : apOdd(x));
+// ⚠ 見ておくもの：承認の記録の無い行で、まだ「見た」を押していないもの（棚・節に関わらず数える。「あなたが決めるもの」の数には混ぜない）
+const apWarn = (x) => apUnrec(x) && !x.looked;
 // 事業の一覧の「承認待ち」の欄
 const apCell = (b) => [b.pendingItems.length || '', b.unverifiedItems.filter(apWarn).length].map((n, i) => (i && n ? `⚠${n}` : n || '')).filter((v) => v !== '').join(' ');
 // 上の「🏛 経営」のボタンの文字：決めるものの数を先に、⚠ の数を別に出す
@@ -88,7 +92,7 @@ function apText(x, bname, showBiz) {
 }
 // 確かめの画面に出す文（要約ではなく、本文を出す）
 const apAsk = (x) => `${x.no ? x.no + '　' : ''}${x.text}${(x.named || []).length ? `\n\n⚑ 名指し：${x.named.join('・')}${x.to ? `\nどこへ：${x.to}` : ''}` : ''}`;
-// 棚ごとの節。list：{ b: 事業, x: 行, unv: 記録の無い [x] }。done：記録のある実行済みの数
+// 棚ごとの節。list：{ b: 事業, x: 行, unv: 承認の記録の無い行 }。done：記録のある実行済みの数
 // 見出しの件数：押すだけ・決める は、あなたが決めるものだけ。⚠（見ておくもの）は、別の数で出す
 function apShelves(list, done, showBiz) {
   const row = (r) => (r.unv ? unverifiedRow : approvalRow)(r.b.id, r.b.name, r.x, showBiz);
@@ -106,7 +110,7 @@ function apShelves(list, done, showBiz) {
     const d = el('details', { className: 'apshelf', open: key in apOpen ? apOpen[key] : !past }, sum,
       el('div', { className: 'codim aphelp', textContent: help }),
       ...rows.filter((r) => !r.unv || r.x.looked).map(row),
-      ...(warn ? [el('div', { className: 'apwarnhead', textContent: `⚠ 見ておくもの ${warn} 件：承認の記録の無い [x]` }), el('div', { className: 'codim aphelp', textContent: UNV_WHY })] : []),
+      ...(warn ? [el('div', { className: 'apwarnhead', textContent: `⚠ 見ておくもの ${warn} 件：承認の記録の無い行` }), ...[[UNV_WHY, (r) => !apOdd(r.x)], [ODD_WHY, (r) => apOdd(r.x)]].filter(([, f]) => rows.some((r) => r.unv && !r.x.looked && f(r))).map(([t]) => el('div', { className: 'codim aphelp', textContent: t }))] : []),
       ...rows.filter((r) => r.unv && !r.x.looked).map(row),
       ...(extra ? [el('div', { className: 'codim aphelp', textContent: `承認の記録がある実行済みは ${extra} 件です（中身は、事業の画面にあります）。` })] : []));
     d.dataset.shelf = k;
@@ -158,7 +162,7 @@ async function coInbox(ov) {
     typeof orgPropInbox === 'function' ? orgPropInbox() : { count: 0, nodes: [] },
   ]);
   const secs = {};
-  // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）を、棚ごとに。画面の承認の記録が無い [x] も、棚に入れる（⚠ の数は、決めるものの数と分ける）
+  // 1. 承認待ち（全事業。事業の画面の承認待ちと同じ行・同じボタン）を、棚ごとに。画面の承認の記録が無い行も、棚に入れる（⚠ の数は、決めるものの数と分ける）
   const pend = live.flatMap((b) => (b.pendingItems || []).map((x) => ({ b, x })));
   const unv = live.flatMap((b) => (b.unverifiedItems || []).map((x) => ({ b, x, unv: true })));
   const bad = live.filter((b) => b.error);
@@ -204,6 +208,13 @@ function ibRefresh(k) {
   openCompany('all');
 }
 
+// 消える行を、差分より先に並べる（決まりの行が、気づかれずに消えないように）。変わった行は、前の形がここに出る
+function goneBox(gone, title) {
+  if (!gone.length) return el('div', { className: 'codim ibcount', textContent: `${title}：ありません` });
+  return el('div', { className: 'cobox warn ibgone' }, el('b', { textContent: `⚠ ${title} ${gone.length} 行（先に見てください。書き直した行は、前の形がここに出ます）` }),
+    el('pre', { className: 'ibdiffpre' }, ...gone.map((s) => el('div', { className: 'ddel', textContent: `- ${s}` }))));
+}
+
 // CLAUDE.md の変更案の 1 件：差分を見る → 反映する（差分〔出せないときは案の全文〕を出しているあいだだけ押せる）・却下
 function claudePendRow(p) {
   const seen = ibSeen[p.id];
@@ -228,6 +239,7 @@ function claudePendRow(p) {
       diffBox.replaceChildren(
         el('div', { className: 'codim ibcount', textContent: `${head}足す行 ${add}・消す行 ${del}　緑が足す行、赤が消す行です。` }),
         ...where, ...(cur.invisible ? [markNote('この案の中身')] : []),
+        goneBox(goneLines(cur.currentShown, cur.contentShown), '消える行'),
         el('pre', { className: 'ibdiffpre' }, ...lines.map((l) => el('div', { className: l.t === '+' ? 'dadd' : l.t === '-' ? 'ddel' : 'dsame', textContent: `${l.t} ${l.s}` }))));
     } else {
       // 差分を出せないほど大きい：差分の代わりに、案の全文（反映すると、このとおりになる）を出す。全文を出すまでは、反映を押せない
@@ -235,6 +247,7 @@ function claudePendRow(p) {
       diffBox.replaceChildren(
         el('div', { className: 'cobox warn ibcount', textContent: `差分を出せません（全文を表示）　${head}行が多いため、差分を出せません。下は、案の全文（${n(cur.contentShown)} 行。反映すると、ファイルはこのとおりになります）です。いまのファイルは ${cur.current ? n(cur.currentShown) + ' 行' : 'ありません'}。` }),
         ...where, ...(cur.invisible ? [markNote('この案の中身')] : []),
+        goneBox(goneLines(cur.currentShown, cur.contentShown), '消える行'),
         el('pre', { className: 'ibdiffpre ibfull' }, ...String(cur.contentShown || '').split('\n').map((s) => el('div', { className: 'dsame', textContent: s }))));
     }
     diffBox.classList.remove('hidden');

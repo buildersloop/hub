@@ -180,6 +180,7 @@ app.whenReady().then(async () => {
   try {
     mcpServer = await startMcp(hub, { browser: () => browser, window: () => win }, { port: store.data.settings.mcpPort, token: store.data.settings.token });
     console.log(`[hub] MCP: http://127.0.0.1:${store.data.settings.mcpPort}/mcp`);
+    console.log('[hub] V8（Electron 版）はサポート外です。いまの版（V10）は hub-rs で作ります（README の「使い方」）');
   } catch (e) { console.error('[hub] MCP を起動できません：', e.message); }
   // 前回開いていたセッションは、再開ボタンを待つ（自動では動かさない＝トークンと承認の画面を、勝手に出さない）
   if (TEST) console.log('[hub] ready');
