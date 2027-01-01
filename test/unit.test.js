@@ -1719,6 +1719,69 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
     assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
   });
+  // 前回、Hub が正しく終わらなかったとき（hub-rs/ui/crash.js。#225）：画面の部品だけの、小さな模型で描く
+  await checkAsync('落ちたあと：再開を聞く画面は、押すまで何も起こさず、課長・課員は既定で選ばない', async () => {
+    const vm = require('vm');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, kids: kids.flat().filter((k) => k !== '') });
+    const calls = []; let shown = null; let closed = 0; const toasts = [];
+    const ctx = vm.createContext({ el: mk, modal: (c) => { shown = c; }, closeModal: () => { closed++; }, toast: (m) => toasts.push(m) });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'crash.js'), 'utf8') + '\n;Object.assign(globalThis, { openCrash, crashPicks, crashWhen, crashHead });', ctx);
+    const rows = [{ id: 'a', name: '社長', org: 'president', businessId: 'hq' }, { id: 'b', name: 'ふつう', org: '', businessId: 'x' }, { id: 'c', name: '一課長', org: 'chief', businessId: 'x' }, { id: 'd', name: '課員', org: 'member', businessId: 'x' }];
+    const info = { at: Date.UTC(2026, 11, 19, 4, 38), startedAt: 1, beatSec: 30, rows };
+    const call = async (ch, ...a) => { calls.push([ch, ...a]); return ch === 'session:crashResume' ? { results: a[0].map((id) => ({ id, ok: true })), info: null } : null; };
+    ctx.openCrash(info, (id) => ({ x: '事業X' })[id] || '', call);
+    const all = (n, out = []) => { if (n && typeof n === 'object') { out.push(n); (n.kids || []).forEach((k) => all(k, out)); } return out; };
+    const nodes = shown.flatMap((n) => all(n));
+    const text = nodes.map((n) => n.textContent || '').join('|');
+    assert.ok(text.includes('前回、Hub が正しく終わりませんでした') && text.includes('セッション 4 件') && text.includes('課長・課員も再開する（2 件'), text);
+    assert.ok(text.includes('〜') && text.includes('ごろ'), '止まった時刻は、幅で出す');
+    const boxes = nodes.filter((n) => n.tag === 'input');
+    const [withOrg, ...rowBoxes] = boxes;
+    assert.deepStrictEqual(rowBoxes.map((b) => b.checked), [true, true, false, false], '課長・課員は、既定で選ばない');
+    assert.strictEqual(withOrg.checked, false);
+    const go = nodes.find((n) => n.tag === 'button' && /再開$/.test(n.textContent));
+    assert.strictEqual(go.textContent, '▶ 選んだ 2 件を再開');
+    assert.deepStrictEqual(calls, [], '画面を出すだけでは、何も起こさない');
+    withOrg.checked = true; withOrg.onchange();
+    assert.deepStrictEqual(rowBoxes.map((b) => b.checked), [true, true, true, true]);
+    assert.strictEqual(go.textContent, '▶ 選んだ 4 件を再開');
+    rowBoxes[0].checked = false; rowBoxes[0].onchange();
+    return go.onclick().then(() => {
+      assert.deepStrictEqual(calls, [['session:crashResume', ['b', 'c', 'd']]], '選んだものだけ');
+      assert.ok(closed === 1 && /3 件を再開しました/.test(toasts[0]), toasts.join());
+      // あとで：聞くのをやめるだけ
+      calls.length = 0; ctx.openCrash(info, () => '', call);
+      const later = shown.flatMap((n) => all(n)).find((n) => n.tag === 'button' && /あとで/.test(n.textContent));
+      return later.onclick().then(() => assert.deepStrictEqual(calls, [['session:crashDismiss']]));
+    }).then(() => {
+      assert.deepStrictEqual(Array.from(ctx.crashPicks(rows, false)), ['a', 'b']);
+      // 停止中の事業のもの：停止中と出し、既定でも「課長・課員も再開する」でも選ばない。行ごとに選べば、再開する
+      const held = [rows[0], { ...rows[1], stopped: true }, { ...rows[2], stopped: true }, rows[3]];
+      assert.deepStrictEqual([false, true].map((w) => Array.from(ctx.crashPicks(held, w))), [['a'], ['a', 'd']]);
+      calls.length = 0; ctx.openCrash({ ...info, rows: held }, (id) => ({ x: '事業X' })[id] || '', call);
+      const ns = shown.flatMap((n) => all(n));
+      const labels = ns.filter((n) => n.className === 'crash-row').map((n) => all(n).map((k) => k.textContent || '').join(''));
+      assert.deepStrictEqual(Array.from(labels, (t) => t.includes('⏸ 停止中')), [false, true, true, false]);
+      assert.ok(ns.some((n) => /停止中の事業のセッションが 2 件/.test(n.textContent || '')) && ns.some((n) => /課長・課員も再開する（1 件/.test(n.textContent || '')));
+      const [org2, ...bs] = ns.filter((n) => n.tag === 'input');
+      assert.deepStrictEqual(Array.from(bs, (b) => b.checked), [true, false, false, false]);
+      org2.checked = true; org2.onchange();
+      assert.deepStrictEqual(Array.from(bs, (b) => b.checked), [true, false, false, true], '停止中の課長は、まとめては選ばない');
+      bs[1].checked = true; bs[1].onchange();
+      const go2 = ns.find((n) => n.tag === 'button' && /再開$/.test(n.textContent));
+      assert.strictEqual(go2.textContent, '▶ 選んだ 3 件を再開');
+      return go2.onclick().then(() => assert.deepStrictEqual(calls, [['session:crashResume', ['a', 'b', 'd']]]));
+    }).then(() => {
+      assert.strictEqual(ctx.crashWhen({ at: 0 }), '時刻は分かりません');
+      // 起動のときに聞くのは、前回が正しく終わらなかったときだけ。MCP の道具は無い
+      const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8');
+      assert.ok(src.includes("api('session:crashInfo').then((c) => { if (c) openCrash(c,"), '答えが null なら出さない');
+      assert.ok(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'index.html'), 'utf8').includes('<script src="crash.js"></script>'));
+      const tools = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'mcp-tools.json'), 'utf8'));
+      const names = JSON.stringify(tools);
+      assert.ok(!/crash/i.test(names), 'MCP に、落ちたあとの再開の道具を足さない');
+    });
+  });
   // 全社のルールの書きかけ：RULES.md がまだ無いとき（base は ""）に、書きかけを残して描き直しても「変わりました」と誤って出さない
   check('全社のルール：RULES.md が無いときの書きかけで、「書きかけのあとに RULES.md が変わりました」と誤って出さない', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
