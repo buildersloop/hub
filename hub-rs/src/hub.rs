@@ -1439,6 +1439,10 @@ impl Hub {
     pub fn is_ready(&self, id: &str) -> bool {
         self.ready.lock().contains(id)
     }
+    /// 待つ前と同じ起動の回で、入力を受けられる状態のままか（Enter の前に、待ったあとで見直す）
+    fn same_start(&self, id: &str, gen: u64) -> bool {
+        self.ptys.gen_of(id) == gen && self.is_ready(id)
+    }
     #[cfg(test)]
     pub(crate) fn set_ready_for_test(&self, id: &str) {
         self.ready.lock().insert(id.to_string());
@@ -1974,6 +1978,7 @@ impl Hub {
     /// 文字を入れてから、間を置いて Enter を送る（Claude Code は、貼り付けの直後の Enter を無視するため）。
     /// Enter の直前に、もう一度、確認の画面が出ていないか見る。打った文そのものに確認の語があるときも、区別せずに Enter を控える。
     pub fn type_and_submit(self: &Arc<Self>, id: &str, text: &str, enter: bool, done: Option<Box<dyn FnOnce(bool) + Send>>) -> bool {
+        let gen = self.ptys.gen_of(id);
         let ok = self.ptys.write(id, &to_terminal_input(text, false));
         if !ok || !enter {
             if let Some(f) = done {
@@ -1994,6 +1999,14 @@ impl Hub {
             // 600ms 待ってから、Enter の直前の状態を取り直す（待っているあいだに出た確認を見落とさない）
             hub.refresh_status(true);
             if !hub.ptys.is_running(&id) {
+                if let Some(f) = done {
+                    f(false);
+                }
+                return;
+            }
+            if !hub.same_start(&id, gen) {
+                let name = hub.session(&id).map(|s| clean_label(&s.name, 80)).unwrap_or_else(|| id.clone());
+                hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。待っているあいだに、会話が起動し直されました。入力を受けられるようになってから、送り直してください"));
                 if let Some(f) = done {
                     f(false);
                 }
@@ -3115,11 +3128,15 @@ impl Hub {
     fn agent_enter(&self, id: &str, seq: &str) -> Result<bool> {
         self.assert_no_permission_prompt(id, By::Agent)?;
         self.assert_not_waiting(id)?;
+        let gen = self.ptys.gen_of(id);
         std::thread::sleep(Duration::from_millis(600));
         if !self.ptys.is_running(id) {
             bail!("セッションが止まりました（Enter は送っていません）");
         }
         self.refresh_status(true);
+        if !self.same_start(id, gen) {
+            bail!("待っているあいだに、会話が起動し直されました（Enter は送っていません）。入力を受けられるようになってから、送り直してください");
+        }
         self.assert_no_permission_prompt(id, By::Agent)?;
         self.assert_not_waiting(id)?;
         Ok(self.ptys.write(id, seq))
@@ -4283,6 +4300,46 @@ mod tests {
     }
     fn write_status(d: &Path, file: &str, v: Value) {
         std::fs::write(d.join("sessions").join(file), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn enter_is_not_written_when_the_session_restarts_while_waiting() {
+        // 3 つの道（session_send の空の文・AI の session_key の enter・文を送る道）とも、待つあいだに起動し直したら Enter を書かない
+        // restart 0：準備が外れる（起動し直しの途中）　1：別の起動の回になる（準備は済んだまま）
+        for path in 0..3 {
+            for restart in 0..2 {
+                let (hub, d, id) = prompt_hub("idle");
+                hub.ptys.test_output(&id, UI, 9000);
+                hub.ptys.test_output(&id, BOX, 9000);
+                let (h2, id2) = (hub.clone(), id.clone());
+                let t = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if restart == 0 {
+                        h2.ready.lock().remove(&id2);
+                    } else {
+                        h2.ptys.test_new_gen(&id2);
+                        h2.ptys.test_output(&id2, UI, 9000);
+                        h2.ptys.test_output(&id2, BOX, 9000);
+                    }
+                });
+                let r = match path {
+                    0 => hub.send_from_agent(&id, "", true, None, None).map(|_| ()),
+                    1 => hub.send_key(&id, "enter", 1, By::Agent).map(|_| ()),
+                    _ => send(&hub, &id).map(|_| ()),
+                };
+                t.join().unwrap();
+                if path == 2 {
+                    // 文は打てる。Enter は、裏で待ったあとに決める
+                    assert!(r.is_ok(), "{path} {restart}");
+                    std::thread::sleep(Duration::from_millis(900));
+                    assert!(writes(&hub).iter().any(|w| w.contains("次の仕事です")), "{path} {restart}");
+                } else {
+                    assert!(r.unwrap_err().to_string().contains("起動し直され"), "{path} {restart}");
+                }
+                assert!(!writes(&hub).iter().any(|w| w == "\r"), "{path} {restart}");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
     }
 
     #[test]

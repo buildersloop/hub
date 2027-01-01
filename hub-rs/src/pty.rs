@@ -1419,6 +1419,15 @@ mod tests {
             Arc::get_mut(&mut rec).unwrap().rebuilt_note = Some((id.to_string(), self.tx.clone()));
             self.map.write().insert(id.into(), rec);
         }
+        /// 試験：起動し直したことにする（別の起動の回の記録に替える。画面の大きさは同じ）
+        pub(crate) fn test_new_gen(&self, id: &str) {
+            let old = self.get(id).unwrap();
+            let (rows, cols) = old.screen.lock().screen().size();
+            let mut rec = make_test_rec(old.gen + 1, "");
+            *rec.screen.lock() = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+            Arc::get_mut(&mut rec).unwrap().rebuilt_note = Some((id.to_string(), self.tx.clone()));
+            self.map.write().insert(id.into(), rec);
+        }
         /// 試験：次に、印の所（TEST_STOP_*）で、端末の再現の中で止まるようにする
         pub(crate) fn test_stop_next(&self, id: &str, at: u8) {
             self.get(id).unwrap().test_panic.fetch_or(at, Ordering::SeqCst);
