@@ -2384,9 +2384,10 @@ mod tests {
         let m = last_order(&hub);
         // 指示書の「報告のしかた」の既定にも、ルール 3 の 1 文が入る
         let tm = std::fs::read_to_string(task_file(&hub, &order(&hub, m))).unwrap();
-        assert!(tm.contains("「完了」（done）の前に、着手のあとの日報を daily_report で出す（ルール 3）。"), "{tm}");
+        // 見るのは今日の日報で、丸ごと置きかわるので前の分も残す（品質保証六課の低 1・参考 1）
+        assert!(tm.contains("「完了」（done）の前に、着手のあとに、今日の日報を daily_report で出す（ルール 3。丸ごと置きかわるので、今日の前の分も残して書き直す）。"), "{tm}");
         let tr = std::fs::read_to_string(task_file(&hub, &order(&hub, r))).unwrap();
-        assert!(tr.contains("通過の前に、この工程が始まったあとの日報を daily_report で出す（ルール 3）。"), "{tr}");
+        assert!(tr.contains("通過の前に、この工程が始まったあとに、今日の日報を daily_report で出す（ルール 3。丸ごと置きかわるので、今日の前の分も残して書き直す）。"), "{tr}");
         // 日報なし → 断る（台帳は変えない）
         ok(&upd(&hub, &t.member, m, "start"));
         assert_eq!(err(&report(&t.member, &t.chief, m, "done")), RULE3_REPORT);

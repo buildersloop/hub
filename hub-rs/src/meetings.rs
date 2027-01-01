@@ -40,17 +40,18 @@ const INDEX_KEEP: usize = 60;
 /// 会議を開ける回数（1 日。「1 日 1 回」が決まりで、やり直しの分を足した上限）
 const MEETING_OPENS_PER_DAY: usize = 5;
 /// ルール 3（#461 の PR 3）の断り。Hub の決まった字（日報の中身は入れない）
-pub(crate) const RULE3_REPORT: &str = "この指示に着手したあとの日報（daily_report）を書いてから、報告してください（ルール 3）";
-pub(crate) const RULE3_PASS: &str = "この工程が始まったあとの日報（daily_report）を書いてから、通過にしてください（ルール 3）";
+/// 日報は日ごとに丸ごと置きかわるので、書き直すときは、その日の前の分も残す（品質保証六課の低 1）。見るのは今日の日報だけ（前の日に書いた分では通らない。参考 1）
+pub(crate) const RULE3_REPORT: &str = "この指示に着手したあとに、今日の日報（daily_report）を書いてから、報告してください（ルール 3。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）";
+pub(crate) const RULE3_PASS: &str = "この工程が始まったあとに、今日の日報（daily_report）を書いてから、通過にしてください（ルール 3。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）";
 /// 工程が始まった時刻が分からない根（前の版の記録で、history にも無い）：今日の日報があるかだけを見る
-pub(crate) const RULE3_PASS_TODAY: &str = "今日の日報（daily_report）を書いてから、通過にしてください（ルール 3）";
+pub(crate) const RULE3_PASS_TODAY: &str = "今日の日報（daily_report）を書いてから、通過にしてください（ルール 3。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）";
 pub(crate) fn rule3_done(day: &str) -> String {
     format!("今日の全社の日報（company/reports/{day}.md）を書いてから、完了にしてください（ルール 3）")
 }
 /// 自己紹介の「日報」の節に足す、ルール 3 の 1 行（役ごと）
 const RULE3_LINE_PRES: &str = "- ルール 3：根の指示の完了（order_update の done）の前に、今日の全社の日報（company/reports/YYYY-MM-DD.md。秘書のまとめ -secretary.md では通らない）を書く。無ければ Hub が断る。";
-const RULE3_LINE_HEAD: &str = "- ルール 3：工程の通過（order_update の pass）の前に、その工程が始まったあとの日報を daily_report で出す（書き直しでよい）。無ければ Hub が断る。";
-const RULE3_LINE_DOER: &str = "- ルール 3：「完了」の報告（report の result=done）の前に、その指示に着手したあとの日報を daily_report で出す（書き直しでよい）。無ければ Hub が断る。一部完了・失敗の報告は断らない。";
+const RULE3_LINE_HEAD: &str = "- ルール 3：工程の通過（order_update の pass）の前に、その工程が始まったあとに、今日の日報を daily_report で出す（書き直しでよい。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）。無ければ Hub が断る。";
+const RULE3_LINE_DOER: &str = "- ルール 3：「完了」の報告（report の result=done）の前に、その指示に着手したあとに、今日の日報を daily_report で出す（書き直しでよい。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）。無ければ Hub が断る。一部完了・失敗の報告は断らない。";
 
 /// ルール 3：日報の最後の更新（at）が、since（着手・工程が始まった時刻）より後か。since が 0 なら、今日の日報があるかだけ
 pub(crate) fn report_ok(at: Option<i64>, since: i64) -> bool {
@@ -1387,6 +1388,11 @@ pub(crate) mod tests {
         }
         let tools = include_str!("../mcp-tools.json");
         assert!(tools.contains("同じ日は上書き（1 日 30 回まで）") && !tools.contains("1 日 10 回"));
+        // 日報は丸ごと置きかわるので、書き直すときは前の分も残す（品質保証六課の低 1）。見るのは今日の日報（日付をまたぐと、前の日の分では通らない。参考 1）
+        assert!(tools.contains("丸ごと置きかわるので、書き直すときは、その日の前の分も残す"));
+        for x in [RULE3_REPORT, RULE3_PASS, RULE3_PASS_TODAY, RULE3_LINE_HEAD, RULE3_LINE_DOER] {
+            assert!(x.contains("今日の日報") && x.contains("今日の前の分も残して書き直す"), "{x}");
+        }
         for x in [RULE3_REPORT, RULE3_PASS, RULE3_PASS_TODAY, &rule3_done("2026-12-31"), RULE3_LINE_PRES, RULE3_LINE_HEAD, RULE3_LINE_DOER, &tp, &th, &tc, &tm] {
             assert!(crate::guard::permission_words_in(x).is_empty(), "{x}");
         }
