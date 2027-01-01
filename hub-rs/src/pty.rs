@@ -29,6 +29,11 @@ const SCREEN_SCROLLBACK: usize = 200;
 const REBUILT_WINDOW: usize = 128 * 1024;
 /// 別の画面の出入りを数えるとき、前の出力から持ち越す末尾の長さ（並びが、いくつの出力に分かれても数える）
 const ESC_TAIL: usize = 64;
+/// 端末の再現を触る所の印（試験で、その所で止めるため。配る exe には、止めるしかけが無い）
+pub(crate) const TEST_STOP_FEED: u8 = 1;
+pub(crate) const TEST_STOP_RESIZE: u8 = 2;
+pub(crate) const TEST_STOP_READ: u8 = 4;
+pub(crate) const TEST_STOP_MODES: u8 = 8;
 
 pub enum PtyEvent {
     /// end：このセッションの出力の、通しのバイト数（画面の描き直しと、あとから届く出力の重なりを見分ける）
@@ -125,9 +130,11 @@ pub struct PtyRec {
     alt_screen: AtomicBool,
     /// 前の出力の末尾（別の画面の出入りの並びが、2 つの出力にまたがったときのため）
     esc_tail: Mutex<String>,
-    /// 試験：次の出力で、端末の再現の中で止まる（作り直しの道を通す）
+    /// 作り直したことを、出力の外（大きさを変える・画面を読む）から画面に知らせる先（会話の ID と、知らせの列）
+    rebuilt_note: Option<(String, Sender<PtyEvent>)>,
+    /// 試験：次に、端末の再現の中で止まる所（TEST_STOP_* の組み合わせ）
     #[cfg(test)]
-    test_panic: AtomicBool,
+    test_panic: std::sync::atomic::AtomicU8,
     resized_at: AtomicI64,
     last_output_at: AtomicI64,
     started_at: i64,
@@ -567,8 +574,9 @@ impl PtyManager {
             rebuilt: AtomicU64::new(0),
             alt_screen: AtomicBool::new(false),
             esc_tail: Mutex::default(),
+            rebuilt_note: Some((sess.id.clone(), self.tx.clone())),
             #[cfg(test)]
-            test_panic: AtomicBool::new(false),
+            test_panic: std::sync::atomic::AtomicU8::new(0),
             resized_at: AtomicI64::new(now_ms()),
             last_output_at: AtomicI64::new(now_ms()),
             started_at: now_ms(),
@@ -664,22 +672,66 @@ impl PtyManager {
         let mut sc = r.screen.lock();
         let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             #[cfg(test)]
-            if r.test_panic.swap(false, Ordering::SeqCst) {
-                panic!("試験：端末の再現の中で止まる");
-            }
+            Self::test_stop(r, TEST_STOP_FEED);
             sc.process(chunk)
         }));
         if fed.is_err() {
+            // 画面への知らせは、出力の糸が、回数の前後を比べて送る
             let (rows, cols) = sc.screen().size();
-            *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
-            r.screen_bad.store(true, Ordering::SeqCst);
-            r.rebuilt.fetch_add(1, Ordering::SeqCst);
+            Self::rebuild_screen(r, &mut sc, rows, cols);
         } else if r.screen_bad.load(Ordering::SeqCst) && redraws_whole_screen(&text, alt) {
             r.screen_bad.store(false, Ordering::SeqCst);
         }
         r.output_rev.fetch_add(1, Ordering::SeqCst);
         sc.screen().cursor_position()
     }
+    /// 端末の再現を rows×cols で作り直して、印を立てる（作り直した回数を数える）。回数と、印がこの作り直しで新しく立ったかを返す。
+    /// 別の画面にいるかの数え（alt_screen・esc_tail）は、残す
+    fn rebuild_screen(r: &PtyRec, sc: &mut vt100::Parser, rows: u16, cols: u16) -> (u64, bool) {
+        *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+        let fresh = !r.screen_bad.swap(true, Ordering::SeqCst);
+        let count = r.rebuilt.fetch_add(1, Ordering::SeqCst) + 1;
+        r.output_rev.fetch_add(1, Ordering::SeqCst);
+        (count, fresh)
+    }
+
+    /// 出力の外で作り直したことを、画面に知らせる（区画の「連絡を止めています」と記録。出力の糸の知らせは、出力のときだけのため）
+    fn note_rebuilt(r: &PtyRec, (count, fresh): (u64, bool)) {
+        if let Some((id, tx)) = &r.rebuilt_note {
+            let _ = tx.send(PtyEvent::ScreenRebuilt { id: id.clone(), count, gen: r.gen, fresh });
+        }
+    }
+
+    /// 端末の再現を読む。読む途中で止まったら、いまの大きさで作り直して印を立て、画面にも知らせて、None を返す
+    fn read_screen<T>(r: &PtyRec, stop: u8, f: impl FnOnce(&vt100::Screen) -> T) -> Option<T> {
+        let mut sc = r.screen.lock();
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            Self::test_stop(r, stop);
+            f(sc.screen())
+        }));
+        #[cfg(not(test))]
+        let _ = stop;
+        match read {
+            Ok(v) => Some(v),
+            Err(_) => {
+                let (rows, cols) = sc.screen().size();
+                let n = Self::rebuild_screen(r, &mut sc, rows, cols);
+                drop(sc);
+                Self::note_rebuilt(r, n);
+                None
+            }
+        }
+    }
+
+    /// 試験：印の所で、端末の再現の中で止まる（1 回だけ）
+    #[cfg(test)]
+    fn test_stop(r: &PtyRec, at: u8) {
+        if r.test_panic.fetch_and(!at, Ordering::SeqCst) & at != 0 {
+            panic!("試験：端末の再現の中で止まる");
+        }
+    }
+
     /// 出力を、控えに足す（通しのバイト数を返す）
     fn feed_buf(r: &PtyRec, b: &mut (String, u64), text: &str) -> u64 {
         b.0.push_str(text);
@@ -720,7 +772,8 @@ impl PtyManager {
         // 会話での承認は、Claude Code のセッションだけ。確認の画面は、打鍵のたびに見る（控えは使わない。承認の形になりえない行の文字だけは省く）
         let line = if r.claude {
             let look = r.line.lock().needs_look(data, mark);
-            let prompt = look && (asking || looks_like_permission_prompt(&Self::prompt_text_rec(r)) || looks_like_permission_prompt(&Self::screen_text_rec(r)));
+            // 画面を読む途中で止まったときは、確認が見えているとみなす（止める側）
+            let prompt = look && (asking || looks_like_permission_prompt(&Self::prompt_text_rec(r)) || Self::screen_text_checked(r).map_or(true, |t| looks_like_permission_prompt(&t)));
             r.line.lock().human(data, mark, prompt, now_ms())
         } else {
             None
@@ -765,11 +818,20 @@ impl PtyManager {
         if let Some(m) = r.master.lock().as_ref() {
             let _ = m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         }
-        {
+        // 大きさを変える途中で止まったら、新しい大きさで作り直して印を立て、画面に知らせる
+        let rebuilt = {
             let mut sc = r.screen.lock();
-            sc.screen_mut().set_size(rows, cols);
+            let sized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                Self::test_stop(&r, TEST_STOP_RESIZE);
+                sc.screen_mut().set_size(rows, cols)
+            }));
             r.resized_at.store(now_ms(), Ordering::SeqCst);
             r.output_rev.fetch_add(1, Ordering::SeqCst);
+            sized.is_err().then(|| Self::rebuild_screen(&r, &mut sc, rows, cols))
+        };
+        if let Some(n) = rebuilt {
+            Self::note_rebuilt(&r, n);
         }
     }
 
@@ -778,7 +840,8 @@ impl PtyManager {
     pub fn snapshot(&self, id: &str) -> (String, u64, u64) {
         let Some(r) = self.get(id) else { return (String::new(), 0, 0) };
         let b = r.buf.lock();
-        let modes = String::from_utf8_lossy(&r.screen.lock().screen().input_mode_formatted()).to_string();
+        // 読む途中で止まったら、モードの字は空にして、控えは返す（画面を開けなくならないように。作り直して印を立てる）
+        let modes = Self::read_screen(&r, TEST_STOP_MODES, |sc| String::from_utf8_lossy(&sc.input_mode_formatted()).to_string()).unwrap_or_default();
         let mut start = b.0.len().saturating_sub(BUF_MAX);
         while !b.0.is_char_boundary(start) {
             start += 1;
@@ -884,9 +947,13 @@ impl PtyManager {
         r.screen_bad.swap(false, Ordering::SeqCst)
     }
 
+    /// いま見えている画面の字。読む途中で止まったら None（作り直して印を立てる）
+    fn screen_text_checked(r: &PtyRec) -> Option<String> {
+        Self::read_screen(r, TEST_STOP_READ, |sc| sc.contents())
+    }
+    /// いま見えている画面の字。読めなかったときは空（印が立つので、エージェントの入力は rebuilt_hold で止まる）
     fn screen_text_rec(r: &PtyRec) -> String {
-        let sc = r.screen.lock();
-        sc.screen().contents()
+        Self::screen_text_checked(r).unwrap_or_default()
     }
 
     /// 確認の画面を探す文字（read_text と同じ作り。消えたと確かめた所より後だけ）
@@ -1242,9 +1309,18 @@ mod tests {
     impl PtyManager {
         /// 試験：出力の控えと端末の再現を本当に持つセッションを入れる
         pub(crate) fn test_screen(&self, id: &str, rows: u16, cols: u16) {
-            let rec = make_test_rec(1, "");
+            let mut rec = make_test_rec(1, "");
             *rec.screen.lock() = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+            Arc::get_mut(&mut rec).unwrap().rebuilt_note = Some((id.to_string(), self.tx.clone()));
             self.map.write().insert(id.into(), rec);
+        }
+        /// 試験：次に、印の所（TEST_STOP_*）で、端末の再現の中で止まるようにする
+        pub(crate) fn test_stop_next(&self, id: &str, at: u8) {
+            self.get(id).unwrap().test_panic.fetch_or(at, Ordering::SeqCst);
+        }
+        /// 試験：端末の再現の大きさ（行・桁）
+        pub(crate) fn test_screen_size(&self, id: &str) -> (u16, u16) {
+            self.get(id).unwrap().screen.lock().screen().size()
         }
         /// 試験：出力が ago ミリ秒前に届いたことにする
         pub(crate) fn test_output(&self, id: &str, out: &str, ago: i64) {
@@ -1263,7 +1339,7 @@ mod tests {
         }
         /// 試験：次の出力を入れるとき、端末の再現の中で止まるようにする
         pub(crate) fn test_panic_next(&self, id: &str) {
-            self.get(id).unwrap().test_panic.store(true, Ordering::SeqCst);
+            self.test_stop_next(id, TEST_STOP_FEED);
         }
         /// 試験：作り直したあとの印と、作り直した回数
         pub(crate) fn test_rebuilt(&self, id: &str) -> (bool, u64) {
@@ -1292,8 +1368,9 @@ mod tests {
             rebuilt: AtomicU64::new(0),
             alt_screen: AtomicBool::new(false),
             esc_tail: Mutex::default(),
+            rebuilt_note: None,
             #[cfg(test)]
-            test_panic: AtomicBool::new(false),
+            test_panic: std::sync::atomic::AtomicU8::new(0),
             resized_at: AtomicI64::new(0),
             last_output_at: AtomicI64::new(0),
             started_at: 0,
@@ -1305,6 +1382,48 @@ mod tests {
             #[cfg(windows)]
             job: None,
         })
+    }
+
+    #[test]
+    fn rebuilding_outside_the_output_is_told_to_the_screen() {
+        // 大きさを変える・画面の字を読む・モードを読む途中で止まったときも、作り直しを画面に知らせる（出力の糸の知らせは、出力のときだけ）
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = PtyManager::new(tx);
+        m.test_screen("s1", 24, 80);
+        m.test_output("s1", "hello\r\n", 9000);
+        let next = || match rx.recv_timeout(std::time::Duration::from_millis(400)) {
+            Ok(PtyEvent::ScreenRebuilt { id, count, gen, fresh }) => Some((id, count, gen, fresh)),
+            _ => None,
+        };
+        m.test_stop_next("s1", TEST_STOP_RESIZE);
+        m.resize("s1", 100, 30);
+        assert_eq!(next(), Some(("s1".to_string(), 1, 1, true)));
+        assert_eq!(m.test_screen_size("s1"), (30, 100), "新しい大きさで作り直す");
+        m.test_stop_next("s1", TEST_STOP_READ);
+        assert_eq!(m.screen_text("s1"), "");
+        assert_eq!(next(), Some(("s1".to_string(), 2, 1, false)), "印が立ったままの作り直し");
+        m.test_stop_next("s1", TEST_STOP_MODES);
+        assert_eq!(m.snapshot("s1").0, "hello\r\n", "モードの字は空にして、控えは返す");
+        assert_eq!(next(), Some(("s1".to_string(), 3, 1, false)));
+        assert_eq!(m.test_rebuilt("s1"), (true, 3));
+        // 止まらなければ、知らせない
+        m.resize("s1", 90, 28);
+        let _ = m.screen_text("s1");
+        assert!(next().is_none());
+        assert_eq!(m.test_screen_size("s1"), (28, 90));
+    }
+
+    #[test]
+    fn human_keys_count_as_at_a_prompt_when_the_screen_cannot_be_read() {
+        // 人の打鍵のときに画面を読む途中で止まったら、確認が見えているとみなす（止める側。会話での承認の行に数えない）
+        let (m, next) = human_lines("", true, false);
+        type_keys(&m, "決-12 承認\r");
+        assert_eq!(next().expect("行").bad, None, "止まらなければ、人が打った行");
+        let (m, next) = human_lines("", true, false);
+        m.test_stop_next("s1", TEST_STOP_READ);
+        type_keys(&m, "決-12 承認\r");
+        assert_eq!(next().expect("行").bad, Some(chatapprove::Bad::Prompt));
+        assert_eq!(m.test_rebuilt("s1"), (true, 1));
     }
 
     fn human_lines(initial: &str, claude: bool, asking: bool) -> (PtyManager, impl Fn() -> Option<Line>) {

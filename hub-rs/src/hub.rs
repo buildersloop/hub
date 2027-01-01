@@ -4053,6 +4053,59 @@ mod tests {
     }
 
     #[test]
+    fn stopping_while_resizing_or_reading_the_screen_rebuilds_it_and_sets_the_mark() {
+        use crate::pty::{TEST_STOP_READ, TEST_STOP_RESIZE};
+        // 大きさを変える途中で止まる：新しい大きさで作り直し、印を立て、回数を数える。別の画面の数えと、持ち越した並びは残す
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK, "\x1b[?1049h", "ab\x1b[?10"] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        hub.ptys.test_stop_next(&id, TEST_STOP_RESIZE);
+        hub.ptys.resize(&id, 100, 30);
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert_eq!(hub.ptys.test_screen_size(&id), (30, 100), "新しい大きさで作り直す");
+        assert!(hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err(), "別の画面にいる数えは、作り直しで消えない");
+        hub.ptys.test_output(&id, "49l", 9000);
+        hub.ptys.test_output(&id, "\x1b[2J", 9000);
+        assert!(!hub.ptys.test_rebuilt(&id).0, "持ち越した並びで元の画面へ戻ったと数え、そのあとの ESC[2J で外れる");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 画面の字を読む途中で止まる：空の字を返す前に印を立てるので、その回から断る（prompt_seen のあとに rebuilt_hold を見る順）
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        hub.ptys.clear_rebuilt(&id); // 控えの確認の字は「確かめた所」より前にして、画面の字だけが確認を見せている形にする
+        assert!(!looks_like_permission_prompt(&hub.ptys.prompt_text(&id)) && looks_like_permission_prompt(&hub.ptys.screen_text(&id)));
+        hub.ptys.test_stop_next(&id, TEST_STOP_READ);
+        assert!(hub.prompt_visible(&id), "読めなかった回から断る");
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert!(!hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err());
+        assert_eq!(hub.prompt_block_words(&id).0, "画面の作り直しのあとで、連絡を止めています");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 消えたと確かめる所：画面を読んだあとに印を見るので、読む途中で止まった回に「消えた」としない
+        let gone_state = || {
+            let (hub, d, id) = prompt_hub("idle");
+            for x in [UI, ASK, GONE] {
+                hub.ptys.test_output(&id, x, 9000);
+            }
+            hub.ptys.test_resized(&id, 9000);
+            (hub, d, id)
+        };
+        let (hub, d, id) = gone_state();
+        assert!(hub.ptys.drop_stale_prompt(&id), "止まらなければ、消えたと言える形");
+        let _ = std::fs::remove_dir_all(&d);
+        let (hub, d, id) = gone_state();
+        hub.ptys.test_stop_next(&id, TEST_STOP_READ);
+        assert!(!hub.ptys.drop_stale_prompt(&id));
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert!(looks_like_permission_prompt(&hub.ptys.prompt_text(&id)), "確かめた所は動かない");
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn rebuilt_screen_holds_across_the_other_screen() {
         // 確認を描く → 別の画面へ入る → 長い出力 → 元の画面へ戻る：印のあいだは断る
         let (hub, d, id) = prompt_hub("idle");
