@@ -386,9 +386,9 @@ impl Hub {
                                 let _ = line_tx.send((id, line));
                             }
                         }
-                        PtyEvent::ScreenRebuilt { id, count, gen } => {
+                        PtyEvent::ScreenRebuilt { id, count, gen, fresh } => {
                             if gen == hub.ptys.gen_of(&id) {
-                                hub.note_screen_rebuilt(&id, count);
+                                hub.note_screen_rebuilt(&id, count, fresh);
                             }
                         }
                         // 区画の「連絡を止めています」を、すぐ消す
@@ -1345,15 +1345,17 @@ impl Hub {
         self.ptys.prompt_visible_cached(id) && self.prompt_seen(id)
     }
     /// 端末の再現を作り直したことを、記録に残す（回数と会話の ID だけ。画面の中身は残さない）。続くときは、1・2・4・8… 回目だけ。
-    /// 区画の「連絡を止めています」も、すぐ出す（画面の 2 秒ごとの取り直しは、端末に打っているあいだは止まるため）
-    fn note_screen_rebuilt(&self, id: &str, count: u64) {
-        if !count.is_power_of_two() {
-            return;
+    /// 印が新しく立ったときは、回数によらず、区画の「連絡を止めています」をすぐ出す（画面の 2 秒ごとの取り直しは、端末に打っているあいだは止まるため）
+    fn note_screen_rebuilt(&self, id: &str, count: u64, fresh: bool) {
+        let logged = count.is_power_of_two();
+        if logged {
+            let m = format!("画面の写しを作り直しました（{count} 回目）　セッション {id}");
+            eprintln!("[hub] {m}");
+            self.audit("Hub", "端末の再現", &m);
         }
-        let m = format!("画面の写しを作り直しました（{count} 回目）　セッション {id}");
-        eprintln!("[hub] {m}");
-        self.audit("Hub", "端末の再現", &m);
-        self.emit_ui();
+        if fresh || logged {
+            self.emit_ui();
+        }
     }
     /// 送れなかったわけと、どうすれば渡せるか（知らせの文）：確認の画面か、端末の再現を作り直したあとの止めか
     pub(crate) fn prompt_block_words(&self, id: &str) -> (&'static str, &'static str) {
@@ -4200,10 +4202,34 @@ mod tests {
     fn screen_rebuilt_is_logged_with_count_and_id_only() {
         let (hub, d, id) = prompt_hub("idle");
         for n in 1..=5 {
-            hub.note_screen_rebuilt(&id, n);
+            hub.note_screen_rebuilt(&id, n, n == 1);
         }
         let lines: Vec<String> = hub.audit_tail(20).iter().filter(|e| e["tool"] == "端末の再現").map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect();
         assert_eq!(lines, [1, 2, 4].map(|n| format!("画面の写しを作り直しました（{n} 回目）　セッション {id}")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn screen_rebuilt_updates_the_pane_when_the_mark_is_new() {
+        // 印が新しく立ったときは、回数によらず、画面をすぐ更新する（区画の「連絡を止めています」）。印が立ったままの作り直しは、1・2・4・8… 回目だけ
+        let d = std::env::temp_dir().join(format!("blh-hub-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&d).unwrap();
+        let (store, _) = crate::store::Store::open(d.join("hub.json"), Some(d.clone())).unwrap();
+        let ui = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let u2 = ui.clone();
+        let (hub, _rx) = Hub::new(
+            store,
+            Box::new(move |ch, _| {
+                if ch == "ui:update" {
+                    u2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+        );
+        let n = || ui.load(std::sync::atomic::Ordering::SeqCst);
+        for (count, fresh, want) in [(3, true, 1), (5, false, 1), (6, false, 1), (8, false, 2), (7, true, 3)] {
+            hub.note_screen_rebuilt("s1", count, fresh);
+            assert_eq!(n(), want, "{count} {fresh}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 

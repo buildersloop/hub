@@ -37,8 +37,8 @@ pub enum PtyEvent {
     Exit { id: String, code: i64, ms: i64, gen: u64 },
     /// 人が画面で打って Enter で送った 1 行（承認のつもりの形のときだけ。会話での承認。chatapprove.rs）
     HumanLine { id: String, line: Line, gen: u64 },
-    /// 端末の再現を作り直した（count：この起動で何回目か）
-    ScreenRebuilt { id: String, count: u64, gen: u64 },
+    /// 端末の再現を作り直した（count：この起動で何回目か・fresh：作り直したあとの印が、この作り直しで新しく立った）
+    ScreenRebuilt { id: String, count: u64, gen: u64, fresh: bool },
     /// 作り直したあと、画面全体が描き直された（印が外れた）
     ScreenRedrawn { id: String, gen: u64 },
 }
@@ -603,7 +603,7 @@ impl PtyManager {
                 };
                 let count = r2.rebuilt.load(Ordering::SeqCst);
                 if count != rebuilt {
-                    let _ = tx.send(PtyEvent::ScreenRebuilt { id: id.clone(), count, gen });
+                    let _ = tx.send(PtyEvent::ScreenRebuilt { id: id.clone(), count, gen, fresh: !bad });
                 } else if bad && !r2.screen_bad.load(Ordering::SeqCst) {
                     let _ = tx.send(PtyEvent::ScreenRedrawn { id: id.clone(), gen });
                 }
