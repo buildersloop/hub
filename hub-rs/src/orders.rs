@@ -2789,14 +2789,18 @@ mod tests {
             assert!(!dept_def(k).unwrap().rules.contains("全社のルール"), "{k}");
         }
         // 社長の確認になったときの返事は、社長へ知らせることを教える（合格の通過は、台帳のメモだけ）
+        // 「完了」の報告と工程の通過の前には、ルール 3 の日報を出しておく
         let (r, c) = root_and_child(&hub, &t);
         ok(&upd(&hub, &t.chief, c, "start"));
+        rep_now(&hub, &t.chief);
         ok(&send(&hub, &t.chief, &t.dev_head, "済み", json!({ "act": "report", "ref": c, "result": "done" })));
         ok(&upd(&hub, &t.dev_head, c, "ok"));
+        rep_now(&hub, &t.dev_head);
         let to_qa = ok(&upd(&hub, &t.dev_head, r, "pass"));
         assert!(!to_qa.contains("全社のルール 4"), "途中の工程の通過では、社長へ知らせない：{to_qa}");
         ok(&send(&hub, &t.dev_head, &t.qa_head, "", json!({ "act": "instruct", "parent": r, "gate": "qa", "title": "品質の確認" })));
         ok(&upd(&hub, &t.qa_head, last_order(&hub), "start"));
+        rep_now(&hub, &t.qa_head);
         let to_review = ok(&upd(&hub, &t.qa_head, r, "pass"));
         assert!(to_review.contains("「社長の確認」になりました") && to_review.contains(&format!("act=about・ref={r}")) && to_review.contains("全社のルール 4"), "{to_review}");
         // 名指しの承認・秘密の扱いの字は、前と同じ
