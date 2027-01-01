@@ -358,6 +358,37 @@ impl ClaudeStatus {
         found
     }
 
+    /// 作り直しのあとのしるし：その会話が idle で（idle_in と同じ探し方。同じ会話・同じ pid に waiting があれば数えない）、
+    /// 書かれた時刻（updatedAt）が after_ms より後なら、その時刻（pid で探したときは、一番早いもの）。新しい情報のときだけ
+    pub fn idle_sign(&self, session_id: &str, pids: &[u32], after_ms: i64) -> Option<i64> {
+        let st = self.state.lock();
+        let (Some(map), Some(at)) = (&st.map, st.at) else { return None };
+        if at.elapsed() > self.max_age {
+            return None;
+        }
+        Self::idle_sign_in(map, session_id, pids, after_ms)
+    }
+    pub fn idle_sign_in(map: &HashMap<String, Entry>, session_id: &str, pids: &[u32], after_ms: i64) -> Option<i64> {
+        if Self::waiting_in(map, session_id, pids) || !Self::idle_in(map, session_id, pids) {
+            return None;
+        }
+        let t = match map.get(session_id) {
+            Some(e) => e.updated_at,
+            None => map.values().filter(|e| e.pid.is_some_and(|p| pids.contains(&p))).map(|e| e.updated_at).min()?,
+        };
+        (t > 0 && t > after_ms).then_some(t)
+    }
+    /// いまの状態が読めて（新しい情報）、その会話が見つかり、waiting でないか
+    pub fn known_not_waiting(&self, session_id: &str, pids: &[u32]) -> bool {
+        let st = self.state.lock();
+        let (Some(map), Some(at)) = (&st.map, st.at) else { return false };
+        if at.elapsed() > self.max_age {
+            return false;
+        }
+        let found = map.contains_key(session_id) || (!pids.is_empty() && map.values().any(|e| e.pid.is_some_and(|p| pids.contains(&p))));
+        found && !Self::waiting_in(map, session_id, pids)
+    }
+
     /// その会話の状態（idle・busy・waiting など。分からなければ空）
     #[allow(dead_code)]
     pub fn status_of(&self, session_id: &str) -> String {
@@ -415,6 +446,30 @@ mod tests {
         let d = std::env::temp_dir().join(format!("blh-cs-{}", crate::util::random_hex(4)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn idle_sign_counts_only_an_idle_written_after_the_given_time() {
+        let sign = |json: &str, id: &str, pids: &[u32]| ClaudeStatus::idle_sign_in(&parse_agents(json).unwrap(), id, pids, 10);
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"idle","updatedAt":20,"pid":1}]"#, "s", &[]), Some(20));
+        // idle でないもの（busy・知らない値・waiting・無い）は数えない
+        for st in ["busy", "thinking", "waiting", ""] {
+            assert_eq!(sign(&format!(r#"[{{"sessionId":"s","status":"{st}","updatedAt":20,"pid":1}}]"#), "s", &[]), None, "{st}");
+        }
+        // updatedAt が無い・その時刻以前は数えない
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"idle","pid":1}]"#, "s", &[]), None);
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"idle","updatedAt":10,"pid":1}]"#, "s", &[]), None);
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"idle","updatedAt":5,"pid":1}]"#, "s", &[]), None);
+        // 同じ会話の 2 つの記録の片方が waiting なら、どちらの順でも数えない
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"idle","updatedAt":30,"pid":1},{"sessionId":"s","status":"waiting","updatedAt":5,"pid":2}]"#, "s", &[]), None);
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"waiting","updatedAt":5,"pid":2},{"sessionId":"s","status":"idle","updatedAt":30,"pid":1}]"#, "s", &[]), None);
+        // 会話の ID では idle でも、自身・子孫の pid に waiting があれば数えない
+        assert_eq!(sign(r#"[{"sessionId":"s","status":"idle","updatedAt":30,"pid":1},{"sessionId":"t","status":"waiting","updatedAt":30,"pid":2}]"#, "s", &[1, 2]), None);
+        // pid で探すときは、一致するものが全部 idle のときだけ。時刻は一番早いもの
+        assert_eq!(sign(r#"[{"sessionId":"a","status":"idle","updatedAt":30,"pid":7},{"sessionId":"b","status":"idle","updatedAt":25,"pid":8}]"#, "x", &[7, 8]), Some(25));
+        assert_eq!(sign(r#"[{"sessionId":"a","status":"idle","updatedAt":30,"pid":7},{"sessionId":"b","status":"busy","updatedAt":25,"pid":8}]"#, "x", &[7, 8]), None);
+        assert_eq!(sign(r#"[{"sessionId":"a","status":"idle","updatedAt":30,"pid":7},{"sessionId":"b","status":"idle","updatedAt":5,"pid":8}]"#, "x", &[7, 8]), None);
+        assert_eq!(sign(r#"[{"sessionId":"a","status":"idle","updatedAt":30,"pid":7}]"#, "x", &[]), None);
     }
 
     #[test]
