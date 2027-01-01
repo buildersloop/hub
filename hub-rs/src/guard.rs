@@ -132,6 +132,51 @@ pub fn looks_like_permission_prompt(screen_text: &str) -> bool {
     !first_hit(tail_utf16(screen_text, 2500)).is_empty()
 }
 
+/// 画面を全部消す制御（ESC[2J など）があるか
+pub fn clears_screen(s: &str) -> bool {
+    CLEAR_SCREEN.is_match(s)
+}
+
+// 確認の画面のかけら。「確認が消えた」と言うときだけに使う、広めの見方
+static PROMPT_CHOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\d\s*[.)]\s*(Yes|No)(?-u:\b)").unwrap());
+const PROMPT_TRACES: &[&str] = &[
+    "doyouwant", "doyoutrust", "wouldyoulike", "trustthis", "trustthefiles", "esctocancel", "tabtoamend", "entertoconfirm", "entertoselect", "dontaskagain", "allowonce",
+    "allowalways", "noexit",
+];
+/// 見えている画面（全体）に、確認の跡が 1 つも無いか。窓が小さいと、語が行の途中で折れたり、選択肢の一部しか見えなかったりするので、
+/// 字と数字だけの並びでも、かけらを探す。画面が空なら「無い」とは言わない（分からない）
+pub fn no_prompt_trace(screen: &str) -> bool {
+    if screen.trim().is_empty() || !first_hit(screen).is_empty() || PROMPT_CHOICE.is_match(screen) {
+        return false;
+    }
+    let t: String = strip_invisible(screen).chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    !PROMPT_TRACES.iter().any(|w| t.contains(w))
+}
+
+static INPUT_CHOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[❯>]\s*\d+\s*[.)]").unwrap());
+/// 見えている画面の下の方に、Claude Code の入力欄が描かれているか（確認の画面が出ているあいだは、入力欄は描かれない）。
+/// 形：罫線（─ だけの行）・❯ で始まる行（打ちかけの文と、その続きの行は 6 行まで）・罫線 が、画面の終わりの 8 行（空行を除く）の中にある。
+/// 枠の形（╭─╮・│ > …・╰─╯）の版も見る。選択肢（❯ 1. …）は入力欄としない。見分けられなければ false（印を付けない＝送らない側）
+pub fn input_box_visible(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(8)..];
+    let rule = |l: &str| l.chars().count() >= 3 && l.chars().all(|c| c == '─');
+    for (i, l) in tail.iter().enumerate() {
+        if i == 0 || INPUT_CHOICE.is_match(l) {
+            continue;
+        }
+        let below = || tail[i + 1..].iter().take(7);
+        if l.starts_with('❯') && rule(tail[i - 1]) && below().any(|x| rule(x)) {
+            return true;
+        }
+        let top = tail[i - 1];
+        if (l.starts_with("│ >") || l.starts_with("│ ❯")) && top.starts_with('╭') && top.ends_with('╮') && below().any(|x| x.starts_with('╰') && x.ends_with('╯')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 文の中に、確認の画面に使われる語があるか（あれば、その語を返す。無ければ空）
 pub fn permission_words_in(text: &str) -> String {
     first_hit(text)
@@ -314,6 +359,51 @@ mod tests {
         // 日本語の直後の英語も、語の区切りとして見る（JS の \b と同じ）
         assert!(looks_like_permission_prompt("確認Do you trust"));
         assert!(looks_like_permission_prompt("> permission prompt の扱いを点検して"));
+    }
+
+    #[test]
+    fn prompt_traces_are_wider_than_the_detector() {
+        for s in [
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No",
+            // 窓が小さくて、問いが流れ、選択肢の終わりだけが見えている・語が行の途中で折れている
+            "   3. No, and tell Claude what to do differently\n",
+            "│ Do you wa │\n│ nt to cre │\n│ ate a.txt │",
+            " ↑ 38 more lines\n tab to am\nend · esc t\no cancel",
+            "Enter to select · ↑/↓ to navigate",
+            // 画面が空（作り直した直後など）：分からないので、「無い」とは言わない
+            "",
+            "  \n \n",
+        ] {
+            assert!(!no_prompt_trace(s), "{s}");
+        }
+        for s in ["● 終わりました\n\n────\n❯ \n────\n  ⏸ manual mode on · ? for shortcuts", "v2 notes\n12 no hits\n❯ "] {
+            assert!(no_prompt_trace(s), "{s}");
+        }
+        assert!(clears_screen("a\x1b[2Jb") && !clears_screen("a\x1b[Kb\x1b[3J"));
+    }
+
+    #[test]
+    fn input_box_is_seen_only_at_the_bottom() {
+        let rule = "─".repeat(40);
+        let ok = [
+            format!("● 終わりました\n\n{rule}\n❯ \n{rule}\n  ⏸ manual mode on · ? for shortcuts\n\n"),
+            format!("x\n{rule}\n❯ 打ちかけの文\n  つづき\n{rule}\n  ⏸ manual mode on\n  ? for shortcuts\n  ✗ Auto-update failed"),
+            "● 前の版\n╭──────────╮\n│ > 打ちかけ │\n╰──────────╯\n  ? for shortcuts".to_string(),
+        ];
+        for s in &ok {
+            assert!(input_box_visible(s), "{s}");
+        }
+        let ng = [
+            String::new(),
+            "● 終わりました\n❯ メモを作って\n● Write(memo.txt)".to_string(),
+            format!("{rule}\n Do you want to create memo.txt?\n{rule}\n❯ 1. Yes\n{rule}"),
+            format!("{rule}\n❯ \n 下の罫線が無い"),
+            format!("{rule}\n❯ \n{rule}\n1\n2\n3\n4\n5\n6\n7\n8"),
+            format!("{rule}\n❯ \n1\n2\n3\n4\n5\n6\n7\n{rule}"),
+        ];
+        for s in &ng {
+            assert!(!input_box_visible(s), "{s}");
+        }
     }
 
     #[test]
