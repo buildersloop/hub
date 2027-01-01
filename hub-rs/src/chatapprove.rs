@@ -1269,7 +1269,6 @@ mod tests {
         for from in [&head, &pres] {
             let _ = hub.send_from_agent_v(&pres, &text, true, None, Some(from.as_str()), true);
         }
-        hub.set_ready_for_test(&pres); // 入力を受けられる状態で打つ（Enter まで通す）
         assert!(hub.type_and_submit(&pres, &text, true, None));
         std::thread::sleep(std::time::Duration::from_millis(900));
         let f = d.join("transcript.jsonl");
