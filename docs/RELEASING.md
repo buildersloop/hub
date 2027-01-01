@@ -25,20 +25,32 @@
 
 ## Rust 版（V9 以降）のビルド
 V9 からは、Rust 版（`hub-rs/`）を配る。版の名前は `hub-rs/src/main.rs` の `HUB_VERSION`・`VER_N`、版の番号は `hub-rs/Cargo.toml` と `hub-rs/tauri.conf.json` の `version`。
-1. リポジトリの直下で `npm install`（画面の xterm を `node_modules` から写すため）。
-2. `cd hub-rs` → `cargo test`（単体）→ `cargo build --release`。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
+1. リポジトリの直下で `npm ci`（`package-lock.json` のとおりの部品だけを入れるため。画面の xterm を `node_modules` から写すため）。
+2. `cd hub-rs` → `cargo test --locked`（単体）→ `cargo build --release --locked`（`Cargo.lock` のとおりの部品だけで組み立てるため。`cargo test` にも付ける：付けないと、`Cargo.toml` とずれているときに `Cargo.lock` を黙って書き換え、そのあとの `--locked` の組み立てが通ってしまう）。できるのは `hub-rs\target\release\buildersloop-hub-v<n>.exe`（V10 なら `-v10`）（exe 1 つ。WebView2 は Windows のものを使う）。
    - **配る exe は、`--features test-hooks` を付けずに作る**（付けると、試験用のしかけ〔画面で JavaScript を動かす〕が入る。付けた版は、計測などの手元の試験だけに使う）。
+   - 先に、公開の接尾辞の一覧（部品 `psl`。一覧は部品の版に入っている）を新しくする：`hub-rs/Cargo.toml` の `psl = "=…"` を、crates.io のいちばん新しい版に書き換え、`cargo test` を流して、`Cargo.lock` と一緒に PR で入れる。この部品は、自動で数日ごとに版が出るので、上げるたびに前の版と比べて確かめ、PR に書く：① 持ち主が同じ ② `build = false` と `#![forbid(unsafe_code)]` のまま ③ 依存が `psl-types` だけ ④ 変わったのが `data/rules.txt` と `src/list.rs`（と版の番号）だけ。違えば、上げずに中を見る。
    - 画面（WebView2）の起動の設定の環境変数（`WEBVIEW2_…`）を使うのも、試験用の版だけ。配る exe は、起動のときに外す。
+   - `npm ci` か `--locked` が失敗したら、記録（lock のファイル）を書き換えて通さず、止めて、何が違うかを確かめる。
 3. 通しの試験は、2 つの exe に流す。
-   - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
+   - **試験用の版**（すべての試験。画面に打鍵を送る試験を含む）：`cargo build --release --locked --features test-hooks --target-dir target/hooks` → `E2E_EXE=<target/hooks/release の exe> node test/e2e.js`
    - **配る exe**（同じ試験から、画面に打鍵を送るものを除く。画面の起動の設定を環境から受け取らないことも確かめる）：`E2E_EXE=<配る exe> E2E_SHIP=1 node test/e2e.js`
    - 試験用の版を、配るフォルダに写さない（試験用の版は、起動のたびに「試験用に作った版」と画面に出す）。
+   - 2 つの exe を組み立てたら、リポジトリの直下で `git diff --exit-code HEAD -- package-lock.json hub-rs/Cargo.lock` を流し、lock のファイルが 1 バイトも変わっていないことを見る（`HEAD` を付けて、`git add` 済みの変更も見る）（変わっていれば止める。どの手順が書き換えても、ここで気づける）。
 4. 版ごとのフォルダ（例：`<出力先>\V9\`）に exe を写す。起動中の exe は上書きできない。
+5. 配る exe と同じ組み立ての PDB（`hub-rs/target/release/buildersloop_hub_v<n>.pdb`。`--target-dir`〔`CARGO_TARGET_DIR`〕を変えたときは、その下の `release`）を、公開しない所（git に入れないフォルダ。例：`private/pdb/<版>/`）に写して残す。
+   - Hub が落ちてメモリの写し（ダンプ）が取れたとき、落ちた所を読む手がかりにするため。同じ組み立ての PDB でないと読めない。
+   - 限り：いまの `[profile.release]`（debug なし・lto・strip）では、PDB に Hub の本体と部品（tauri など）の関数の名前は入らない。分かるのは、std・WebView2 の読み込みなどの関数の名前と、exe の中の位置まで。
+   - 次の組み立てで上書きされるので、出すたびに写す。写した PDB が exe と同じ組み立てかは、`node test/pdb-id.js <exe> <PDB>` で照らす（exe の中の記録〔RSDS〕と PDB の GUID・age が合えば「合う」と出る）。
+   - PDB は、リリースに付けない・リポジトリに入れない（組み立てた PC のパスが入る）。シンボルサーバーや、外の解析のサービスにも上げない（メモリの写しと組で外に出すことにつながるため。写しには、合言葉や画面の文が入りうる）。
 
 ## 入れ替えのしくみ
 - 新しい版を初めて起動すると、直前の版（無ければ、それより前の版・版のない旧版）の `hub.json` をコピーする。元のデータは変えない。
 - 合言葉（トークン）とポートは、新しい版のものに作り直す。新しい版で起動・再開したセッションには、新しい版の MCP が渡る。
 - 古い版も、そのまま動かせる。ただし、**同じ会話（セッション）を、2 つの Hub で同時に再開しない**（同じ記録に、同時に書いてしまう）。
+- **経営の台帳を使う事業は、2 つの版の Hub で同時に動かさない**（指示・報告が台帳ごとに分かれるため。引き継いだ `hub.json` も同じ作業フォルダを指すので、指示書〔`company/tasks/`〕も、両方の Hub が書く）。
+- 手元の試験（`cargo test`・`npm test`・通しの試験）は、一時のフォルダのデータと作業フォルダで動き、本物の事業の作業フォルダ（`company/tasks/` を含む）を開かない。次の 2 つは、本物の作業フォルダに書きうるので、PR を試す Hub には使わない（使うなら、事業の作業フォルダも一時のフォルダにしたデータで起動する）：
+  - 組み立てた exe を、`BL_HUB_USERDATA` なしで起動する（その版のデータの置き場、つまり、いま使っている Hub と同じデータを開く。同じデータの Hub が動いている間は、起動できない）。
+  - 本物の `hub.json` を写して、`BL_HUB_USERDATA` で起動する（写した事業は、もとの作業フォルダを指すので、見回りが指示書を書く）。
 - 入れ替えると、Hub の中で動いている会話も止まる。Hub の中の会話から入れ替えるときは、先に、会話の保存と、再開の手順を確かめる。
 - 新しい版を初めて起動したあとで、古い版で設定を変えても、新しい版には入らない（コピーは初回だけ）。
 

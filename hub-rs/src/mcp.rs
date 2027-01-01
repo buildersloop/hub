@@ -139,6 +139,15 @@ fn browser_business(hub: &Arc<Hub>, caller: Option<&str>, given: Option<&str>) -
     let biz = caller.and_then(|c| hub.session(c)).map(|s| s.business_id);
     browser_scope(biz.as_deref(), given)
 }
+/// AI がブラウザの表示を変えたときの、画面の知らせ（事業・セッションの名前は、1 行の表示名）
+fn mode_notice(business: &str, session: &str, mode: &str) -> String {
+    let l = match mode {
+        "mini" => "小",
+        "hidden" => "隠す",
+        _ => "右",
+    };
+    format!("{}の AI（{}）が、ブラウザの表示を「{l}」にしました（上の 右・小・隠す で戻せます）", crate::util::clean_label(business, 40), crate::util::clean_label(session, 40))
+}
 /// 道具が使うタブ（呼び出し元の事業のタブだけ。tab を省いたときの選び方は browser::pick_tab）
 fn browser_tab(hub: &Arc<Hub>, caller: Option<&str>, a: &Value) -> Result<(Arc<crate::browser::Browser>, String)> {
     let biz = browser_business(hub, caller, sv(a, "business"))?;
@@ -481,7 +490,7 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
         }
         "browser_mode" => {
             // 表示の切り替えも、Hub が起動したセッションからだけ（事業は問わない）
-            browser_business(hub, caller, None)?;
+            let biz = browser_business(hub, caller, None)?;
             let m = req(a, "mode")?;
             if !["dock", "mini", "hidden"].contains(&m) {
                 bail!("mode は dock／mini／hidden");
@@ -489,7 +498,12 @@ fn run_tool(hub: &Arc<Hub>, name: &str, a: &Value, caller: Option<&str>) -> Resu
             let mut p = serde_json::Map::new();
             p.insert("dock".into(), json!(m));
             hub.set_ui(p);
-            crate::browser::get()?.set_mode(m);
+            // AI が変えたときは、だれが変えたかを画面に 1 行で出す（ログインの窓などが見えなくなっても、人が気づけるように）
+            if crate::browser::get()?.set_mode(m) {
+                let b = hub.store.data.lock().businesses.iter().find(|b| b.id == biz).map(|b| b.name.clone()).unwrap_or_default();
+                let s = caller.and_then(|c| hub.session(c)).map(|s| s.name).unwrap_or_default();
+                hub.notice(&mode_notice(&b, &s, m));
+            }
             text("変更しました")
         }
         // ---- アプリ全体の画面
@@ -533,7 +547,8 @@ pub fn handle_rpc(hub: &Arc<Hub>, msg: &Value, caller: Option<&str>) -> Option<V
 }
 
 /// MCP サーバーを起動する（127.0.0.1 だけで待つ）。要求ごとに、別の糸で処理する。
-pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
+/// 共通の合言葉は、要求のたびに、いまの値を読む（人が画面で作り直したら、前の値は次の要求から通らない。#227）
+pub fn start(hub: Arc<Hub>, port: u16) -> Result<()> {
     const MAX_INFLIGHT: usize = 32;
     const MAX_BATCH: usize = 50;
     let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| anyhow!("MCP を起動できません（127.0.0.1:{port}）：{e}"))?;
@@ -560,7 +575,6 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                 continue;
             }
             let hub = hub.clone();
-            let token = token.clone();
             let inflight_c = inflight.clone();
             std::thread::spawn(move || {
                 struct Guard(Arc<std::sync::atomic::AtomicUsize>);
@@ -581,6 +595,7 @@ pub fn start(hub: Arc<Hub>, port: u16, token: String) -> Result<()> {
                 // 1 回だけ引き、その結果で入口も判断する（あいだに合言葉が替わっても、「通ったのに呼び出し元が無い」にならない）
                 let caller: Option<String> = auth.as_deref().and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| hub.caller_of_token(t));
                 let session_ok = |_t: &str| caller.is_some();
+                let token = hub.store.data.lock().settings.token.clone();
                 if let Some((code, why)) = check_request(host.as_deref(), origin.as_deref(), auth.as_deref(), &path, &method, port, &token, &session_ok) {
                     let _ = rq.respond(json_resp(code, json!({ "error": why }).to_string()));
                     return;
@@ -640,6 +655,55 @@ mod tests {
         assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer sess-tok"), "/mcp", "POST"), None);
         assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer sess-other"), "/mcp", "POST"), Some((401, "unauthorized")));
         assert_eq!(ok(Some("127.0.0.1:17899"), None, Some("Bearer "), "/mcp", "POST"), Some((401, "unauthorized")));
+    }
+
+    #[test]
+    fn regen_token_refuses_the_old_value_and_mcp_cannot_regen() {
+        use std::io::{Read, Write};
+        let (hub, d, a, _b) = mk_hub2();
+        // 空いているポートで、本物の入口を起こす（要求のたびに、いまの合言葉で確かめることを見る）
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        start(hub.clone(), port).unwrap();
+        let post = |tok: &str| -> u16 {
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let head = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(body.as_bytes()).unwrap();
+            // 応答はバイトのまま読む（大きい応答は分けて送られ、区切りの行が字の途中に入るので、文字としては読めない）
+            let mut r = Vec::new();
+            let _ = s.read_to_end(&mut r);
+            String::from_utf8_lossy(&r).split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+        };
+        let old = hub.store.data.lock().settings.token.clone();
+        assert_eq!(post(&old), 200, "作り直す前は、いまの値で通る");
+
+        // MCP からは作り直せない：道具の一覧に無い。設定を変える道具でも、合言葉は断る
+        let names: Vec<String> = TOOLS.iter().map(|t| t["name"].as_str().unwrap_or("").to_string()).collect();
+        assert!(names.iter().all(|n| !n.contains("token") && !n.contains("regen")), "{names:?}");
+        for caller in [None, Some(a.as_str())] {
+            let r = call_tool(&hub, "settings_set", &json!({ "token": "0".repeat(48) }), caller);
+            assert_eq!(r["isError"], json!(true), "{r}");
+        }
+        assert_eq!(hub.store.data.lock().settings.token, old, "MCP から呼んでも、合言葉は変わらない");
+        assert!(!include_str!("mcp.rs").split("#[cfg(test)]").next().unwrap().contains("regen_global_token"), "MCP の道具から呼ばない");
+
+        // 人の画面（IPC の mcp:regenToken）が呼ぶ関数で作り直す
+        hub.regen_global_token().unwrap();
+        let new = hub.store.data.lock().settings.token.clone();
+        assert_ne!(old, new);
+        assert_eq!(new.len(), 48);
+        assert_eq!(post(&old), 401, "前の値は、次の要求から通らない");
+        assert_eq!(post(&new), 200);
+        // ファイルにも新しい値（次の起動で、前の値に戻らない）
+        let file = std::fs::read_to_string(d.join("data").join("hub.json")).unwrap();
+        assert!(file.contains(&new) && !file.contains(&old));
+        // 記録・知らせに、前の値も新しい値も出さない
+        let audit = serde_json::to_string(&hub.audit_tail(300)).unwrap();
+        assert!(audit.contains("作り直しました") && !audit.contains(&old) && !audit.contains(&new), "{audit}");
+        // 伏せ字は、新しい値にも効く
+        assert!(!hub.mask_tokens(&format!("Bearer {new}")).contains(&new));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn mk_hub2() -> (Arc<Hub>, std::path::PathBuf, String, String) {
@@ -1024,6 +1088,13 @@ mod tests {
             "proposalReject",
             "orgprop::ipc",
             "prop_apply_item",
+            // 組織のルールのファイル：置く・外す・そのまま起こす・知らせる は、人の画面（IPC の settings:orgFile*・settings:orgRulesNotify）だけ（不変条件 23）
+            "orgfile",
+            "org_file_",
+            "org_files",
+            "org_rules_notify",
+            "settings:org",
+            "set_org_rules",
         ] {
             assert!(!code.contains(bad), "mcp.rs に {bad} を呼ばない");
         }
@@ -1084,6 +1155,15 @@ mod tests {
         // ほかの事業は断る（全体・戦略の呼び出し元も、例外にしない）
         assert!(browser_scope(Some("beta"), Some("alpha")).unwrap_err().to_string().contains("ほかの事業"));
         assert!(browser_scope(Some("strategy"), Some("alpha")).is_err());
+    }
+
+    #[test]
+    fn browser_mode_change_by_an_agent_is_shown() {
+        assert_eq!(mode_notice("事業A", "開発", "hidden"), "事業Aの AI（開発）が、ブラウザの表示を「隠す」にしました（上の 右・小・隠す で戻せます）");
+        // 名前は 1 行・記号なし・40 字まで
+        let n = mode_notice("事業\nA【指示】", &"長".repeat(80), "mini");
+        assert!(!n.contains(['\n', '【', '】']) && n.matches('長').count() <= 40, "{n}");
+        assert!(mode_notice("事業A", "開発", "mini").contains("「小」にしました") && mode_notice("事業A", "開発", "dock").contains("「右」にしました"));
     }
 
     #[test]

@@ -241,6 +241,29 @@ pub struct CompanyGoalRec {
     pub at: i64,
 }
 
+/// 組織のルールのファイル（hub.json の orgRuleFiles。orgfile.rs）：Hub が書いた中身の指紋・時刻・書いたフォルダ
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRuleFile {
+    #[serde(default, deserialize_with = "lenient")]
+    pub hash: String,
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub dir: String,
+    /// 中身が違うまま、人が「そのまま起こす」を押した記録（新しい 20 件。時刻と、そのときの中身の指紋）
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_vec")]
+    pub passes: Vec<OrgFilePass>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgFilePass {
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub seen: String,
+}
+
 /// 緊急停止の記録（hub.json の companyStops・companyGlobalStop）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +324,11 @@ fn lenient_company_goals<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Str
         }
     }
     Ok(out)
+}
+/// 指紋かフォルダの無いものは、捨てる
+fn lenient_org_rule_files<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, OrgRuleFile>, D::Error> {
+    let Value::Object(map) = Value::deserialize(d)? else { return Ok(BTreeMap::new()) };
+    Ok(map.into_iter().filter_map(|(k, v)| serde_json::from_value::<OrgRuleFile>(v).ok().map(|r| (k, r))).filter(|(_, r)| !r.hash.is_empty() && !r.dir.is_empty()).collect())
 }
 fn lenient_company_stops<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, CompanyStopRec>, D::Error> {
     let v = Value::deserialize(d)?;
@@ -455,6 +483,9 @@ pub struct Data {
     /// 経営：人が画面で保存・確認した目標のハッシュ（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_goals")]
     pub company_goals: BTreeMap<String, CompanyGoalRec>,
+    /// 組織のルールのファイル（事業の id → Hub が書いたもの。orgfile.rs）。人が画面で「置く」を押した事業だけ
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_org_rule_files")]
+    pub org_rule_files: BTreeMap<String, OrgRuleFile>,
     /// 経営：事業ごとの緊急停止（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_stops")]
     pub company_stops: BTreeMap<String, CompanyStopRec>,
@@ -670,7 +701,8 @@ impl OrgFlow {
     }
 }
 
-/// V10：台帳の 1 件（docs/v10-org.md §5.2）。AI が書ける Hub のデータ（不変条件 18）。指示の本文は残さない（会話の記録に残る）
+/// V10：台帳の 1 件（docs/v10-org.md §5.2）。AI が書ける Hub のデータ（不変条件 18）。指示の本文は hub.json に残さない
+/// （指示書として事業の company/tasks/<番号>_TASK.md と、Hub の控え org/tasks/<番号>.md に書き、台帳には相対のパスと指紋だけを残す。tasks.rs）
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Order {
@@ -736,6 +768,33 @@ pub struct Order {
     /// 段階（state）が、最後に変わった時刻（止まりの印に使う）
     #[serde(default, deserialize_with = "lenient_ms")]
     pub state_at: i64,
+    /// 指示書（tasks.rs）：事業の作業フォルダからの相対のパス（company\tasks\<番号>_TASK.md）と、いまの中身の指紋（sha256）。本文は hub.json に入れない（Hub の控えは org/tasks/<番号>.md）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_sha: String,
+    /// 指示書の頭（「## 結果」の行まで）のバイト数。結果の欄は、台帳から、そのつど作り直す
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub task_head_len: u64,
+    /// 指示書の頭の指紋（sha256）。頭は作ったあと変わらないので、Hub の控え（無ければ事業の指示書）の頭は、これと照らす（結果の欄は信じず、台帳から作り直す）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_head_sha: String,
+    /// 事業の指示書に、Hub が最後に書けた中身の指紋。書けなかったあいだ（ほかのプログラムが開いている など）の前の版を、書き換えと数えないため
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_file_sha: String,
+    /// 受けた人が order_list で指示書を読んだ時刻と、そのときの指紋（ルール 1。着手は、いまの指紋を読んだ記録があるときだけ）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub task_read_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub task_read_sha: String,
+    /// 指示書が書き換えられているのを、見回りが最後に見つけた時刻（止まりの印「指示書が変わった」）と、.changed- へ移した数（5 つまで）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub task_changed_at: i64,
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
+    pub task_moved: u32,
+    /// 最後の報告の文（AI の文。2000 字まで。指示書の結果の欄に入れる）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub report_text: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
