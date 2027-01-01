@@ -1564,9 +1564,125 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
     const ctx = vm.createContext({ el: mk, UNV_WHY: '記録の無い [x]', ODD_WHY: '節と印が合わない', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk });', ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk, newsHead });', ctx);
     return ctx;
   };
+  // タスクの一覧の名前（BACKLOG.md → TASK.md。hub-rs/ui/tasklist.js）
+  const taskUi = (replies, yes = true) => {
+    const vm = require('vm');
+    const ui = path.join(__dirname, '..', 'hub-rs', 'ui');
+    const log = { sent: [], toast: [], asked: [] };
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), append(...k) { this.kids.push(...k); }, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
+    const ctx = vm.createContext({ el: mk, coH: (t) => mk('div', { textContent: t }), ibNone: () => mk('div', { textContent: 'なし' }), ibErr: (w, e) => mk('div', { textContent: `${w}：${e}` }), api() {}, openCompany() {}, coFocus: '',
+      goneBox: (g, t) => mk('div', { textContent: `${t}：${g.join('／')}` }), toast: (t) => log.toast.push(t), confirm: (t) => { log.asked.push(t); return yes; },
+      window: { hub: { invoke: async (...a) => { log.sent.push(a); return replies[a[1]] && a[0] === 'company:taskFiles' ? replies[a[1]] : { ok: true, value: { to: a[0] === 'company:taskRename' ? 'TASK.md' : 'BACKLOG.md' } }; } } } });
+    vm.runInContext(['linediff.js', 'tasklist.js'].map((x) => fs.readFileSync(path.join(ui, x), 'utf8')).join('\n') + '\n;Object.assign(globalThis, { taskNameRow, taskBothBox, taskListInfo, taskRenameList, taskBothInbox });', ctx);
+    const btns = (n) => [n].flat().flatMap((k) => (k.tag === 'button' ? [k] : btns(k.kids || [])));
+    return { ...ctx, log, btns };
+  };
+  await checkAsync('タスクの一覧の名前：前の名前なら「TASK.md に変える」、新しい名前なら「戻す」。git に入っている・確かめられない・両方あるときは、ボタンを出さない', async () => {
+    const F = (o) => ({ id: 'a', name: 'A', both: false, git: false, gitWhy: '', ...o });
+    let u = taskUi({}), done = 0;
+    let b = u.btns(u.taskNameRow(F({ file: 'BACKLOG.md' }), () => { done++; }));
+    assert.deepStrictEqual(b.map((x) => x.textContent), ['TASK.md に名前を変える…']);
+    await b[0].onclick();
+    assert.ok(done === 1 && JSON.stringify(u.log.sent) === '[["company:taskRename","a"]]' && /CLAUDE\.md/.test(u.log.asked[0]) && /組織のルール/.test(u.log.asked[0]), JSON.stringify(u.log));
+    b = u.btns(u.taskNameRow(F({ file: 'TASK.md' }), () => { done++; }));
+    assert.deepStrictEqual(b.map((x) => x.textContent), ['BACKLOG.md に戻す…']);
+    await b[0].onclick();
+    assert.ok(done === 2 && u.log.sent[1][0] === 'company:taskRestore');
+    // やめたら、送らない
+    u = taskUi({}, false);
+    await u.btns(u.taskNameRow(F({ file: 'BACKLOG.md' }), () => { done++; }))[0].onclick();
+    assert.ok(done === 2 && u.log.sent.length === 0);
+    const inGit = u.taskNameRow(F({ file: 'BACKLOG.md', git: true }));
+    assert.ok(u.btns(inGit).length === 0 && inGit[0].text.includes('git mv company/BACKLOG.md company/TASK.md'), inGit[0].text);
+    const unsure = u.taskNameRow(F({ file: 'BACKLOG.md', git: null, gitWhy: 'わけ' }));
+    assert.ok(u.btns(unsure).length === 0 && unsure[0].text.includes('わけ'));
+    for (const o of [{ file: 'TASK.md', git: true }, { file: 'TASK.md', both: true }, { file: '' }]) assert.strictEqual(u.taskNameRow(F(o)).length, 0, JSON.stringify(o));
+  });
+  await checkAsync('タスクの一覧が 2 つある事業：決裁箱に数え、BACKLOG.md にだけある行と差を出す。名前を変える所には、前の名前の事業だけを並べる', async () => {
+    const files = { a: { ok: true, value: { id: 'a', name: 'A', file: 'TASK.md', both: true, git: false, task: '共通\n新しい行', old: '共通\n古い行' } }, b: { ok: true, value: { id: 'b', name: 'B', file: 'BACKLOG.md', both: false, git: false } }, d: { ok: false, error: 'だめ' } };
+    const live = [{ id: 'a', name: 'A', taskFile: 'TASK.md', taskBoth: true }, { id: 'b', name: 'B', taskFile: 'BACKLOG.md', taskBoth: false }, { id: 'c', name: 'C', taskFile: 'TASK.md', taskBoth: false }, { id: 'd', name: 'D', taskFile: 'BACKLOG.md', taskBoth: false }];
+    const u = taskUi(files);
+    const ib = await u.taskBothInbox(live);
+    assert.strictEqual(ib.count, 1);
+    const t = ib.kids[0].text;
+    assert.ok(t.includes('BACKLOG.md にだけある行：古い行') && t.includes('+ 新しい行') && t.includes('- 古い行') && /TASK\.md だけ/.test(t), t);
+    assert.deepStrictEqual(u.btns(ib.kids[0]).map((x) => x.textContent), ['フォルダを開く'], '消す・まとめるボタンは無い');
+    assert.strictEqual((await u.taskBothInbox([live[1]])).count, 0);
+    const list = await u.taskRenameList(live);
+    const lt = list.map((x) => x.text).join('｜');
+    assert.ok(lt.includes('前の名前のままの事業 2') && lt.includes('だめ') && u.btns(list).length === 1, lt);
+    assert.strictEqual((await u.taskRenameList([live[0], live[2]])).length, 0);
+    assert.strictEqual((await u.taskListInfo('a'))[0].dataset.taskboth, 'a');
+    assert.strictEqual(inboxUi().coBadge({ pending: 0, plans: 0, proposals: 0, claudemd: 0, asks: 0, unverified: 0, tasks: 1 }).text, '🏛 経営 📥1（一覧 1）');
+  });
+  // 事業ごとの方針（各事業の GOALS.md → 全社の目標の節。hub-rs/ui/goals.js）
+  const goalsUi = (draft, yes = true, answers = {}) => {
+    const vm = require('vm');
+    const log = { sent: [], toast: [], asked: [], alert: [], opened: [] };
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), append(...k) { this.kids.push(...k); }, replaceChildren(...k) { this.kids = k; },
+      get text() { return (this.textContent || '') + this.kids.map((k) => (typeof k === 'string' ? k : k.text || '')).join(''); } });
+    const invoke = async (...a) => { log.sent.push(JSON.parse(JSON.stringify(a))); return answers[a[0]] || (a[0] === 'company:goalsDraft' ? { ok: true, value: draft(a[1]) } : { ok: true, value: { merged: [], restored: [] } }); };
+    const ctx = vm.createContext({ el: mk, coH: (t) => mk('div', { textContent: t }), coSection: (t, open, ...k) => mk('details', { textContent: t, open }, ...k), fmtAt: () => '12/31 10:00', coScope: 'hq',
+      goneBox: (g, t) => mk('div', { textContent: `${t}：${g.join('／')}` }), toast: (t) => log.toast.push(t), confirm: (t) => { log.asked.push(t); return yes; }, alert: (t) => log.alert.push(t),
+      openCompany: (id) => log.opened.push(id), refreshCompanyBadge() {}, coDo: async (ch, args) => { const r = await invoke(ch, ...args); return r.ok ? r.value : null; }, window: { hub: { invoke } } });
+    vm.runInContext(['linediff.js', 'goals.js'].map((x) => fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', x), 'utf8')).join('\n') + '\n;Object.assign(globalThis, { goalsChanged, goalsUnusedList, goalsPolicySec, goalsMergeSec });', ctx);
+    const all = (n, tag) => [n].flat().flatMap((k) => [...(k.tag === tag ? [k] : []), ...all(k.kids || [], tag)]);
+    return { ...ctx, log, all, btn: (n, t) => all(n, 'button').find((b) => b.textContent === t) };
+  };
+  await checkAsync('事業ごとの方針：下書きは、選んだ事業だけで作り、いまの全社の目標との差を見せる。直した文で保存し、やめたら何も送らない', async () => {
+    const items = [{ id: 'a', name: 'A', picked: true, state: 'unverified', keep: '', long: true, sha: 's1' }, { id: 'b', name: 'B', picked: true, state: 'template', keep: 'git に入っている', long: false, sha: 's2' }, { id: 'c', name: 'C', picked: false, error: '読めない理由' }];
+    const draft = (ids) => ({ base: '全社\r\n消える行', baseShow: '全社\n消える行', verified: null, invisible: false, over: false, merged: [], text: '全社\n## 事業ごとの方針\n### a（A）\n<img src=x onerror=1>',
+      items: items.map((x) => ({ ...x, picked: !x.error && (!ids || ids.includes(x.id)) })) });
+    const u = goalsUi(draft);
+    const sec = await u.goalsMergeSec({ id: 'hq' });
+    assert.ok(/未確認/.test(sec.text) && /ひな形のまま/.test(sec.text) && /git に入っている/.test(sec.text) && /読めない理由/.test(sec.text) && /3000 字を超えて/.test(sec.text), sec.text);
+    assert.ok(u.all(sec, 'textarea').length === 0 && u.btn(sec, '保存してまとめる…') === undefined, '下書きを見る前に、保存は出さない');
+    const cb = u.all(sec, 'input');
+    assert.deepStrictEqual(cb.map((x) => [x.checked, x.disabled]), [[true, false], [true, false], [false, true]], '既定は全部。読めない事業は選べない');
+    cb[1].checked = false;
+    await u.btn(sec, '下書きを作る').onclick();
+    assert.deepStrictEqual(u.log.sent, [['company:goalsDraft', null], ['company:goalsDraft', ['a']]]);
+    assert.ok(/いまの全社の目標から消える行：消える行/.test(sec.text) && sec.text.includes('+ <img src=x onerror=1>') && /画面で確かめた版ではありません/.test(sec.text), sec.text);
+    const ta = u.all(sec, 'textarea')[0];
+    ta.value = '全社\n消える行\n### a\n直した'; ta.oninput(); ta.onchange();
+    assert.ok(sec.text.includes('+ 直した') && /消える行：(?!消える行)/.test(sec.text), sec.text);
+    // 描き直しても、書きかけは残る
+    const again = await u.goalsMergeSec({ id: 'hq' });
+    assert.ok(again.open && u.all(again, 'textarea')[0].value === ta.value && u.log.sent.length === 2);
+    await u.btn(again, '保存してまとめる…').onclick();
+    assert.deepStrictEqual(u.log.sent[2], ['company:goalsMerge', ta.value, '全社\r\n消える行', [{ id: 'a', sha: 's1' }]]);
+    assert.ok(/1 事業/.test(u.log.asked[0]) && u.log.opened.length === 1);
+    // 確認で「いいえ」・断られたとき：書きかけは残る
+    for (const [yes, ans, n] of [[false, {}, 2], [true, { 'company:goalsMerge': { ok: false, error: '変わりました' } }, 3]]) {
+      const v = goalsUi(draft, yes, ans), s = await v.goalsMergeSec({ id: 'hq' });
+      await v.btn(s, '下書きを作る').onclick();
+      await v.btn(s, '保存してまとめる…').onclick();
+      assert.ok(v.log.sent.length === n && v.log.opened.length === 0 && (await v.goalsMergeSec({ id: 'hq' })).open, JSON.stringify(v.log));
+    }
+  });
+  await checkAsync('事業ごとの方針：まとめた事業は節を読むだけで見せ、使っていない GOALS.md を知らせる。戻すは、事業ごと・全部', async () => {
+    const u = goalsUi(() => ({ merged: [{ id: 'a', name: 'A', at: 1, file: 'GOALS.md.merged-20261231', unused: false }, { id: 'b', name: 'B', at: 1, file: '', unused: true }], items: [] }));
+    const p = u.goalsPolicySec({ id: 'a', name: 'A', goals: '守りだけ', goalsNote: '', goalsUnused: true, hqInfo: { business: 'hq' } });
+    assert.ok(p.text.includes('守りだけ') && /使っていません/.test(p.text) && u.all(p, 'textarea').length === 0 && u.btn(p, '目標を保存') === undefined);
+    assert.ok(/未確認/.test(u.goalsPolicySec({ id: 'a', name: 'A', goals: '', goalsNote: '全社の目標は未確認' }).text));
+    const sec = await u.goalsMergeSec({ id: 'hq' });
+    assert.ok(/まとめた事業（2）/.test(sec.text) && sec.text.includes('company/GOALS.md.merged-20261231') && /使っていない GOALS\.md がある/.test(sec.text) && !u.btn(sec, '下書きを作る'), sec.text);
+    await u.btn(sec, '全部を戻す…').onclick();
+    await u.btn(sec, '戻す…').onclick();
+    assert.deepStrictEqual(u.log.sent.slice(1), [['company:goalsRestore', null], ['company:goalsRestore', ['a']]]);
+    const no = goalsUi(() => ({ merged: [], items: [] }), false);
+    await no.btn(no.goalsPolicySec({ id: 'a', name: 'A', goals: '' }), '事業の GOALS に戻す…').onclick();
+    assert.strictEqual(no.log.sent.length, 0);
+    const bad = goalsUi(() => ({}), true, { 'company:goalsRestore': { ok: true, value: { restored: [{ id: 'a', ok: false, error: 'GOALS.md が、もうあります' }] } } });
+    await bad.btn(bad.goalsPolicySec({ id: 'a', name: 'A', goals: '' }), '事業の GOALS に戻す…').onclick();
+    assert.ok(/もうあります/.test(bad.log.alert[0]) && /0 件/.test(bad.log.toast[0]), JSON.stringify(bad.log));
+    // まとめた事業は「目標が画面の外で変わった」に数えない（全社の事業の分だけ）
+    assert.deepStrictEqual([{ goalsVerified: false }, { goalsVerified: false, goalsSource: 'hq-section' }, { goalsVerified: true }].map(u.goalsChanged), [true, false, false]);
+    assert.ok(u.goalsUnusedList([{ id: 'a', name: 'A' }]).length === 0 && u.goalsUnusedList([{ id: 'b', name: 'B', goalsUnused: true }]).length === 2);
+  });
   await checkAsync('組織のルールのファイル：起こすのが止まったら、人に聞き、よければ同じ操作をもう一度送る。やめたら、送らない', async () => {
     const sent = [], asked = [];
     let answers = [], replies = [];
@@ -1641,6 +1757,18 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual(side({ id: 'a' })[0].textContent, '📋2⚠1');
     assert.deepStrictEqual(side({ id: 'b' }), []);
   });
+  // ルール 2 の決裁箱と台帳の見出し：「先に台帳を見る」は、作っている途中で止まった根（sending）だけ。作る前に止まった根（wait）は、指示が作られていない
+  check('ルール 2：止まった根の見出しは、作っている途中（先に台帳を見る）と作る前（指示は作られていない）と作れなかったを分ける', () => {
+    const ui = inboxUi();
+    assert.deepStrictEqual(['sending', 'wait', '', undefined].map((k) => ui.newsHead({ newsStopped: k })), ['途中で止まった（先に台帳を見る）', '作る前に止まった（指示は作られていない）', '作れなかった理由', '作れなかった理由']);
+    assert.deepStrictEqual(['sending', 'wait', ''].map((k) => ui.newsHead({ newsStopped: k }, true)), ['ルール 2：途中で止まった', 'ルール 2：作る前に止まった', 'ルール 2 の指示を作れなかった']);
+    assert.ok(!ui.newsHead({ newsStopped: 'wait' }).includes('台帳を見る'), '作る前に止まった根に、台帳を見るよう言わない');
+    // 決裁箱と台帳の画面は、この見出しを使う（Hub の newsStopped を、真偽で読まない）
+    const rd = (f) => fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', f), 'utf8');
+    assert.ok(rd('inbox.js').includes('${newsHead(o)}：${o.newsError}'));
+    assert.strictEqual(rd('renderer.js').split('${newsHead(o, true)}：${o.newsError}').length - 1, 2);
+    assert.ok(!/newsStopped \?/.test(rd('renderer.js') + rd('inbox.js')));
+  });
   check('決裁箱：棚の見出しは、決めるものの数と ⚠ の数を分けて出す。済んだの棚だけ、たたむ', () => {
     const ui = inboxUi();
     const r = (shelf, unv, o = {}) => ({ b: { id: 'a', name: 'A' }, x: { shelf, ...o }, unv });
@@ -1655,6 +1783,88 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const why = (...x) => ui.apShelves(x.map((o) => r('decide', true, o)), 0, true)[0].text;
     const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
     assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
+  });
+  // 前回、Hub が正しく終わらなかったとき（hub-rs/ui/crash.js。#225）：画面の部品だけの、小さな模型で描く
+  await checkAsync('落ちたあと：再開を聞く画面は、押すまで何も起こさず、課長・課員は既定で選ばない', async () => {
+    const vm = require('vm');
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, kids: kids.flat().filter((k) => k !== '') });
+    const calls = []; let shown = null; let closed = 0; const toasts = [];
+    const ctx = vm.createContext({ el: mk, modal: (c) => { shown = c; }, closeModal: () => { closed++; }, toast: (m) => toasts.push(m) });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'crash.js'), 'utf8') + '\n;Object.assign(globalThis, { openCrash, crashPicks, crashWhen, crashHead });', ctx);
+    const rows = [{ id: 'a', name: '社長', org: 'president', businessId: 'hq' }, { id: 'b', name: 'ふつう', org: '', businessId: 'x' }, { id: 'c', name: '一課長', org: 'chief', businessId: 'x' }, { id: 'd', name: '課員', org: 'member', businessId: 'x' }];
+    const info = { at: Date.UTC(2026, 11, 19, 4, 38), startedAt: 1, beatSec: 30, rows };
+    const call = async (ch, ...a) => { calls.push([ch, ...a]); return ch === 'session:crashResume' ? { results: a[0].map((id) => ({ id, ok: true })), info: null } : null; };
+    ctx.openCrash(info, (id) => ({ x: '事業X' })[id] || '', call);
+    const all = (n, out = []) => { if (n && typeof n === 'object') { out.push(n); (n.kids || []).forEach((k) => all(k, out)); } return out; };
+    const nodes = shown.flatMap((n) => all(n));
+    const text = nodes.map((n) => n.textContent || '').join('|');
+    assert.ok(text.includes('前回、Hub が正しく終わりませんでした') && text.includes('セッション 4 件') && text.includes('課長・課員も再開する（2 件'), text);
+    assert.ok(text.includes('〜') && text.includes('ごろ'), '止まった時刻は、幅で出す');
+    const boxes = nodes.filter((n) => n.tag === 'input');
+    const [withOrg, ...rowBoxes] = boxes;
+    assert.deepStrictEqual(rowBoxes.map((b) => b.checked), [true, true, false, false], '課長・課員は、既定で選ばない');
+    assert.strictEqual(withOrg.checked, false);
+    const go = nodes.find((n) => n.tag === 'button' && /再開$/.test(n.textContent));
+    assert.strictEqual(go.textContent, '▶ 選んだ 2 件を再開');
+    assert.deepStrictEqual(calls, [], '画面を出すだけでは、何も起こさない');
+    withOrg.checked = true; withOrg.onchange();
+    assert.deepStrictEqual(rowBoxes.map((b) => b.checked), [true, true, true, true]);
+    assert.strictEqual(go.textContent, '▶ 選んだ 4 件を再開');
+    rowBoxes[0].checked = false; rowBoxes[0].onchange();
+    return go.onclick().then(() => {
+      assert.deepStrictEqual(calls, [['session:crashResume', ['b', 'c', 'd']]], '選んだものだけ');
+      assert.ok(closed === 1 && /3 件を再開しました/.test(toasts[0]), toasts.join());
+      // あとで：聞くのをやめるだけ
+      calls.length = 0; ctx.openCrash(info, () => '', call);
+      const later = shown.flatMap((n) => all(n)).find((n) => n.tag === 'button' && /あとで/.test(n.textContent));
+      return later.onclick().then(() => assert.deepStrictEqual(calls, [['session:crashDismiss']]));
+    }).then(() => {
+      assert.deepStrictEqual(Array.from(ctx.crashPicks(rows, false)), ['a', 'b']);
+      // 停止中の事業のもの：停止中と出し、既定でも「課長・課員も再開する」でも選ばない。行ごとに選べば、再開する
+      const held = [rows[0], { ...rows[1], stopped: true }, { ...rows[2], stopped: true }, rows[3]];
+      assert.deepStrictEqual([false, true].map((w) => Array.from(ctx.crashPicks(held, w))), [['a'], ['a', 'd']]);
+      calls.length = 0; ctx.openCrash({ ...info, rows: held }, (id) => ({ x: '事業X' })[id] || '', call);
+      const ns = shown.flatMap((n) => all(n));
+      const labels = ns.filter((n) => n.className === 'crash-row').map((n) => all(n).map((k) => k.textContent || '').join(''));
+      assert.deepStrictEqual(Array.from(labels, (t) => t.includes('⏸ 停止中')), [false, true, true, false]);
+      assert.ok(ns.some((n) => /停止中の事業のセッションが 2 件/.test(n.textContent || '')) && ns.some((n) => /課長・課員も再開する（1 件/.test(n.textContent || '')));
+      const [org2, ...bs] = ns.filter((n) => n.tag === 'input');
+      assert.deepStrictEqual(Array.from(bs, (b) => b.checked), [true, false, false, false]);
+      org2.checked = true; org2.onchange();
+      assert.deepStrictEqual(Array.from(bs, (b) => b.checked), [true, false, false, true], '停止中の課長は、まとめては選ばない');
+      bs[1].checked = true; bs[1].onchange();
+      const go2 = ns.find((n) => n.tag === 'button' && /再開$/.test(n.textContent));
+      assert.strictEqual(go2.textContent, '▶ 選んだ 3 件を再開');
+      return go2.onclick().then(() => assert.deepStrictEqual(calls, [['session:crashResume', ['a', 'b', 'd']]]));
+    }).then(() => {
+      assert.strictEqual(ctx.crashWhen({ at: 0 }), '時刻は分かりません');
+      // 起動のときに聞くのは、前回が正しく終わらなかったときだけ。MCP の道具は無い
+      const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8');
+      assert.ok(src.includes("api('session:crashInfo').then((c) => { if (c) openCrash(c,"), '答えが null なら出さない');
+      assert.ok(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'index.html'), 'utf8').includes('<script src="crash.js"></script>'));
+      const tools = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'mcp-tools.json'), 'utf8'));
+      const names = JSON.stringify(tools);
+      assert.ok(!/crash/i.test(names), 'MCP に、落ちたあとの再開の道具を足さない');
+    });
+  });
+  // 全社のルールの書きかけ：RULES.md がまだ無いとき（base は ""）に、書きかけを残して描き直しても「変わりました」と誤って出さない
+  check('全社のルール：RULES.md が無いときの書きかけで、「書きかけのあとに RULES.md が変わりました」と誤って出さない', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+    const code = /\nconst coRulesDraft = \{\};[^\n]*\nfunction coRulesBox\(c, after\) \{[\s\S]*?\n\}\n/.exec(src)[0];
+    const el = (tag, p = {}, ...kids) => ({ tag, ...p, kids });
+    const mk = () => new Function('el', 'toast', 'window', 'confirm', 'lineDiff', 'goneBox', 'goneLines', `${code}; return { box: coRulesBox, draft: coRulesDraft };`)(el, () => {}, {}, () => false, () => null, () => '', () => []);
+    const texts = (out) => out.filter((k) => k && k.textContent).map((k) => k.textContent).join('|');
+    const type = (out, v) => { const ta = out.find((k) => k && k.tag === 'textarea'); ta.value = v; ta.oninput(); };
+    const changed = '書きかけのあとに、RULES.md が変わりました';
+    for (const [first, then, warn] of [[null, null, false], ['', '', false], ['A', 'A', false], [null, 'B', true], ['A', 'B', true], ['A', null, true]]) {
+      const { box, draft } = mk();
+      const c = { rulesFile: first, rules: '', rulesMax: 20000 };
+      type(box(c, () => {}), '書いた字');
+      assert.strictEqual(draft.d.base, first ?? '', '無いファイルの base は ""');
+      const t = texts(box({ ...c, rulesFile: then }, () => {}));
+      assert.strictEqual(t.includes(changed), warn, `${first} → ${then}：${t}`);
+      assert.strictEqual(t.includes('（保存していない書きかけがあります）'), !warn, t);
+    }
   });
   // 共通の合言葉を作り直す（#227）：人の画面だけ。MCP の道具には無い。値を画面に出さない
   check('合言葉の作り直し：人の画面の確かめの窓だけが呼び、MCP の道具には無く、画面に値を渡さない', () => {

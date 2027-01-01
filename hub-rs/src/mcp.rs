@@ -1017,6 +1017,12 @@ mod tests {
         for bad in [
             "company_set_goals",
             "company_acknowledge_goals",
+            // 全社の必ず守るルール（RULES.md）の保存・確かめも、人の画面だけ（crules.rs）
+            "company_set_rules",
+            "company_ack_rules",
+            "company:setRules",
+            "company:ackRules",
+            "rules_record",
             "company_decide",
             "company_acknowledge",
             "company_mark_looked",
@@ -1032,6 +1038,17 @@ mod tests {
             "chatapprove",
             "write_ordered",
             "company_add_task",
+            // タスクの一覧の名前（BACKLOG.md → TASK.md）を変える・戻す・ようすを見る も、人の画面だけ
+            "company_task_rename",
+            "company_task_restore",
+            "company_task_files",
+            "company_task_move",
+            "company:task",
+            // 事業の目標を全社の目標にまとめる・戻す・下書きを見る も、人の画面だけ
+            "company_goals_merge",
+            "company_goals_restore",
+            "company_goals_draft",
+            "company:goals",
             "company_set_stop",
             "company_set_global_stop",
             "company_install",
@@ -1048,6 +1065,11 @@ mod tests {
             "set_session_unit",
             "agent_limits",
             "company:setLimits",
+            // ルール 2 の印の付け外し・ニュースの事業も、人の入口だけ
+            "order_news_human",
+            "org_set_news",
+            "org:orderNews",
+            "org:setNews",
             // V10 の全社の組織：役を付ける・外す・初めての起動は、人の画面（IPC の org:*）だけ
             "org_set_head",
             "org_set_chief",
