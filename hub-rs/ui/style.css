@@ -60,6 +60,10 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .card input, .card select, .card textarea { width:100%; } .card textarea { height:96px; } .card .btns { display:flex; justify-content:flex-end; gap:8px; margin-top:14px; }
 .card code { display:block; padding:8px; background:#1a1a1a; border:1px solid #333; border-radius:4px; word-break:break-all; user-select:all; margin:6px 0; }
 .card p { color:var(--dim); line-height:1.7; margin:6px 0; }
+/* 前回、Hub が正しく終わらなかったとき（#225）：止まったセッションの一覧 */
+.card .crash-list { max-height:40vh; overflow:auto; border:1px solid #333; border-radius:4px; padding:4px 8px; margin:8px 0; }
+.card .crash-row, .card .crash-org { display:flex; align-items:center; gap:4px; margin:4px 0; color:#d4d4d4; font-size:13px; }
+.card .crash-row input, .card .crash-org input { width:auto; }
 #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:#3a2420; border:1px solid var(--warn); padding:8px 16px; border-radius:6px; z-index:60; max-width:70vw; }
 
 .fold{cursor:pointer;color:#8a8a8a;font-size:12px;padding:3px 2px;user-select:none}.fold:hover{color:#d4d4d4}

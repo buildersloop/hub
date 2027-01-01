@@ -155,6 +155,29 @@ public static class W {
   const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
   return String(r.stdout || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 }
+// Windows の終了・再起動・サインアウトのときと同じ知らせ（WM_ENDSESSION〔0x0016〕・終わる＝1）を、この試験で起動した Hub に送る。
+// 送り先は、Hub の隠れた上の段の窓（tao の「Tao Thread Event Target」）。送った窓の数を返す
+function endSession(pid) {
+  const ps = `Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class WE {
+  delegate bool P(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static int Send(uint pid) {
+    int n = 0;
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+      if (p == pid && c.ToString() == "Tao Thread Event Target") { if (PostMessageW(h, 0x0016, new IntPtr(1), IntPtr.Zero)) n++; } return true; }, IntPtr.Zero);
+    return n;
+  }
+}
+'@
+[WE]::Send(${Number(pid)})`;
+  const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
+  return parseInt(String(r.stdout || '').trim(), 10) || 0;
+}
 
 (async () => {
   // いちばん初め：決まったポートが使われていないか確かめる（使われていれば、アプリを起動せずに終わる）
@@ -717,6 +740,32 @@ public static class W {
         check('ルール 3：日報を書いたあとは、通過できる', !r.isError && /工程|社長の確認/.test(txt(r)), txt(r));
         r = await tcall(pc, 'order_update', { ref: n, act: 'cancel' });
         check('指示書：出した社長は、指示を取り消せる（後片付け）', !r.isError, txt(r));
+        // ルール 2：社長は根に印（news）を付けられる。印の付け外しとニュースの事業は、人の画面の口だけ（MCP の道具は無い）
+        if (tools.includes('order_list') && (await inv('org:settings')).value.newsBusiness !== undefined) {
+          r = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e のルール 2', order: { act: 'instruct', business: 'orgapp', title: 'e2e の新しい版', news: 'blog' } });
+          check('ルール 2：印は release・business だけ', r.isError === true && /release/.test(txt(r)), txt(r));
+          r = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e のルール 2', order: { act: 'instruct', business: 'orgapp', title: 'e2e の新しい版', news: 'release' } });
+          const nn = Number((/台帳 #(\d+)/.exec(txt(r)) || [])[1] || 0);
+          const on = async () => ((await inv('org:orders', { ref: nn })).value.orders || []).find((o) => o.id === nn) || {};
+          check('ルール 2：社長の根の指示に、印が付く', !r.isError && nn > 0 && (await on()).news === 'release', txt(r));
+          check('ルール 2：MCP に、印やニュースの事業を変える道具は無い', !tools.some((x) => /news/i.test(x)));
+          const bad = await inv('org:setNews', 'e2e-no-such');
+          const good = await inv('org:setNews', 'orgapp');
+          const ls = JSON.parse(txt(await tcall(pc, 'order_list', {})));
+          check('ルール 2：ニュースの事業は人の画面で決め（無い事業は断る）、MCP の order_list で読める', bad.ok === false && good.ok === true && ls.settings.newsBusiness === 'orgapp', JSON.stringify(ls.settings || {}).slice(0, 200));
+          // 決裁箱の行は、Hub の側で絞る（作れなかった・途中で止まった根だけ。印の数と同じ判定。開いている根は入らない）
+          const stuck = await inv('org:orders', { newsStuck: true, limit: 300 });
+          const bdg = await inv('company:badge');
+          const rows = (stuck.value && stuck.value.orders) || [];
+          check('ルール 2：決裁箱の行（newsStuck）は、印の数と同じで、開いている根を入れない',
+            stuck.ok === true && bdg.ok === true && rows.length === bdg.value.news && !rows.some((o) => o.id === nn) && rows.every((o) => o.kind === 'root' && o.news && o.newsError && !o.newsOrder && !o.newsMaking),
+            JSON.stringify({ n: rows.length, badge: bdg.value && bdg.value.news }));
+          const off = await inv('org:orderNews', nn, '');
+          check('ルール 2：持ち主は、画面で印を外せる', off.ok === true && (await on()).news === '', JSON.stringify(off).slice(0, 200));
+          await inv('org:setNews', '');
+          r = await tcall(pc, 'order_update', { ref: nn, act: 'cancel' });
+          check('ルール 2：後片付け（社長が取り消す）', !r.isError, txt(r));
+        } else console.log('SKIP ルール 2（道具が無い版）');
         await pc.close(); await hc.close();
       }
       for (const id of [ORG.pres, ORG.head]) await inv('session:stop', id);
@@ -933,6 +982,97 @@ public static class W {
   }
 
   proc.kill();
+
+  // ---- 前回、Hub が正しく終わらなかったとき（#225。Rust 版）：いまの強制終了（proc.kill）が「落ちた形」。
+  // 生きている印が残り、動いていたセッションに印がある → 次の起動で、押すまで何も起こさず、画面で聞く → ふつうに閉じれば、次は聞かない
+  if (rustNow) {
+    const mark = path.join(ud, 'hub-running.json');
+    const hubJson = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8'));
+    // MCP には、いまの合言葉でつなぐ（前の確かめで、人の画面から作り直していることがあるため）
+    await sleep(2000);
+    const keys = fs.existsSync(mark) ? Object.keys(JSON.parse(fs.readFileSync(mark, 'utf8'))).sort().join(',') : '';
+    const was = hubJson().sessions.filter((x) => x.runningSince && !x.archived).map((x) => x.id);
+    check('落ちた形：生きている印（時刻と件数だけ）が残り、動いていたセッションに印がある', keys === 'aliveAt,running,startedAt' && was.length > 0, `印：${keys}／動いていた：${was.length}`);
+    const launch = async () => {
+      const p = spawn(electron, [], { env: { ...process.env, PATH: fakeBin + path.delimiter + process.env.PATH, BL_HUB_TEST: '1', BL_HUB_USERDATA: ud, BL_HUB_PORT: String(PORT), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let l = '';
+      p.stdout.on('data', (d) => l += d);
+      p.stderr.on('data', (d) => l += d);
+      for (let i = 0; i < 60 && !/\[hub\] ready/.test(l); i++) await sleep(500);
+      return { p, ready: /\[hub\] ready/.test(l) };
+    };
+    const modalText = async () => {
+      const ui = ship ? null : await screen();
+      if (!ui) return null;
+      let t = '';
+      for (let i = 0; i < 20; i++) { t = await ui.ev("(() => { const m = document.querySelector('#modal'); return m && !m.classList.contains('hidden') ? m.textContent : ''; })()"); if (t) break; await sleep(300); }
+      ui.close();
+      return t;
+    };
+    let h = await launch();
+    check('落ちたあとの起動：アプリが起動する', h.ready);
+    await sleep(3000);
+    const c2 = new Client({ name: 'e2e-crash', version: '1.0.0' });
+    await c2.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
+    const list = JSON.parse(txt(await c2.callTool({ name: 'session_list', arguments: {} })));
+    await c2.close();
+    check('落ちたあとの起動：押さなければ、どのセッションも起こさない', list.every((x) => x.status !== 'running'), list.filter((x) => x.status === 'running').map((x) => x.name).join(','));
+    const after = hubJson().sessions.filter((x) => was.includes(x.id));
+    check('落ちたあとの起動：動いていたセッションの終わりの記録が「Hub が正しく終わらなかった」になり、印は消える', after.length === was.length && after.every((x) => x.lastExit && x.lastExit.reason === 'hub-crash' && !x.runningSince), JSON.stringify(after.map((x) => x.lastExit && x.lastExit.reason)));
+    const shown = await modalText();
+    let resumed = [];
+    if (shown !== null) check('落ちたあとの起動：画面で、止まったセッションの再開を聞く', shown.includes('前回、Hub が正しく終わりませんでした') && shown.includes(`セッション ${was.length} 件`), shown.slice(0, 200));
+    // 押すと、選んだもの（既定は課長・課員でないもの）だけを、実際に再開する（試験用の版の画面で押す）
+    if (shown) {
+      const ui = await screen();
+      const picked = ui ? await ui.ev("(() => { const n = [...document.querySelectorAll('#modal .crash-row input')].filter((b) => b.checked).length; const go = [...document.querySelectorAll('#modal button')].find((b) => /選んだ \\d+ 件を再開/.test(b.textContent)); if (!go || !n) return 0; go.click(); return n; })()") : 0;
+      if (ui) ui.close();
+      let running = [];
+      const c3 = new Client({ name: 'e2e-crash-resume', version: '1.0.0' });
+      await c3.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
+      for (let i = 0; i < 40; i++) { running = JSON.parse(txt(await c3.callTool({ name: 'session_list', arguments: {} }))).filter((x) => x.status === 'running').map((x) => x.id); if (running.length >= picked && picked) break; await sleep(500); }
+      await c3.close();
+      resumed = running;
+      check('落ちたあとの起動：押すと、選んだものだけを再開する', picked > 0 && running.length === picked && running.every((id) => was.includes(id)), `選んだ：${picked}／動いている：${running.length}`);
+    }
+    // ふつうに閉じる（窓を閉じる知らせ。強制終了ではない）
+    require('child_process').spawnSync('taskkill', ['/PID', String(h.p.pid)]);
+    let gone = false;
+    for (let i = 0; i < 40 && !gone; i++) { await sleep(500); gone = h.p.exitCode !== null; }
+    check('ふつうに閉じると、生きている印を消す', gone && !fs.existsSync(mark), `終わった：${gone}／印：${fs.existsSync(mark)}`);
+    if (resumed.length) {
+      const ends = hubJson().sessions.filter((x) => resumed.includes(x.id)).map((x) => (x.lastExit || {}).reason);
+      check('ふつうに閉じると、再開したセッションの終わりの記録は「アプリを閉じた」', ends.length === resumed.length && ends.every((r) => r === 'app-quit'), JSON.stringify(ends));
+    }
+    if (!gone) h.p.kill();
+    await sleep(2000);
+    h = await launch();
+    const shown2 = await modalText();
+    check('ふつうに閉じたあとの起動：再開を聞かない', h.ready && (shown2 === null || shown2 === ''), String(shown2).slice(0, 200));
+    // Windows の終了・再起動・サインアウト（WM_ENDSESSION）で閉じたときも、ふつうの終わり：印を消し、動いていたセッションは「アプリを閉じた」
+    {
+      const c4 = new Client({ name: 'e2e-endsession', version: '1.0.0' });
+      await c4.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
+      const biz = hubJson().businesses.find((b) => !b.archived).id;
+      const sx = JSON.parse(txt(await c4.callTool({ name: 'session_create', arguments: { business: biz, name: 'Windows の終了の試し' } })));
+      let up = false;
+      for (let i = 0; i < 40 && !up; i++) { await sleep(500); up = JSON.parse(txt(await c4.callTool({ name: 'session_list', arguments: {} }))).some((x) => x.id === sx.id && x.status === 'running'); }
+      await c4.close();
+      await sleep(1500);   // 生きている印に、動いているセッションの印が付くまで
+      const sent = endSession(h.p.pid);
+      let gone2 = false;
+      for (let i = 0; i < 40 && !gone2; i++) { await sleep(500); gone2 = h.p.exitCode !== null; }
+      const sj = hubJson().sessions.find((x) => x.id === sx.id) || {};
+      check('Windows の終了の知らせで閉じると、生きている印を消し、動いていたセッションは「アプリを閉じた」になる', up && sent > 0 && gone2 && h.p.exitCode === 0 && !fs.existsSync(mark) && (sj.lastExit || {}).reason === 'app-quit' && !sj.runningSince,
+        `起動：${up}／送った窓：${sent}／終わった：${gone2}（${h.p.exitCode}）／印：${fs.existsSync(mark)}／終わりの記録：${JSON.stringify(sj.lastExit || null)}`);
+      if (!gone2) h.p.kill();
+      await sleep(2000);
+      h = await launch();
+      const shown3 = await modalText();
+      check('Windows の終了のあとの起動：再開を聞かない', h.ready && (shown3 === null || shown3 === ''), String(shown3).slice(0, 200));
+    }
+    h.p.kill();
+  }
   page.close();
   console.log(`\n${pass} passed, ${fail} failed   出力：${OUT}`);
   if (fail) console.log('--- アプリのログ（末尾） ---\n' + log.slice(-1500));

@@ -430,6 +430,7 @@ function renderPanes() {
       : le.reason === 'app-quit' ? '停止中（アプリを閉じたため止まりました。続きから再開できます）'
         : le.reason === 'stopped' ? '停止中（停止しました。続きから再開できます）'
           : le.reason === 'slept' ? '休止中（動きが無かったので、休ませました。仲間から連絡が来ると起きます。続きから再開もできます）'
+          : le.reason === 'hub-crash' ? '停止中（Hub が正しく終わらなかったため止まりました。続きから再開できます）'
           : `停止中（セッションが終了しました。終了コード ${le.code}）`;
     if (grid.children[vis.indexOf(id)] !== t.pane) grid.insertBefore(t.pane, grid.children[vis.indexOf(id)] || null);   // 順序が違うときだけ動かす
     if (created && focusId === id && $('#modal').classList.contains('hidden')
@@ -1167,6 +1168,53 @@ function typedMarks(body) {
   };
 }
 const coH = (t) => el('h4', { className: 'coh', textContent: t });
+// 全社の必ず守るルール（RULES.md。全社の事業の画面と、決裁箱で使う。crules.rs）：あなたが確かめた版（控え）だけを、全セッションに配る。
+// 保存・確かめは、人の画面の IPC だけ（company:setRules・company:ackRules。MCP からはできない）。RULES.md の字は AI も書けるので、textContent だけで入れる
+const coRulesDraft = {};   // 書きかけ（d：{ text, base }）。画面を描き直しても残す
+function coRulesBox(c, after) {
+  const file = c.rulesFile == null ? null : String(c.rulesFile), copy = String(c.rules || '');
+  const dr = coRulesDraft.d;
+  const ta = el('textarea', { className: 'cogoals', value: dr ? dr.text : (file ?? copy), spellcheck: false });
+  // 保存の base：画面に出したファイルの中身（無いファイルは ""。null は渡さない。開いたあとに書かれたものを上書きしないため）
+  ta.oninput = () => { coRulesDraft.d = { text: ta.value, base: coRulesDraft.d ? coRulesDraft.d.base : (file ?? '') }; };
+  const run = async (ask, ch, args, msg) => {
+    if (!confirm(ask)) return;
+    const r = await window.hub.invoke(ch, ...args);
+    if (!r.ok) return toast(r.error);
+    delete coRulesDraft.d; toast(msg); after();
+  };
+  const at = c.rulesAt ? new Date(c.rulesAt).toLocaleString() : '';
+  const state = c.rulesBroken ? el('div', { className: 'costop', textContent: '⚠ Hub に控えた字が壊れています（字と指紋が合わない など）。いまは、どのセッションにも配っていません。中身を見て「保存して確かめる」か「いまのファイルを確かめる」で、確かめ直してください。' })
+    : c.rulesVerified === true ? el('div', { className: 'codim', textContent: `あなたが ${at} に確かめた版を、全セッションに配っています（自己紹介・最初の指示・組織のルールのファイルの、組織のルールのすぐあと。次に起動・再開したときから）。` })
+    : c.rulesVerified === false ? el('div', { className: 'costop', textContent: `⚠ RULES.md が、${at} に確かめたあとに変わりました。配っているのは、確かめた版のままです。下の差を見て、いまのファイルを確かめ直すか、確かめた字でファイルを書き戻してください。` })
+      : el('div', { className: 'costop', textContent: 'まだ確かめていません（いまは、どのセッションにも配っていません）。中身を見て「保存して確かめる」か「いまのファイルを確かめる」を押すと、その字を全セッションに配ります。' });
+  let diff = [];
+  if (c.rulesVerified === false && copy && file != null) {
+    const lines = lineDiff(copy, file);
+    diff = [goneBox(goneLines(copy, file), '確かめた版から消えた行'),
+      lines ? el('pre', { className: 'ibdiffpre' }, ...lines.map((l) => el('div', { className: l.t === '+' ? 'dadd' : l.t === '-' ? 'ddel' : 'dsame', textContent: `${l.t} ${l.s}` })))
+        : el('pre', { className: 'ibdiffpre ibfull' }, ...file.split('\n').map((x) => el('div', { className: 'dsame', textContent: x }))),
+      el('div', { className: 'codim', textContent: lines ? '緑が足された行、赤が消えた行です（確かめた版とくらべて）。' : '差分を出せないほど大きいので、いまのファイルの全文を出しています。' })];
+  } else if (c.rulesVerified === false && copy && file == null) {
+    diff = [el('div', { className: 'costop', textContent: 'RULES.md が、無くなっているか、読めません。「確かめた字でファイルを書き戻す」で、確かめた版を書き直せます。' })];
+  }
+  const cando = file != null && c.rulesVerified !== true && !dr && !c.rulesFileInvisible;
+  return [state,
+    c.rulesFileError ? el('div', { className: 'costop', textContent: `RULES.md を読めません：${c.rulesFileError}` }) : '',
+    c.rulesFileSkip ? el('div', { className: 'costop', textContent: `⚠ ${c.rulesFileSkip}` }) : '',
+    c.rulesFileInvisible ? el('div', { className: 'costop', textContent: '⚠ RULES.md に、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、「いまのファイルを確かめる」は使えません。中身を見て「保存して確かめる」と、見えない文字を除いて保存します。' }) : '',
+    dr && dr.base !== (file ?? '') ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、RULES.md が変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
+      : dr ? el('div', { className: 'codim', textContent: '（保存していない書きかけがあります）' }) : '',
+    ...diff,
+    el('div', { className: 'codim', textContent: `組織のルールと食い違うときは、組織のルールが先です（RULES.md で、組織のルールの例外は作れません）。${c.rulesMax} 文字まで。` }),
+    ta,
+    el('div', { className: 'corow' },
+      el('button', { className: 'on', textContent: '保存して確かめる', onclick: () => run('この字を RULES.md に保存して、あなたが確かめた版として、全セッションに配ります（次に起動・再開したときから）。よいですか？', 'company:setRules', [ta.value, (dr ? dr.base : file) ?? ''], '保存して、確かめました') }),
+      dr ? el('button', { textContent: '書きかけを捨てる', onclick: () => { delete coRulesDraft.d; after(); } }) : '',
+      cando ? el('button', { textContent: 'いまのファイルを確かめる', title: '上に出ているいまの RULES.md を、あなたが確かめた版として記録し、配ります', onclick: () => run('いまの RULES.md（上に出ている字）を、あなたが確かめた版として、全セッションに配ります。よいですか？', 'company:ackRules', [file], '確かめました') }) : '',
+      c.rulesVerified === false && copy && !dr ? el('button', { textContent: '確かめた字でファイルを書き戻す', onclick: () => run('RULES.md を、あなたが前に確かめた字で書き戻します（いまのファイルの変更は消えます）。よいですか？', 'company:setRules', [copy, file ?? ''], '書き戻しました') }) : ''),
+  ];
+}
 const coSection = (title, open, ...kids) => el('details', { className: 'cosec', open: !!open }, el('summary', { textContent: title }), ...kids.filter((k) => k !== ''));
 const hasMark = (t) => String(t || '').includes(INV_MARK);
 const markNote = (what) => el('div', { className: 'costop', textContent: `⚠ ${what}に、見えない文字（幅のない文字・文字の向きの制御）があります（${INV_MARK} の所）。見た目と中身が違うおそれがあります。` });
@@ -1362,7 +1410,7 @@ async function coTabBody(k, ov, O, x) {
   if (k === 'reports') return [await coReports(ov, O, x)];
   if (k === 'biz') return coBizTab(x.live);
   return [...(x.hqLow ? [el('div', { className: 'cobox warn', textContent: `⚠ 全社の事業「${x.hq.name}」の AI の枠が ${x.hqSt.limit} です。社長・秘書・部門長 4 人で ${HQ_MIN_AI} 人が要ります（足りないと、AI から部門長を起こせないことがあります）。下の「AI の枠」で、${HQ_MIN_AI} 以上にするのがおすすめです。` })] : []),
-    await coLaunchSettings(), coLimits(ov)];
+    await coLaunchSettings(ov), coLimits(ov)];
 }
 // 全体・戦略の事業（社長・秘書の起動・全体の目標）
 function coHqBox(ov, hq, live) {
@@ -1611,11 +1659,44 @@ function coUnitMake() {
 const ORDER_STATE_CLS = { reported: 'coattn', review: 'coattn', returned: 'cowarn', done: 'codim', canceled: 'codim' };
 const gateName = (k) => (k === 'review' ? '社長の確認' : (ORG_DEPT_LABEL[k] || k).replace(/部$/, ''));
 const ORDER_STATES = [['open', '開いている'], ['all', 'すべて'], ['requested', '依頼'], ['started', '着手'], ['reported', '報告'], ['returned', '差し戻し'], ['review', '社長の確認'], ['done', '完了'], ['canceled', '取り消し']];
-const HIST_LABEL = { instruct: '依頼', start: '着手', report: '報告', ok: 'OK', return: '差し戻し', pass: '工程の通過', done: '完了', cancel: '取り消し', memo: 'メモ', gates: '工程', undo: '戻した', notDelivered: '渡さなかった' };
+const HIST_LABEL = { instruct: '依頼', start: '着手', report: '報告', ok: 'OK', return: '差し戻し', pass: '工程の通過', done: '完了', cancel: '取り消し', memo: 'メモ', gates: '工程', undo: '戻した', notDelivered: '渡さなかった', news: 'ルール 2 の印', rule2: 'ルール 2' };
 const ledgerF = { state: 'open', business: '', unit: '', member: '' };
 let ledgerRef = 0;   // 開いている木（指示の番号）
-function orderActs(o) {
-  const acts = [];
+// ルール 2（#461 PR 5）の印：根だけ。開いている根は付け外し、閉じた根は、作れなかったときに外す（決裁箱から消える）だけ
+const NEWS_KINDS = [['', '印なし'], ['release', '📰 新しい版'], ['business', '📰 新しい事業']];
+function orderNewsActs(o, compact) {
+  if (o.kind !== 'root') return [];
+  // 一覧の行（折り返さない列）は、短い印だけ（くわしい字は title）。付け外しは、木を開いたとき
+  if (compact) {
+    if (!o.news && !o.newsOrder && !o.newsError) return [];
+    const why = o.newsOrder ? `${o.newsLabel}のニュースの案 #${o.newsOrder} を作った` : o.newsMaking ? 'ルール 2：ニュースの案の指示を作っています' : o.newsError ? `${newsHead(o, true)}：${o.newsError}` : `ルール 2 の印：${o.newsLabel}`;
+    return [el('span', { className: o.newsError && !o.newsOrder ? 'cowarn' : 'codim', title: why, textContent: o.newsError && !o.newsOrder ? '📰⚠' : '📰' })];
+  }
+  const out = [];
+  if (o.newsOrder) out.push(el('span', { className: 'codim', textContent: `📰 ${o.newsLabel}のニュースの案 #${o.newsOrder} を作った` }));
+  if (o.newsMaking) out.push(el('span', { className: 'codim', textContent: '📰 ルール 2：ニュースの案の指示を作っています' }));
+  if (o.newsError) out.push(el('span', { className: 'cowarn', textContent: `📰 ${newsHead(o, true)}：${o.newsError}` }));
+  if (!['done', 'canceled'].includes(o.state)) {
+    const sel = el('select', { style: 'width:auto', title: 'ルール 2：この根を社長が完了にすると、Hub がマーケティング部長へ、ニュースの案の指示を作ります（公開・投稿はしません）' },
+      ...NEWS_KINDS.map(([v, t]) => el('option', { value: v, textContent: t, selected: (o.news || '') === v })));
+    sel.addEventListener('change', async () => {
+      const t = NEWS_KINDS.find((x) => x[0] === sel.value)[1];
+      if (!confirm(`台帳 #${o.id} のルール 2 の印を「${t}」にしますか？\n\n印のある根を社長が完了にすると、Hub が、社長からマーケティング部長へ、ニュースの案の指示を作ります（公開・投稿はしません。外に出すのは、あなたの名指しの承認のあと）。`)) { sel.value = o.news || ''; return; }
+      coFocus = 'ledger';
+      if (!(await coDo('org:orderNews', [o.id, sel.value], 'ルール 2 の印を変えました', 'all'))) coFocus = '';
+    });
+    out.push(el('span', { className: 'codim', textContent: 'ルール 2' }), sel);
+  } else if (o.news && !o.newsOrder) {
+    out.push(el('button', { textContent: '印を外す', title: '作れなかった印を外します（決裁箱から消えます。Hub は作り直しません）', onclick: async () => {
+      if (!confirm(`台帳 #${o.id} のルール 2 の印を外しますか？（決裁箱から消えます。ニュースの案が要るときは、社長に新しい指示を頼んでください）`)) return;
+      coFocus = 'ledger';
+      if (!(await coDo('org:orderNews', [o.id, ''], '印を外しました', 'all'))) coFocus = '';
+    } }));
+  }
+  return out;
+}
+function orderActs(o, compact) {
+  const acts = [...orderNewsActs(o, compact)];
   if (!['done', 'canceled'].includes(o.state)) {
     acts.push(el('button', { textContent: '取り消す', title: '開いている子の指示も、取り消します', onclick: async () => {
       const note = prompt(`台帳 #${o.id} を取り消します（開いている子の指示も取り消します）。メモ（任意。200 字まで）：`, '');
@@ -1713,7 +1794,7 @@ async function coLedger(O) {
       + (!o.returns ? '' : o.state === 'returned' ? `（${o.returns} 回目）` : `（差し戻し ${o.returns} 回）`) }),
     el('td', { textContent: o.kind === 'root' ? `${(o.gates || []).map(gateName).join(' → ')} → 社長の確認` : '' }),
     el('td', { className: o.stalled ? 'cowarn' : '', textContent: o.stalled ? `⚠ ${o.stalled.label}（${fmtAt(o.stalled.since)} から）` : '' }),
-    el('td', { style: 'white-space:nowrap' }, ...orderActs(o))));
+    el('td', { style: 'white-space:nowrap' }, ...orderActs(o, true))));
   const th = (t) => el('th', { textContent: t, style: 'white-space:nowrap' });
   const tree = tr ? (tr.ok ? ledgerTree(tr.value.orders || [], ledgerRef) : el('div', { className: 'cobox warn', textContent: tr.error })) : '';
   const sec = coSection(`台帳：${orders.length} 件${stallN ? `・⚠ 止まっている ${stallN}` : ''}`, true,
@@ -1727,8 +1808,8 @@ async function coLedger(O) {
   return sec;
 }
 // AI が選べる起動の設定（モデル・effort・課員の上限）と、止まりの時間・工程の決まり（V10 の ②。「設定」のタブ）
-// 変えるのは、人の画面だけ（IPC：org:setAgentLaunch・org:setStall）。MCP は読むだけ。
-async function coLaunchSettings() {
+// 変えるのは、人の画面だけ（IPC：org:setAgentLaunch・org:setStall・org:setNews）。MCP は読むだけ。
+async function coLaunchSettings(ov) {
   const sr = await window.hub.invoke('org:settings');
   if (!sr.ok) return el('div', { className: 'cobox warn', textContent: sr.error });
   const S2 = sr.value;
@@ -1772,6 +1853,15 @@ async function coLaunchSettings() {
     const v = await coDo('org:setStall', [o], '保存しました', 'all');
     if (!v) coFocus = '';
   } });
+  // ルール 2（#461 PR 5）：ニュースの案を作る事業（空なら、Hub は指示を作らず、社長への返事と決裁箱に出す）
+  const bizs = (ov && ov.businesses) || [];
+  const newsSel = el('select', { style: 'width:auto;max-width:100%' }, el('option', { value: '', textContent: '（決めない：ルール 2 の指示を作らない）' }),
+    ...bizs.map((b) => el('option', { value: b.id, textContent: b.name, selected: S2.newsBusiness === b.id })));
+  const saveNews = el('button', { className: 'on', textContent: 'ニュースの事業を保存', onclick: async () => {
+    coFocus = 'settings';
+    const v = await coDo('org:setNews', [newsSel.value], '保存しました', 'all');
+    if (!v) coFocus = '';
+  } });
   const sec = coSection(`AI が選べるモデル・effort・課員の上限 ${A.membersPerUnit || 4} 人・止まりの時間`, true,
     el('div', { className: 'cosub', textContent: '課長が課員を作るときに選べるもの（AI からは変えられません）' }),
     el('div', { className: 'corow' }, el('b', { textContent: 'モデル' }), modelsIn, el('span', { className: 'codim', textContent: '（, で区切る。英数字・.・-・_）' })),
@@ -1780,7 +1870,10 @@ async function coLaunchSettings() {
     dim('課長が選んだモデル・effort は、起動・再開のたびに、いまの一覧で確かめ直します（一覧から外したものは渡さず、課の既定になります）。権限のモードは、AI からは選べません。'),
     el('div', { className: 'cosub', textContent: '止まりの印を付けるまでの時間（分）と、工程の決まり' }),
     el('div', { className: 'corow' }, ...stallKeys.flatMap(([k, label]) => [el('span', { textContent: label }), stIn[k]])),
-    el('div', { className: 'corow' }, el('label', { className: 'cocheck' }, secIn, '開発の仕事には、いつもセキュリティの工程を通す'), el('span', { className: 'grow' }), saveStall));
+    el('div', { className: 'corow' }, el('label', { className: 'cocheck' }, secIn, '開発の仕事には、いつもセキュリティの工程を通す'), el('span', { className: 'grow' }), saveStall),
+    el('div', { className: 'cosub', textContent: 'ルール 2：新しい版・新しい事業のニュースの案を作る事業' }),
+    el('div', { className: 'corow' }, newsSel, el('span', { className: 'grow' }), saveNews),
+    dim('社長が「📰 新しい版／新しい事業」の印を付けた根を完了にすると、Hub が、社長からマーケティング部長へ、この事業でニュースの案の指示を作ります（工程：マーケ → 品質保証 → 社長の確認）。公開・投稿はしません。外に出すのは、あなたの名指しの承認のあとです。'));
   sec.dataset.co = 'settings';
   return sec;
 }
@@ -1923,6 +2016,9 @@ async function coBiz(id) {
       dr ? el('button', { textContent: '書きかけを捨てる', onclick: () => { delete coDraft[c.id]; openCompany(c.id); } }) : '',
       c.goalsVerified === false && !dr && !c.goalsInvisible ? el('button', { textContent: 'いまの内容を確かめた', title: '上に出ている内容を、あなたが確かめた目標として記録します', onclick: () => coDo('company:ackGoals', [c.id, c.goals], '記録しました') }) : '')));
   if (c.hq) out.push(await goalsMergeSec(c));
+  // 全社の必ず守るルール（全社の事業だけ。目標の隣。crules.rs）
+  if (c.rulesMax) out.push(coSection('📘 全社のルール（RULES.md：あなたが確かめた版だけを、全セッションに配る）', c.rulesVerified !== true || !!coRulesDraft.d,
+    ...coRulesBox(c, () => { refreshCompanyBadge(); openCompany(c.id); })));
   // タスクの一覧（TASK.md。前の名前は BACKLOG.md。社長・課長が書いた文。見えない文字は ⟦?⟧ の印）
   const lines = (label, list) => (list.length ? [el('div', { className: 'cosub', textContent: `${label}（${list.length}）` }),
     ...list.map((x) => el('div', { className: 'coline' + (hasMark(x.text) ? ' warn' : '') }, x.dept ? el('span', { className: 'cotag', textContent: x.dept }) : '', x.prio ? el('span', { className: 'coprio ' + x.prio, textContent: x.prio }) : '', el('span', { textContent: x.text })))] : []);
@@ -2197,6 +2293,8 @@ async function init() {
   // お知らせ（版の引き継ぎ・自己紹介や MCP を渡せなかったこと）：長めに出す
   const notice = (m) => { toast(m); clearTimeout(toast._t); toast._t = setTimeout(() => $('#toast').classList.add('hidden'), 12000); };
   if ((S.settings.notices || []).length) notice(S.settings.notices.join('　'));
+  // 前回、Hub が正しく終わらなかったとき：止まったセッションの再開を聞く（押すまで起こさない。#225）
+  api('session:crashInfo').then((c) => { if (c) openCrash(c, (id) => (S.businesses.find((b) => b.id === id) || {}).name || '', api); }).catch(() => {});
   window.hub.on('ui:notice', notice);
   window.hub.on('ui:orgFiles', applyOrgFiles);
   window.hub.on('pty:data', (id, d, end, gen) => {

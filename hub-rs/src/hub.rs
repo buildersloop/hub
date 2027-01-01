@@ -203,6 +203,8 @@ pub struct Hub {
     /// 準備ができた時点の、子のプロセスの数（休ませるかの判断に使う）
     baseline_kids: Mutex<HashMap<String, usize>>,
     quitting: AtomicBool,
+    /// 終わりの片付け（shutdown）を、もう始めたか（ExitRequested と Exit の両方で呼ばれるので、1 回だけ走らせる）
+    shut_once: AtomicBool,
     /// 画面が描いているセッション（出力を画面へ送るのは、ここにあるものだけ）と、その頼みの番号
     attached: RwLock<HashMap<String, u64>>,
     emit: Emit,
@@ -231,6 +233,10 @@ pub struct Hub {
     pub(crate) launch_seq: std::sync::atomic::AtomicU64,
     /// V10：課員を作る（数える・確かめる・作る）を 1 本ずつにする（同時に来た作成で、課員の上限を超えないように）
     pub(crate) org_create_lock: Mutex<()>,
+    /// 前回、Hub が正しく終わらなかったときの続き（画面で再開を聞くまで覚えておく。crash.rs）
+    pub(crate) crash: Mutex<Option<crate::crash::Crash>>,
+    /// 生きている印を書く場所と、この Hub を起動した時刻（ふつうに終わったら None。crash.rs）
+    pub(crate) alive: Mutex<Option<(PathBuf, i64)>>,
     #[cfg(test)]
     pub(crate) test_plan_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -314,6 +320,7 @@ impl Hub {
             slept_now: Mutex::new(HashSet::new()),
             baseline_kids: Mutex::new(HashMap::new()),
             quitting: AtomicBool::new(false),
+            shut_once: AtomicBool::new(false),
             attached: RwLock::new(HashMap::new()),
             emit,
             mcp_running: AtomicBool::new(false),
@@ -330,6 +337,8 @@ impl Hub {
             launching: Mutex::new(Vec::new()),
             launch_seq: std::sync::atomic::AtomicU64::new(1),
             org_create_lock: Mutex::new(()),
+            crash: Mutex::new(None),
+            alive: Mutex::new(None),
             #[cfg(test)]
             test_plan_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -341,6 +350,8 @@ impl Hub {
         });
         hub.sync_attached();
         hub.chat_load();
+        // ルール 2（#461 PR 5）：ニュースの案の指示を作る途中で止まった根を、決裁箱に出す（作り直さない）
+        hub.rule2_recover();
         (hub, rx)
     }
 
@@ -1230,9 +1241,12 @@ impl Hub {
         self.ready.lock().remove(id); // 起動のたびに、入力を受けられるようになるまで、エージェントの入力を止める
         let mut all_args = claude_args;
         all_args.extend(id_args);
+        // 動いている印（起動した時刻）：Hub が正しく終わらなかったとき、次の起動で、止まったセッションを見つける（終わりの知らせで消す。crash.rs）
+        let _ = self.with_session(id, |x| x.extra.insert(crate::crash::RUNNING_KEY.into(), json!(now_ms())));
         let spawned = match self.ptys.start(&s, StartOpts { cols: 120, rows: 32, claude_args: all_args, extra_env }) {
             Ok(g) => g,
             Err(e) => {
+                let _ = self.with_session(id, |x| x.extra.remove(crate::crash::RUNNING_KEY));
                 if let Some(t) = &issued_token {
                     self.drop_caller_token(t);
                 }
@@ -1677,6 +1691,7 @@ impl Hub {
             .with_session(id, |s| {
                 s.last_active_at = now_ms();
                 s.last_exit = Some(json!({ "code": code, "ms": ms, "at": now_ms(), "reason": reason }));
+                s.extra.remove(crate::crash::RUNNING_KEY);
             })
             .is_ok();
         if found {
@@ -2082,7 +2097,7 @@ impl Hub {
             .iter()
             .map(|s| s.to_string()),
         );
-        lines.join("\n") + &self.dept_block(s) + &self.policy_block(s) + &org_rules_block(&org)
+        lines.join("\n") + &self.dept_block(s) + &self.policy_block(s) + &org_rules_block(&org) + &self.company_rules_block()
     }
 
     // ---- 経営：部門の割り当て・社長の起動・停止検査・起動の設定・計画の承認待ち
@@ -2202,7 +2217,7 @@ impl Hub {
         let prompt = format!(
             "{}{}",
             if via_prompt {
-                format!("{}{}\n\n---\n\n", self.rules_text(dept, &b.id).trim(), org_rules_block(&org))
+                format!("{}{}{}\n\n---\n\n", self.rules_text(dept, &b.id).trim(), org_rules_block(&org), self.company_rules_block())
             } else {
                 String::new()
             },
@@ -3523,17 +3538,35 @@ impl Hub {
     /// 終わるとき：すべて止めて、保存する
     /// 止めてから、終わりを（3 秒まで）待ち、終わりの記録（app-quit）を書いてから保存する
     pub fn shutdown(&self) {
+        self.shutdown_as(false)
+    }
+
+    /// 終わりの片付け。1 回だけ走る（ふつうに閉じると ExitRequested のあとに Exit も来る）。
+    /// session_end：Windows の終了・再起動・サインアウト（WM_ENDSESSION。tao は RunEvent::Exit だけを出して終わる）。
+    /// Windows は数秒しか待たないので、生きている印を最初に消し、セッションの終わりを待つのを 1 秒に縮める
+    /// （ふつうの終わりとして扱い、次の起動で「正しく終わらなかった」と聞かない。印は片付けのいちばん初めに消すので、印が残って次に聞くのは、Windows の終了の知らせを受け取る前に止められたとき〔Hub が固まっていたとき など〕だけ）。
+    /// ふつうに窓を閉じる道は、片付けのあとで印を消す（閉じる途中で落ちたときに、次の起動で聞けるように）
+    pub fn shutdown_as(&self, session_end: bool) {
+        if self.shut_once.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if session_end {
+            self.crash_close();
+        }
         self.mark_quitting();
         self.flush_touched();
         self.ptys.stop_all();
         let t0 = Instant::now();
-        while !self.ptys.running_pids().is_empty() && t0.elapsed() < Duration::from_secs(3) {
+        let wait = Duration::from_secs(if session_end { 1 } else { 3 });
+        while !self.ptys.running_pids().is_empty() && t0.elapsed() < wait {
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(Duration::from_millis(200)); // 終わりの知らせ（on_exit）が、記録を書く間
         self.sync_chatlog_inner();
         self.chatlog.close();
         let _ = self.store.save_now();
+        // ふつうに終わった：生きている印を消す（次の起動で「正しく終わらなかった」と聞かない。crash.rs）
+        self.crash_close();
     }
 }
 
