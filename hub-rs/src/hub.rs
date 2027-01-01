@@ -386,6 +386,11 @@ impl Hub {
                                 let _ = line_tx.send((id, line));
                             }
                         }
+                        PtyEvent::ScreenRebuilt { id, count, gen } => {
+                            if gen == hub.ptys.gen_of(&id) {
+                                hub.note_screen_rebuilt(&id, count);
+                            }
+                        }
                     }
                 }
             })
@@ -487,6 +492,10 @@ impl Hub {
             o.insert("lastOutputAt".into(), json!(if last > 0 { last } else { s.last_active_at }));
             o.insert("inbox".into(), json!(inbox));
             o.insert("ready".into(), json!(running && self.ready.lock().contains(&s.id)));
+            // 端末の再現を作り直したあとの止め（画面に「連絡を止めています」と、外すボタンを出す）
+            if running && self.ptys.rebuilt_hold(&s.id) {
+                o.insert("rebuiltHold".into(), json!(true));
+            }
         }
         v
     }
@@ -1313,15 +1322,38 @@ impl Hub {
         self.status.read_status_files().is_some_and(|m| ClaudeStatus::waiting_in(&m, id, &pids))
     }
 
-    /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」（安全な側）
+    /// エージェントの入力を止めるか：確認の画面が見えている（prompt_seen）か、端末の再現を作り直したあとの止め（PtyManager::rebuilt_hold）がある（安全な側）
     /// 安全の検査に使うので、控え（キャッシュ）を使わず、毎回見る（不変条件 13）
-    /// 控えの文字にだけ残っているときは、消えたと言えるかを確かめる（prompt_gone。言えなければ「見えている」）
     pub fn prompt_visible(&self, id: &str) -> bool {
+        self.prompt_seen(id) || self.ptys.rebuilt_hold(id)
+    }
+    /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」
+    /// 控えの文字にだけ残っているときは、消えたと言えるかを確かめる（prompt_gone。言えなければ「見えている」）
+    fn prompt_seen(&self, id: &str) -> bool {
         looks_like_permission_prompt(&self.ptys.screen_text(id)) || (looks_like_permission_prompt(&self.ptys.prompt_text(id)) && !self.prompt_gone(id))
     }
-    /// 表示用（一覧・組織図・止まりの印）：ふだんは控えつきの検出で済ませ、「見えている」のときだけ、prompt_visible で確かめ直す（消えた確認を「確認待ち」と出し続けない）
+    /// 表示用（一覧・組織図・止まりの印）：ふだんは控えつきの検出で済ませ、「見えている」のときだけ、prompt_seen で確かめ直す（消えた確認を「確認待ち」と出し続けない）
     pub(crate) fn prompt_shown(&self, id: &str) -> bool {
-        self.ptys.prompt_visible_cached(id) && self.prompt_visible(id)
+        self.ptys.prompt_visible_cached(id) && self.prompt_seen(id)
+    }
+    /// 端末の再現を作り直したことを、記録に残す（回数と会話の ID だけ。画面の中身は残さない）。続くときは、1・2・4・8… 回目だけ
+    fn note_screen_rebuilt(&self, id: &str, count: u64) {
+        if !count.is_power_of_two() {
+            return;
+        }
+        let m = format!("画面の写しを作り直しました（{count} 回目）　セッション {id}");
+        eprintln!("[hub] {m}");
+        self.audit("Hub", "端末の再現", &m);
+    }
+    /// 端末の再現を作り直したあとの止めを、人が外す（画面で確かめてから。画面の IPC だけ。MCP には口を作らない）
+    pub fn clear_rebuilt_hold(&self, id: &str) -> Result<Value> {
+        let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
+        let cleared = self.ptys.clear_rebuilt(id);
+        if cleared {
+            self.audit("人", "端末の再現", &format!("作り直しのあとの止めを、画面で外しました　「{}」（{id}）", clean_label(&s.name, 80)));
+        }
+        self.emit_ui();
+        Ok(json!(cleared))
     }
     /// 控えの文字にだけ、確認の語が残っているとき、確認は消えたと言えるか。言えるのは、Claude Code 自身の状態がその場で読めて idle で、
     /// 見えている画面のほうの条件（PtyManager::drop_stale_prompt）も全部そろうときだけ。状態が読めない・仕事の途中・迷うときは、false（＝送らない）
@@ -2830,9 +2862,13 @@ impl Hub {
         }
         Ok(())
     }
-    fn assert_no_permission_prompt(&self, id: &str) -> Result<()> {
-        if self.prompt_visible(id) {
+    /// 人のキーの入力（by が人）は、確認の画面だけを見る（作り直しのあとの止めでは断らない）
+    fn assert_no_permission_prompt(&self, id: &str, by: By) -> Result<()> {
+        if self.prompt_seen(id) {
             bail!("画面に、権限の確認（承認の質問）が出ています。エージェントからは、Enter・文字の入力ができません。人がアプリの画面で答えてください");
+        }
+        if by != By::Human && self.ptys.rebuilt_hold(id) {
+            bail!("連絡を止めています（画面の作り直しのあと）。画面全体が描き直されるか、人がアプリの画面で確かめて外すまで、エージェントからは、Enter・文字の入力ができません");
         }
         Ok(())
     }
@@ -2894,7 +2930,7 @@ impl Hub {
                 bail!("エージェントからのキー入力は、設定で無効です");
             }
             self.assert_ready(&s)?;
-            self.assert_no_permission_prompt(id)?;
+            self.assert_no_permission_prompt(id, By::Agent)?;
             self.assert_not_waiting(id)?;
             return Ok(json!(self.ptys.write(id, "\r")));
         }
@@ -2950,7 +2986,7 @@ impl Hub {
             }
             return Ok(r);
         }
-        self.assert_no_permission_prompt(id)?;
+        self.assert_no_permission_prompt(id, By::Agent)?;
         self.assert_not_waiting(id)?;
         let ok = self.type_and_submit(id, text, enter, None);
         if ok {
@@ -2989,7 +3025,7 @@ impl Hub {
                 self.assert_session_not_stopped(&s, "キーの入力")?;
                 self.assert_ready(&s)?;
             }
-            self.assert_no_permission_prompt(id)?;
+            self.assert_no_permission_prompt(id, by)?;
             if by == By::Agent {
                 self.assert_not_waiting(id)?;
             }
@@ -3869,6 +3905,168 @@ mod tests {
         assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
         hub.ptys.test_output(&id, UI, 9000);
         assert!(!hub.prompt_visible(&id));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- 端末の再現を作り直したあとの止め
+
+    /// 確認の語を含まない描き直し（状態の行だけを書き換える）を、n バイトほど
+    fn redraws(n: usize) -> String {
+        let mut s = String::new();
+        let mut i = 0;
+        while s.len() < n {
+            s.push_str(&format!("\x1b[21;3H\x1b[K  ⏸ manual mode on · {i}"));
+            i += 1;
+        }
+        s
+    }
+    /// 本物の部品で、端末の再現を作り直させる
+    fn rebuild_screen(hub: &Arc<Hub>, id: &str) {
+        let (_, before) = hub.ptys.test_rebuilt(id);
+        hub.ptys.resize(id, 80, 24);
+        hub.ptys.test_output(id, "\x1b[1;79H\u{3042}", 9000);
+        hub.ptys.resize(id, 79, 24);
+        hub.ptys.test_resized(id, 9000);
+        hub.ptys.test_output(id, "\x1b[1;79Hx", 9000);
+        assert_eq!(hub.ptys.test_rebuilt(id), (true, before + 1), "端末の再現が作り直された");
+    }
+    fn human_keys_pass(hub: &Arc<Hub>, id: &str) {
+        assert!(hub.send_key(id, "enter", 1, By::Human).is_ok());
+        assert!(hub.send_key(id, "down", 1, By::Human).is_ok());
+        assert!(hub.write_ordered(id, "はい\r".into(), crate::chatapprove::Mark::Other));
+    }
+
+    #[test]
+    fn rebuilt_screen_holds_agent_input_while_a_prompt_is_after_the_last_full_clear() {
+        for st in ["idle", ""] {
+            let (hub, d, id) = prompt_hub(st);
+            for x in [UI, ASK] {
+                hub.ptys.test_output(&id, x, 9000);
+            }
+            rebuild_screen(&hub, &id);
+            assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err(), "{st}");
+            // そのあと、ほかの出力が続く
+            hub.ptys.test_output(&id, &redraws(6000), 9000);
+            hub.ptys.test_output(&id, BOX, 9000);
+            assert!(!hub.prompt_seen(&id), "{st}");
+            assert!(hub.prompt_visible(&id) && hub.ptys.rebuilt_hold(&id), "{st}");
+            let e = send(&hub, &id).unwrap_err().to_string();
+            assert!(e.contains("連絡を止めています（画面の作り直しのあと）"), "{st}：{e}");
+            let e = hub.send_key(&id, "enter", 1, By::Agent).unwrap_err().to_string();
+            assert!(e.contains("作り直し"), "{st}：{e}");
+            assert_eq!(hub.public_session(&hub.session(&id).unwrap())["rebuiltHold"], json!(true), "{st}");
+            // 人の入力は、止めない
+            human_keys_pass(&hub, &id);
+            // 画面全体が描き直されれば、ふだんどおり
+            hub.ptys.test_output(&id, &format!("{UI}{BOX}"), 9000);
+            assert_eq!(hub.ptys.test_rebuilt(&id).0, false, "{st}");
+            assert!(!hub.prompt_visible(&id) && send(&hub, &id).is_ok(), "{st}");
+            assert!(hub.public_session(&hub.session(&id).unwrap()).get("rebuiltHold").is_none(), "{st}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn rebuilt_screen_passes_when_no_prompt_is_after_the_last_full_clear() {
+        for st in ["idle", ""] {
+            let (hub, d, id) = prompt_hub(st);
+            hub.ptys.test_output(&id, UI, 9000);
+            rebuild_screen(&hub, &id);
+            hub.ptys.test_output(&id, &redraws(6000), 9000);
+            hub.ptys.test_output(&id, BOX, 9000);
+            assert!(hub.ptys.test_rebuilt(&id).0 && !hub.ptys.rebuilt_hold(&id), "{st}");
+            assert!(!hub.prompt_visible(&id) && send(&hub, &id).is_ok(), "{st}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn rebuilt_screen_holds_when_the_last_full_clear_is_out_of_reach() {
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        rebuild_screen(&hub, &id);
+        // 全部消した所が、見る範囲（末尾 128KB）より前にしか無い：確認の語が無くても止める
+        hub.ptys.test_output(&id, &redraws(140 * 1024), 9000);
+        hub.ptys.test_output(&id, BOX, 9000);
+        assert!(!hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id));
+        assert!(send(&hub, &id).unwrap_err().to_string().contains("作り直し"));
+        human_keys_pass(&hub, &id);
+        // 人が画面で確かめて外す：ここまでの出力は確かめたとする
+        assert_eq!(hub.clear_rebuilt_hold(&id).unwrap(), json!(true));
+        assert!(hub.audit_tail(5).iter().any(|e| e["source"] == "人" && e["summary"].as_str().unwrap_or("").contains("外しました")));
+        assert!(!hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_ok());
+        assert_eq!(hub.clear_rebuilt_hold(&id).unwrap(), json!(false), "止めが無ければ、何もしない");
+        // また作り直したとき：外した所より後に確認の語が無ければ通し、あれば止める
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, &redraws(3000), 9000);
+        assert!(hub.ptys.test_rebuilt(&id).0 && !hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_ok());
+        hub.ptys.test_output(&id, ASK, 9000);
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, &redraws(6000), 9000);
+        assert!(!hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebuilt_mark_is_cleared_only_by_a_whole_redraw() {
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        rebuild_screen(&hub, &id);
+        // さかのぼりだけを消す・途中から消す・行を消す・別の画面での出来事では、印は外れない
+        for x in ["\x1b[3J", "\x1b[H\x1b[J", "\x1b[1J", "\x1b[2K", "\x1b[?1049h\x1b[2J", "\x1b[2J", "\x1b[?1049l", "\x1b[c", "2J"] {
+            hub.ptys.test_output(&id, x, 9000);
+            hub.ptys.test_output(&id, &redraws(3000), 9000);
+            assert!(hub.ptys.test_rebuilt(&id).0, "{x:?}");
+        }
+        assert!(hub.ptys.rebuilt_hold(&id), "元の画面へ戻ったあとは、起動からの全部を見る");
+        // 元の画面のままで全部消せば、印は外れる
+        hub.ptys.test_output(&id, "\x1b[2J", 9000);
+        assert!(!hub.ptys.test_rebuilt(&id).0);
+        // 端末を初めに戻す ESC c でも、印は外れる
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, "\x1bc", 9000);
+        assert_eq!(hub.ptys.test_rebuilt(&id), (false, 2));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebuilt_hold_has_no_way_out_from_agents() {
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, &redraws(140 * 1024), 9000);
+        assert!(hub.ptys.rebuilt_hold(&id));
+        // MCP に、止めを外す口は無い
+        for tool in ["session_rebuilt_clear", "rebuilt_clear", "session_rebuiltClear", "session:rebuiltClear", "session_hold_clear", "hold_clear"] {
+            assert_eq!(crate::mcp::call_tool(&hub, tool, &json!({ "id": id }), None)["isError"], json!(true), "{tool}");
+        }
+        let tools: Vec<Value> = serde_json::from_str(include_str!("../mcp-tools.json")).unwrap();
+        assert!(!tools.iter().any(|t| {
+            let n = t["name"].as_str().unwrap_or("");
+            n.contains("rebuilt") || n.contains("hold")
+        }));
+        // MCP の入力は断られ、止めは残る
+        for (tool, a) in [("session_send", json!({ "id": id, "text": "次の仕事です" })), ("session_key", json!({ "id": id, "key": "enter" }))] {
+            let r = crate::mcp::call_tool(&hub, tool, &a, None);
+            assert_eq!(r["isError"], json!(true), "{tool}");
+            assert!(r.to_string().contains("作り直し"), "{tool}：{r}");
+        }
+        assert!(hub.ptys.rebuilt_hold(&id));
+        // 外せるのは、人の画面の口（IPC）だけ
+        assert!(crate::ipc::allowed("session:rebuiltClear"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn screen_rebuilt_is_logged_with_count_and_id_only() {
+        let (hub, d, id) = prompt_hub("idle");
+        for n in 1..=5 {
+            hub.note_screen_rebuilt(&id, n);
+        }
+        let lines: Vec<String> = hub.audit_tail(20).iter().filter(|e| e["tool"] == "端末の再現").map(|e| e["summary"].as_str().unwrap_or("").to_string()).collect();
+        assert_eq!(lines, [1, 2, 4].map(|n| format!("画面の写しを作り直しました（{n} 回目）　セッション {id}")));
         let _ = std::fs::remove_dir_all(&d);
     }
 

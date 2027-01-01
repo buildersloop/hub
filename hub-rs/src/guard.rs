@@ -16,6 +16,9 @@ static CTRL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\
 // 画面を消す制御（ESC[2J・別の画面への切り替え ESC[?1049h・ESC c）より前の文字は、もう画面に無い。最後のものより後だけを見る。
 // ESC[3J は、さかのぼりの記録だけを消すので、切れ目にしない。切れ目のあとに ESC[?1049l（元の画面へ戻る）があれば、全体を読む（安全な側）。
 static CLEAR_SCREEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1b\[\?1049h|\x1bc").unwrap());
+// 別の画面との切り替え（入る h・出る l）
+static ALT_SWITCH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)[hl]").unwrap());
+static ALT_EXIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)l").unwrap());
 
 pub fn after_last_clear(s: &str) -> &str {
     let mut end: Option<usize> = None;
@@ -132,9 +135,28 @@ pub fn looks_like_permission_prompt(screen_text: &str) -> bool {
     !first_hit(tail_utf16(screen_text, 2500)).is_empty()
 }
 
-/// 画面を全部消す制御（ESC[2J など）があるか
-pub fn clears_screen(s: &str) -> bool {
-    CLEAR_SCREEN.is_match(s)
+/// 確認の語が、字のどこかにあるか（looks_like_permission_prompt と同じ見方で、末尾で切らない）
+pub fn permission_prompt_anywhere(text: &str) -> bool {
+    !first_hit(text).is_empty()
+}
+
+/// 最後に画面を全部消した所より後の字。所は、決まった並び（ESC[2J・ESC c・別の画面へ入る ESC[?1049h）だけで決める。
+/// 並びが無いとき・所のあとに元の画面へ戻る制御があるときは None（戻った画面には、所より前の字が残りうる）
+pub fn after_full_clear(s: &str) -> Option<&str> {
+    let t = &s[CLEAR_SCREEN.find_iter(s).last()?.end()..];
+    (!leaves_alt_screen(t)).then_some(t)
+}
+
+/// 別の画面から元の画面へ戻る制御があるか
+pub fn leaves_alt_screen(s: &str) -> bool {
+    ALT_EXIT.is_match(s)
+}
+
+/// 端末の再現を作り直したあと、画面全体がもう一度描かれたと言える出力か：ESC c（端末を初めに戻す）か、元の画面のままでの
+/// ESC[2J（画面を全部消す）だけ。ESC[3J（さかのぼりだけを消す）・画面の切り替え・ほかの字では、言えない。
+/// alt_screen_after：その出力を入れたあと、再現が別の画面にいるか
+pub fn redraws_whole_screen(chunk: &str, alt_screen_after: bool) -> bool {
+    chunk.contains("\x1bc") || (!alt_screen_after && chunk.contains("\x1b[2J") && !ALT_SWITCH.is_match(chunk))
 }
 
 // 確認の画面のかけら。「確認が消えた」と言うときだけに使う、広めの見方
@@ -379,7 +401,38 @@ mod tests {
         for s in ["● 終わりました\n\n────\n❯ \n────\n  ⏸ manual mode on · ? for shortcuts", "v2 notes\n12 no hits\n❯ "] {
             assert!(no_prompt_trace(s), "{s}");
         }
-        assert!(clears_screen("a\x1b[2Jb") && !clears_screen("a\x1b[Kb\x1b[3J"));
+        assert!(redraws_whole_screen("a\x1b[2Jb", false) && !redraws_whole_screen("a\x1b[Kb\x1b[3J", false));
+    }
+
+    #[test]
+    fn full_clear_point_is_decided_only_by_fixed_sequences() {
+        // 所は、最後の ESC[2J・ESC c・ESC[?1049h の後
+        assert_eq!(after_full_clear("a\x1b[2Jb\x1b[2Jc"), Some("c"));
+        assert_eq!(after_full_clear("a\x1bcb"), Some("b"));
+        assert_eq!(after_full_clear("a\x1b[?1049hb"), Some("b"));
+        // ほかの字では、所にならない・所が動かない
+        for s in ["a\x1b[3Jb", "a\x1b[Hb\x1b[Jc", "a\x1b[1Jb\x1b[0J", "a\x1b[Kb\x1b[2K", "a\x1b[?25lb\x1b[?2004h", "a\x1b[?47hb", "a\x1b[c"] {
+            assert_eq!(after_full_clear(s), None, "{s:?}");
+            assert_eq!(after_full_clear(&format!("x\x1b[2Jy{s}")), Some(format!("y{s}").as_str()), "{s:?}");
+        }
+        // 所のあとに元の画面へ戻れば、決めない
+        for s in ["a\x1b[?1049hb\x1b[?1049lc", "a\x1b[2Jb\x1b[?47l", "a\x1b[2Jb\x1b[?1047l"] {
+            assert_eq!(after_full_clear(s), None, "{s:?}");
+            assert!(leaves_alt_screen(s));
+        }
+        // 描き直されたと言えるのは、ESC c か、元の画面のままでの ESC[2J だけ
+        assert!(redraws_whole_screen("\x1bc", false) && redraws_whole_screen("\x1bc", true) && redraws_whole_screen("\x1b[H\x1b[2J", false));
+        assert!(!redraws_whole_screen("\x1b[2J", true), "別の画面で消しても、元の画面は描き直されていない");
+        for s in ["\x1b[3J", "\x1b[H\x1b[J", "\x1b[1J", "\x1b[2K", "\x1b[?1049h", "\x1b[?1049h\x1b[2J", "\x1b[?1049l\x1b[2J\x1b[?1049h", "\x1b[c", "2J"] {
+            assert!(!redraws_whole_screen(s, false), "{s:?}");
+        }
+        // 確認の語は、末尾で切らずに探す（見方は looks_like_permission_prompt と同じ）
+        let far = format!("Do you want to create memo.txt?\n 1. Yes\n 2. No\n{}", "x\n".repeat(3000));
+        assert!(!looks_like_permission_prompt(&far) && permission_prompt_anywhere(&far));
+        for t in ["Do you want to proceed?\n❯ 1. Yes\n  2. No", "Do\nyou want to make this edit?", "● 書きました\n❯ ", "Allow once", ""] {
+            assert_eq!(permission_prompt_anywhere(t), looks_like_permission_prompt(t), "{t:?}");
+        }
+        assert!(!permission_prompt_anywhere(&"● 終わりました\n".repeat(500)));
     }
 
     #[test]
