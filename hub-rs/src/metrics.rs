@@ -516,6 +516,22 @@ impl Hub {
     fn metrics_state_path(&self) -> PathBuf {
         self.metrics_root().join("metrics-offsets.json")
     }
+    /// その日に動いた時間（セッションごと・ミリ秒。日報の一覧 org:reportRoster が使う）。付け先が変わった日も、セッションでまとめる。
+    /// 月のファイルが無ければ空。壊れている・読めないときは None と、そのわけ（動いていないと見せないため）
+    pub(crate) fn run_ms_on(&self, day: &str) -> (Option<BTreeMap<String, i64>>, Option<String>) {
+        let month = day.get(..7).unwrap_or(day);
+        let r = read_json_file::<Month>(&self.metrics_month_path(month));
+        if let Some(p) = read_problem(&r, &format!("数字（{month}）")) {
+            return (None, Some(p));
+        }
+        let mut out = BTreeMap::new();
+        if let JsonFile::Ok(m) = r {
+            for row in m.days.get(day).map(|b| b.rows.as_slice()).unwrap_or(&[]) {
+                *out.entry(row.who.session.clone()).or_insert(0) += row.run_ms;
+            }
+        }
+        (Some(out), None)
+    }
     /// 書く前に読む：無ければ None。壊れていれば、控え（.broken-時刻）に移して None（記録に残す）。読めなければ、エラー（書かない）
     pub(crate) fn load_json_or_aside<T: DeserializeOwned>(&self, path: &Path, what: &str) -> Result<Option<T>> {
         match read_json_file::<T>(path) {
