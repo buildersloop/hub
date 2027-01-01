@@ -1074,7 +1074,8 @@ impl Hub {
                 })),
                 on_give_up: Some(Box::new(move |why| {
                     if why == "prompt" {
-                        h2.notice(&format!("社長「{pname2}」に、経営会議の開会の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
+                        let (why, how) = h2.prompt_block_words(&id2);
+                        h2.notice(&format!("社長「{pname2}」に、経営会議の開会の指示を渡せませんでした（{why}）。{how}、もう一度押してください。"));
                     } else if why == "company-stop" {
                         h2.notice(&format!("社長「{pname2}」に、経営会議の開会の指示を渡しませんでした（渡す前に、停止になりました）。"));
                     }

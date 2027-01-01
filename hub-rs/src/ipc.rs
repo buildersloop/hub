@@ -172,6 +172,8 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             Value::Null
         }
         "session:key" => json!(hub.send_key(&s(a, 0)?, &s(a, 1)?, 1, By::Human)?),
+        // 端末の再現を作り直したあとの止めを、人が画面で確かめて外す（この口だけ。MCP には無い）
+        "session:rebuiltClear" => hub.clear_rebuilt_hold(&s(a, 0)?)?,
         // 画面の打鍵は hub_write（main.rs）を通る。ここから来たものは、会話での承認には使わない
         "pty:write" => json!(hub.write_ordered(&s(a, 0)?, opt_s(a, 1), crate::chatapprove::Mark::Other)),
         "pty:resize" => {

@@ -425,6 +425,7 @@ function renderPanes() {
     $('.pn', t.pane).textContent = `${s.name}　— ${bizOf(s.businessId).name}`;
     $('.dot', t.pane).className = 'dot ' + dotClass(s);
     t.over.classList.toggle('hidden', s.status === 'running');
+    t.hold.classList.toggle('hidden', !(s.status === 'running' && s.rebuiltHold));
     const le = s.lastExit;
     $('.ovt', t.over).textContent = s.status === 'running' ? '' : !le ? '停止中'
       : le.reason === 'app-quit' ? '停止中（アプリを閉じたため止まりました。続きから再開できます）'
@@ -460,10 +461,14 @@ function makePane(s) {
   term.loadAddon(fit);
   const over = el('div', { className: 'pover' }, el('div', { className: 'ovt' }), el('button', { textContent: '▶ 続きから再開', onclick: () => api('session:start', s.id) }));
   const body = el('div', { className: 'pbody' }, over);
+  // 端末の再現を作り直したあとの止め（Hub の rebuiltHold）：エージェントからの連絡だけを止めている。人が画面で確かめて外せる
+  const hold = el('div', { className: 'phold hidden', title: 'Hub が、この会話の画面の写しを作り直しました。画面全体が描き直されるまで、エージェントからの連絡（文字・Enter）を止めています。あなたの入力は止めていません。' },
+    el('span', { textContent: '⏸ 連絡を止めています（画面の作り直しのあと）' }),
+    el('button', { textContent: '確かめて外す', onclick: () => { if (confirm('この区画の画面に、権限の確認（承認の質問）が出ていないのを見てから外してください。外すと、エージェントからの連絡を、また受け付けます。外しますか？')) api('session:rebuiltClear', s.id).catch(() => {}); } }));
   const pane = el('div', { className: 'pane', onmousedown: () => { focusId = s.id; document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('focus', p === pane)); term.focus(); } },
     el('div', { className: 'phead', title: COPY_HELP }, el('span', { className: 'dot' }), el('span', { className: 'pn' }),
       el('button', { textContent: '■', title: '停止', onclick: () => api('session:stop', s.id) }),
-      el('button', { textContent: '✕', title: '区画を閉じる（会話は動いたまま）', onclick: () => api('session:closePane', s.id) })), body);
+      el('button', { textContent: '✕', title: '区画を閉じる（会話は動いたまま）', onclick: () => api('session:closePane', s.id) })), hold, body);
   $('#grid').append(pane);
   term.open(body);
   // loading：描き直しの控えを待っているあいだ、届いた出力をためる。end：画面に書いた出力の通しのバイト数（重なった分は書かない）
@@ -519,7 +524,7 @@ function makePane(s) {
   term.onResize(({ cols, rows }) => window.hub.invoke('pty:resize', s.id, cols, rows));
   const ro = new ResizeObserver(() => { try { fit.fit(); } catch { /* 非表示中 */ } });
   ro.observe(body);
-  Object.assign(t, { term, fit, pane, body, over, ro });
+  Object.assign(t, { term, fit, pane, body, over, hold, ro });
   terms.set(s.id, t);
   // これまでの出力を描き直す（そのあいだは、OSC 52 などの「動作」を受け付けない）
   // （Rust 版）控えを頼むと、そのセッションの出力を受け取り始める。控えの通しのバイト数より前の出力は、控えに入っているので書かない

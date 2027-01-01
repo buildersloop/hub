@@ -51,6 +51,8 @@ body.dock-mini #dockbar .urlrow button:not(#bMini), body.dock-mini .acct { displ
 .pbody { flex:1; min-height:0; position:relative; padding:2px 4px; } .pbody .xterm { height:100%; }
 .pover { position:absolute; inset:0; background:#1e1e1ecc; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; z-index:2; color:var(--dim); }
 .pover button { padding:6px 16px; background:var(--acc); color:#10231f; border-color:var(--acc); font-weight:700; }
+.phold { display:flex; align-items:center; gap:8px; padding:3px 8px; background:#3a2f12; color:#dcdcaa; font-size:12px; border-bottom:1px solid var(--line); }
+.phold span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .phold button { padding:0 8px; font-size:11px; }
 #log { height:150px; overflow:auto; background:#141414; border-top:1px solid var(--line); padding:6px 10px; font:12px Consolas,monospace; color:#aaa; }
 #log .src { color:var(--acc); } #log div { white-space:pre-wrap; word-break:break-all; }
 .hidden { display:none !important; }

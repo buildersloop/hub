@@ -16,6 +16,19 @@ static CTRL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\
 // 画面を消す制御（ESC[2J・別の画面への切り替え ESC[?1049h・ESC c）より前の文字は、もう画面に無い。最後のものより後だけを見る。
 // ESC[3J は、さかのぼりの記録だけを消すので、切れ目にしない。切れ目のあとに ESC[?1049l（元の画面へ戻る）があれば、全体を読む（安全な側）。
 static CLEAR_SCREEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1b\[\?1049h|\x1bc").unwrap());
+// 端末の再現を作り直したあとに使う「画面を全部消した所」：別の画面に入っていない時の ESC[2J・ESC c だけ（ESC[?1049h・ESC[3J は所にしない）
+static FULL_CLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1bc").unwrap());
+// 画面のモードの指定（ESC[?…h・ESC[?…l。ほかのモードとまとめた ESC[?25;1049h も）と、ESC c（端末を初めに戻す。元の画面に戻る）
+static PRIVATE_MODE_OR_RESET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?([0-9;]*)([hl])|\x1bc").unwrap());
+
+/// 別の画面の出入りを、出た順に（true＝入る・false＝出る）。モードの指定の数を ; で割り、1049・1047・47 が 1 つでもあれば出入り。
+/// with_reset なら、ESC c も「出る」に数える
+fn screen_moves(s: &str, with_reset: bool) -> impl Iterator<Item = bool> + '_ {
+    PRIVATE_MODE_OR_RESET.captures_iter(s).filter_map(move |c| match (c.get(1), c.get(2)) {
+        (Some(p), Some(hl)) => p.as_str().split(';').any(|n| matches!(n.parse::<u32>(), Ok(1049 | 1047 | 47))).then(|| hl.as_str() == "h"),
+        _ => with_reset.then_some(false),
+    })
+}
 
 pub fn after_last_clear(s: &str) -> &str {
     let mut end: Option<usize> = None;
@@ -132,9 +145,32 @@ pub fn looks_like_permission_prompt(screen_text: &str) -> bool {
     !first_hit(tail_utf16(screen_text, 2500)).is_empty()
 }
 
-/// 画面を全部消す制御（ESC[2J など）があるか
-pub fn clears_screen(s: &str) -> bool {
-    CLEAR_SCREEN.is_match(s)
+/// 確認の語が、字のどこかにあるか（looks_like_permission_prompt と同じ見方で、末尾で切らない）
+pub fn permission_prompt_anywhere(text: &str) -> bool {
+    !first_hit(text).is_empty()
+}
+
+/// 最後に画面を全部消した所（ESC[2J・ESC c の後ろの位置）。決まった並びだけで決める（ESC[?1049h・ESC[3J・ほかの字は所にしない）。
+/// 別の画面の中の ESC[2J かどうかは、呼ぶ側が見る（所の後に別の画面の出入りが無く、いま別の画面にいないときだけ使う）
+pub fn last_full_clear(s: &str) -> Option<usize> {
+    FULL_CLEAR.find_iter(s).last().map(|m| m.end())
+}
+
+/// 別の画面の出入り（ESC[?1049h/l・ESC[?1047h/l・ESC[?47h/l。ほかのモードとまとめた指定も）があるか
+pub fn switches_screen(s: &str) -> bool {
+    screen_moves(s, false).next().is_some()
+}
+
+/// 出力 s のあと、端末が別の画面にいるか（before：s の前）。入る h で true、出る l と ESC c で false。出入りが無ければ before のまま
+pub fn alt_screen_after(before: bool, s: &str) -> bool {
+    screen_moves(s, true).last().unwrap_or(before)
+}
+
+/// 端末の再現を作り直したあと、画面全体がもう一度描かれたと言える出力か：ESC c（端末を初めに戻す）か、別の画面に入っていない時の
+/// ESC[2J（画面を全部消す）だけ。ESC[3J（さかのぼりだけを消す）・画面の出入り・ほかの字では、言えない。
+/// alt_screen_after：その出力のあと、端末が別の画面にいるか（作り直した再現ではなく、起動からの出力で数えたもの）
+pub fn redraws_whole_screen(chunk: &str, alt_screen_after: bool) -> bool {
+    chunk.contains("\x1bc") || (!alt_screen_after && chunk.contains("\x1b[2J") && !switches_screen(chunk))
 }
 
 // 確認の画面のかけら。「確認が消えた」と言うときだけに使う、広めの見方
@@ -379,7 +415,49 @@ mod tests {
         for s in ["● 終わりました\n\n────\n❯ \n────\n  ⏸ manual mode on · ? for shortcuts", "v2 notes\n12 no hits\n❯ "] {
             assert!(no_prompt_trace(s), "{s}");
         }
-        assert!(clears_screen("a\x1b[2Jb") && !clears_screen("a\x1b[Kb\x1b[3J"));
+        assert!(redraws_whole_screen("a\x1b[2Jb", false) && !redraws_whole_screen("a\x1b[Kb\x1b[3J", false));
+    }
+
+    #[test]
+    fn full_clear_point_is_decided_only_by_fixed_sequences() {
+        // 所は、最後の ESC[2J・ESC c の後ろ
+        assert_eq!(last_full_clear("a\x1b[2Jb\x1b[2Jc"), Some(10));
+        assert_eq!(last_full_clear("a\x1bcb"), Some(3));
+        // ほかの字では、所にならない・所が動かない（別の画面へ入る ESC[?1049h も）
+        for s in ["a\x1b[3Jb", "a\x1b[Hb\x1b[Jc", "a\x1b[1Jb\x1b[0J", "a\x1b[Kb\x1b[2K", "a\x1b[?25lb\x1b[?2004h", "a\x1b[?1049hb", "a\x1b[?47hb", "a\x1b[c", "2J"] {
+            assert_eq!(last_full_clear(s), None, "{s:?}");
+            assert_eq!(last_full_clear(&format!("x\x1b[2Jy{s}")), Some(5), "{s:?}");
+        }
+        // 別の画面の出入り
+        for s in ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?47h", "\x1b[?47l"] {
+            assert!(switches_screen(&format!("a{s}b")), "{s:?}");
+        }
+        assert!(!switches_screen("\x1b[?25l\x1b[?2004h\x1b[2J\x1bc"));
+        // ほかのモードとまとめた指定も、出入りに数える（数は ; で割って見る）
+        for s in ["\x1b[?25;1049h", "\x1b[?1049;25h", "\x1b[?1;47;2004l", "\x1b[?01049h", "\x1b[?;1047h"] {
+            assert!(switches_screen(s), "{s:?}");
+        }
+        assert!(!switches_screen("\x1b[?25;2004h\x1b[?10490h\x1b[?104h\x1b[?1;25l"));
+        assert!(alt_screen_after(false, "\x1b[?25;1049h") && !alt_screen_after(true, "\x1b[?1049;25l"));
+        assert!(alt_screen_after(true, "\x1b[?25;2004l"), "ほかのモードだけなら、前のまま");
+        assert!(!redraws_whole_screen("\x1b[?25;1049l\x1b[2J", false) && !redraws_whole_screen("\x1b[2J", alt_screen_after(false, "\x1b[?2004;1049h")));
+        assert!(alt_screen_after(false, "\x1b[?1049h") && alt_screen_after(false, "\x1b[?1047h") && alt_screen_after(false, "\x1b[?47h"));
+        assert!(!alt_screen_after(true, "\x1b[?1049l") && !alt_screen_after(true, "x\x1bc"));
+        assert!(alt_screen_after(true, "x\x1b[2Jy") && !alt_screen_after(false, "x\x1b[2Jy"), "出入りが無ければ、前のまま");
+        assert!(!alt_screen_after(false, "\x1b[?1049h\x1b[?1049l") && alt_screen_after(false, "\x1bc\x1b[?1049h"));
+        // 描き直されたと言えるのは、ESC c か、元の画面のままでの ESC[2J だけ
+        assert!(redraws_whole_screen("\x1bc", false) && redraws_whole_screen("\x1bc", true) && redraws_whole_screen("\x1b[H\x1b[2J", false));
+        assert!(!redraws_whole_screen("\x1b[2J", true), "別の画面の中で消しても、元の画面は描き直されていない");
+        for s in ["\x1b[3J", "\x1b[H\x1b[J", "\x1b[1J", "\x1b[2K", "\x1b[?1049h", "\x1b[?1049h\x1b[2J", "\x1b[?1049l\x1b[2J\x1b[?1049h", "\x1b[c", "2J"] {
+            assert!(!redraws_whole_screen(s, false), "{s:?}");
+        }
+        // 確認の語は、末尾で切らずに探す（見方は looks_like_permission_prompt と同じ）
+        let far = format!("Do you want to create memo.txt?\n 1. Yes\n 2. No\n{}", "x\n".repeat(3000));
+        assert!(!looks_like_permission_prompt(&far) && permission_prompt_anywhere(&far));
+        for t in ["Do you want to proceed?\n❯ 1. Yes\n  2. No", "Do\nyou want to make this edit?", "● 書きました\n❯ ", "Allow once", ""] {
+            assert_eq!(permission_prompt_anywhere(t), looks_like_permission_prompt(t), "{t:?}");
+        }
+        assert!(!permission_prompt_anywhere(&"● 終わりました\n".repeat(500)));
     }
 
     #[test]
