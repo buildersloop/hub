@@ -15,7 +15,11 @@
       // 打鍵は、届いた順に書く専用の入口へ（並行に処理されて、順番が入れ替わらないように）
       // mark：打鍵の印（貼り付け・IME の確定など。会話での承認に使う）
       if (ch === 'pty:write') return T.core.invoke('hub_write', { id: String(a[0]), data: String(a[1] == null ? '' : a[1]), mark: a[2] == null ? null : String(a[2]) }).then((v) => ({ ok: true, value: v }));
-      return T.core.invoke('hub_invoke', { ch, args: a });
+      // 組織のルールのファイルが、Hub が書いたものと違うので起こさなかったとき：人に聞いて、よければ、もう一度送る（orgfile.js）
+      return T.core.invoke('hub_invoke', { ch, args: a }).then(async (r) => {
+        if (!r || r.ok || !r.orgFile || typeof window.orgFileAsk !== 'function') return r;
+        return (await window.orgFileAsk(r.orgFile)) ? hub.invoke(ch, ...a) : { ok: false, error: '起こすのを、やめました' };
+      });
     },
     on: (ch, fn) => {
       if (!OK.test(ch)) throw new Error('不許可のチャンネル：' + ch);

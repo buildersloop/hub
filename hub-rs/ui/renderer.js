@@ -77,9 +77,10 @@ function renderSide() {
       el('button', { textContent: '＋ 事業', title: '事業を追加', onclick: openBizEditorNew }),
       el('button', { textContent: '🗂 事業の設定', title: '事業の名前・作業フォルダ・色・メモ・登録フォルダ・CLAUDE.md（「🏛 経営」の「事業」のタブを開きます）。AI からの CLAUDE.md の変更案は、「🏛 経営」の決裁箱にあります', onclick: () => openBizManager(S.current) }),
       el('button', { textContent: '⚙ セットアップ担当', title: '初期設定（事業・プリセット・リンク・初期ターミナルの構成）を、対話で行う Claude Code を起動', onclick: () => api('session:setupAgent') }),
-      el('button', { textContent: '📜 組織のルール', title: '全セッションに渡す、あなたの組織のルール（例：使うアカウント）', style: (S.settings.orgRules || '') ? '' : 'border-color:#dcdcaa;color:#dcdcaa', onclick: openOrgRules }),
+      el('button', { textContent: '📜 組織のルール' + (orgFiles.warn ? ` ⚠${orgFiles.warn}` : ''), title: '全セッションに渡す、あなたの組織のルール（例：使うアカウント）', style: (S.settings.orgRules || '') && !orgFiles.warn ? '' : 'border-color:#dcdcaa;color:#dcdcaa', onclick: openOrgRules }),
       ...(S.profiles || []).map((p) => el('button', { className: 'preset', textContent: `▶ ${p.by === 'agent' ? '🤖 ' : ''}${p.name}`, title: (p.description ? p.description + '\n' : '') + p.sessions.map((s) => `・${s.name}（${bizOf(s.business).name}）`).join('\n'),
         onclick: () => { if (confirm(`プロファイル「${p.name}」を実行します（${p.sessions.length} 件のセッションを一斉に起動／再開）。よいですか？`)) api('session:profileRun', p.name); } }))),
+    ...orgFileAlerts(),
     el('div', { className: 'sideview', title: '左の一覧の並び方' },
       vbtn('org', '組織', '組織で並べる：社長・秘書、部門ごとに部門長と課（課長・課員）。役の無いセッションは、いちばん下の「役なし」に事業ごと'),
       vbtn('biz', '事業', '事業ごとに並べる（いままでの並び。事業のプリセット・リンク・メモも、ここに出ます）')),
@@ -704,12 +705,13 @@ function openOrgRules() {
   modal([el('h3', { textContent: '📜 組織のルール' }),
     el('p', { textContent: 'ここに書いたルールは、Hub が起動するすべての Claude Code（自己紹介）・セットアップ担当・CLAUDE.md の雛形に入ります。エージェント（MCP）からは、読めますが、変えられません。' }),
     ta,
-    el('p', { style: 'color:#8a8a8a;font-size:12px', textContent: '変えたあとに起動・再開したセッションから効きます（動いているセッションには、届きません）。2000 文字まで。' }),
+    el('p', { style: 'color:#8a8a8a;font-size:12px', textContent: '変えたあとに起動・再開したセッションから効きます（動いているセッションには、下の「知らせる」を押したときだけ届きます）。2000 文字まで。' }),
     el('div', { className: 'btns' }, el('button', { textContent: 'キャンセル', onclick: closeModal }),
       el('button', { className: 'on', textContent: '保存', onclick: async () => {
         const r = await window.hub.invoke('settings:orgRules', ta.value);
         if (!r.ok) return toast(r.error);
-        S.settings = r.value; closeModal(); renderSide(); renderAcct(); toast('保存しました'); } }))]);
+        S.settings = r.value; renderSide(); renderAcct(); toast('保存しました'); refreshOrgFiles(); drawOrgFiles(); } })),
+    orgFileSection()], true);
   ta.focus();
 }
 
@@ -1629,6 +1631,17 @@ function orderActs(o) {
   return acts;
 }
 // 1 件の木（根から子まで）：工程の帯・各指示の履歴・完了条件・BACKLOG の行
+// 指示書（Hub が台帳から作った company/tasks/<番号>_TASK.md）。本文は AI の文を含むデータなので、文字として出す。
+// 本文を返すのは、人の画面の口（org:orders の ref）だけ（MCP の共通の合言葉には返さない）
+function ledgerTaskBox(t) {
+  const head = `指示書：${t.relPath || ''}（sha256 ${String(t.sha || '').slice(0, 16)}）`
+    + (t.changed ? '　⚠ Hub が書いたものと違います（見回りが Hub の控えで書き戻します）' : '')
+    + (t.readAt ? `　受けた人が読んだ：${fmtAt(t.readAt)}` : '');
+  const d = el('details', { className: 'ldtask' }, el('summary', { className: t.changed ? 'cowarn' : 'codim', textContent: head }));
+  if (typeof t.text === 'string') d.append(el('pre', { className: 'cobreak', style: 'white-space:pre-wrap;line-height:1.6;max-height:360px;overflow:auto;margin:4px 0', textContent: t.text }));
+  else if (t.textError) d.append(el('div', { className: 'cowarn', textContent: t.textError }));
+  return d;
+}
 function ledgerTree(list, ref) {
   const close = el('button', { textContent: '閉じる', onclick: () => { ledgerRef = 0; if (coTabRender) coTabRender(); } });
   if (!list.length) return el('div', { className: 'cobox warn' }, el('div', { className: 'corow' }, el('span', { textContent: `台帳 #${ref} が見つかりません（閉じて 30 日を過ぎた記録は、データのフォルダの org/ に移しています）` }), el('span', { className: 'grow' }), close));
@@ -1651,6 +1664,7 @@ function ledgerTree(list, ref) {
       ...(o.stalled ? [el('span', { className: 'cowarn', textContent: `　⚠ ${o.stalled.label}（${fmtAt(o.stalled.since)} から）` })] : [])),
       ...(o.doneWhen ? [el('div', { className: 'codim cobreak', textContent: `完了条件：${o.doneWhen}` })] : []),
       ...(o.backlog ? [el('div', { className: 'codim cobreak', textContent: `BACKLOG の行：${o.backlog}` })] : []),
+      ...(o.task ? [ledgerTaskBox(o.task)] : []),
       ...(o.to.duty ? [el('div', { className: 'codim cobreak', textContent: `受けた人の担当：${o.to.duty}` })] : []),
       el('div', { className: 'ldhist' }, ...(o.history || []).map((h) => el('div', { className: 'coline', textContent: `${fmtAt(h.at)}　${h.whoName || h.who}　${HIST_LABEL[h.what] || h.what}${h.note ? `「${h.note}」` : ''}` }))),
       el('div', { className: 'corow' }, ...orderActs(o)));
@@ -2171,12 +2185,14 @@ async function init() {
   $('.brand').style.cursor = 'pointer';
   $('.brand').onclick = () => openChangelog().catch(() => {});
   renderSide(); renderPanes(); renderDock();
+  refreshOrgFiles();   // 組織のルールのファイルを照らす（違えば、左の一覧に ⚠）
   // お知らせ（版の引き継ぎ・自己紹介や MCP を渡せなかったこと）：長めに出す
   const notice = (m) => { toast(m); clearTimeout(toast._t); toast._t = setTimeout(() => $('#toast').classList.add('hidden'), 12000); };
   if ((S.settings.notices || []).length) notice(S.settings.notices.join('　'));
   // 前回、Hub が正しく終わらなかったとき：止まったセッションの再開を聞く（押すまで起こさない。#225）
   api('session:crashInfo').then((c) => { if (c) openCrash(c, (id) => (S.businesses.find((b) => b.id === id) || {}).name || '', api); }).catch(() => {});
   window.hub.on('ui:notice', notice);
+  window.hub.on('ui:orgFiles', applyOrgFiles);
   window.hub.on('pty:data', (id, d, end, gen) => {
     const t = terms.get(id);
     if (!t) return;

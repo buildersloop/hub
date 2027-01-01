@@ -492,6 +492,9 @@ pub const HQ_DEPTS: &[&str] = &["hq", "secretary"];
 /// ほかの事業・人の会話を読むもの（session_read・work_board）は含めない（使うときは、Claude Code の確認を通る）。
 /// V10 ③：日報・数字・経営会議の、読むだけの道具（org_reports・org_metrics・meeting_list）も入れる（書き込みの daily_report・meeting_record は入れない）。
 pub const LEAD_TOOLS: &[&str] = &["company_overview", "company_get", "directory", "whoami", "org_reports", "org_metrics", "meeting_list"];
+/// 台帳に役のある人（社長・秘書・部門長・課長・課員）に、事前に許可する台帳を読む道具（名前そのもので、* は使わない。ルール 1：着手の前に、自分の指示書を読む）。
+/// 社長・秘書には LEAD_TOOLS に足し、部門長・課長・課員にはこれ 1 つだけ。前の版の社長（lead）は台帳に役が無いので、渡さない
+pub const ORDER_READ_TOOL: &str = "order_list";
 
 pub fn is_human_dept(d: &str) -> bool {
     HUMAN_DEPTS.contains(&d)
@@ -813,7 +816,7 @@ pub fn templates(hq: bool) -> Vec<(&'static str, String)> {
 }
 
 // ---- ファイルの安全検査（リンク・ジャンクション・ハードリンクを断る）
-fn is_link_meta(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link_meta(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -825,7 +828,7 @@ fn is_link_meta(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn check_plain_handle(p: &Path, f: &File) -> Result<u64> {
+pub(crate) fn check_plain_handle(p: &Path, f: &File) -> Result<u64> {
     let base = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     #[cfg(windows)]
     {
@@ -861,7 +864,7 @@ fn check_plain_handle(p: &Path, f: &File) -> Result<u64> {
     }
 }
 
-fn open_no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
+pub(crate) fn open_no_follow(opts: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -906,7 +909,7 @@ fn final_path_of_handle(f: &File) -> Result<String> {
 }
 
 /// 開いたハンドルが、期待する company/ フォルダの中にあることを、読み書き前に確かめる（途中のジャンクションすり替え対策）
-fn check_handle_in_dir(f: &File, expected_dir_key: &str, name: &str) -> Result<()> {
+pub(crate) fn check_handle_in_dir(f: &File, expected_dir_key: &str, name: &str) -> Result<()> {
     #[cfg(windows)]
     {
         let real = final_path_of_handle(f)?;
@@ -919,6 +922,20 @@ fn check_handle_in_dir(f: &File, expected_dir_key: &str, name: &str) -> Result<(
     #[cfg(not(windows))]
     {
         let _ = (f, expected_dir_key, name);
+    }
+    Ok(())
+}
+
+/// check_handle_in_dir より強い形：開いたハンドルの実際の場所が、期待の場所の「直下の、その名前そのもの」か（指示書の口〔tasks.rs〕が使う）
+pub(crate) fn check_handle_is(f: &File, expected_dir_key: &str, name: &str) -> Result<()> {
+    check_handle_in_dir(f, expected_dir_key, name)?;
+    #[cfg(windows)]
+    {
+        let got = Hub::norm(&final_path_of_handle(f)?);
+        let sep = std::path::MAIN_SEPARATOR;
+        if got != format!("{expected_dir_key}{sep}{}", name.to_lowercase()) {
+            bail!("{name} が、思った場所（フォルダの直下）にありません。読み書きしません");
+        }
     }
     Ok(())
 }
@@ -983,6 +1000,12 @@ thread_local! {
 /// 排他で開いた一時ファイルのハンドルのまま、確かめた company/ フォルダ（のハンドル）を基準に、目的のファイル名へ置き換える
 #[cfg(windows)]
 fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()> {
+    rename_handle_into_dir_opt(tf, dir_handle, name, true)
+}
+
+/// rename_handle_into_dir の本体。replace が false なら、同じ名前がもうあるときは置き換えずに失敗する（指示書の .before-・.changed- への移しで使う）
+#[cfg(windows)]
+fn rename_handle_into_dir_opt(tf: &File, dir_handle: &File, name: &str, replace: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{FILE_RENAME_INFO, FILE_RENAME_INFO_0};
@@ -1007,8 +1030,8 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
         std::ptr::write(
             info,
             FILE_RENAME_INFO {
-                // 4 バイトの共用体を、まるごと初期化する（先頭の 1 バイト＝ReplaceIfExists が 1）
-                Anonymous: FILE_RENAME_INFO_0 { Flags: 1 },
+                // 4 バイトの共用体を、まるごと初期化する（先頭の 1 バイト＝ReplaceIfExists。置き換えるときは 1、置き換えないときは 0）
+                Anonymous: FILE_RENAME_INFO_0 { Flags: u32::from(replace) },
                 RootDirectory: dir_handle.as_raw_handle() as _,
                 FileNameLength: (wide.len() * 2) as u32,
                 FileName: [0],
@@ -1026,27 +1049,47 @@ fn rename_handle_into_dir(tf: &File, dir_handle: &File, name: &str) -> Result<()
 }
 
 /// 検証したハンドルのまま削除する（途中のリンク差し替えで外部ファイルを消さない）
-fn remove_verified_file(p: &Path, expected_dir_key: &str, name: &str) -> Result<()> {
+pub(crate) fn remove_verified_file(p: &Path, expected_dir_key: &str, name: &str) -> Result<()> {
+    remove_verified_file_if(p, expected_dir_key, name, None).map(|_| ())
+}
+
+/// remove_verified_file の本体。want（sha_bytes_hex の指紋）があれば、同じ開いたハンドルで中身を読み、指紋が同じときだけ消す
+/// （指示書の「送れなかったときの消し」：Hub が書いたままのものだけを消す。読むと消すのあいだを空けない）。
+/// 消した・無かったら true、指紋が違う（または want_max バイトを超える）ので消さなかったら false
+pub(crate) fn remove_verified_file_if(p: &Path, expected_dir_key: &str, name: &str, want: Option<(&str, u64)>) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
         use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
         let f = match OpenOptions::new()
-            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES | if want.is_some() { GENERIC_READ } else { 0 })
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(p)
         {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(e) => return Err(e.into()),
         };
-        check_plain_handle(p, &f)?;
+        let size = check_plain_handle(p, &f)?;
         check_handle_in_dir(&f, expected_dir_key, name)?;
+        if let Some((sha, max)) = want {
+            // 指示書の口：フォルダの直下の、その名前そのものか
+            check_handle_is(&f, expected_dir_key, name)?;
+            if size > max {
+                return Ok(false);
+            }
+            let mut buf = Vec::new();
+            (&f).take(max + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > max || sha_bytes_hex(&buf) != sha {
+                return Ok(false);
+            }
+        }
         if !mark_delete_on_handle(&f) {
             bail!("{name} を消せませんでした：{}", std::io::Error::last_os_error());
         }
-        Ok(())
+        Ok(true)
     }
     #[cfg(not(windows))]
     {
@@ -1054,10 +1097,16 @@ fn remove_verified_file(p: &Path, expected_dir_key: &str, name: &str) -> Result<
         match std::fs::symlink_metadata(p) {
             Ok(_) => {
                 check_plain_path(p)?;
+                if let Some((sha, max)) = want {
+                    let b = std::fs::read(p)?;
+                    if b.len() as u64 > max || sha_bytes_hex(&b) != sha {
+                        return Ok(false);
+                    }
+                }
                 std::fs::remove_file(p)?;
-                Ok(())
+                Ok(true)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(e.into()),
         }
     }
@@ -1077,6 +1126,222 @@ fn check_plain_path(p: &Path) -> Result<()> {
     let f = open_no_follow(&mut opts).open(p)?;
     check_plain_handle(p, &f)?;
     Ok(())
+}
+
+/// 確かめたフォルダ（dir。実際の場所が expected_dir_key）の中のファイル（name：1 つの名前）を、一時ファイルを作って置き換える。
+/// リンク・ハードリンク・フォルダの外を指すものには書かない（company/ と、組織のルールのファイル〔orgfile.rs〕が使う）
+pub(crate) fn write_in_dir(dir: &Path, expected_dir_key: &str, name: &str, content: &str) -> Result<()> {
+    // 名前は、区切り・ドライブ・「.」「..」を含まない 1 つの名前だけ（呼ぶ所が増えても、フォルダの外を指させない）
+    check_one_name(name)?;
+    let p = dir.join(name);
+    let existed = match std::fs::symlink_metadata(&p) {
+        Ok(_) => {
+            check_plain_path(&p)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    // 一時ファイルは、乱数の名前で、新しく作る（create_new：あれば失敗する。前もって置かれたリンクを、たどらない）
+    let tmp = dir.join(format!(".{name}.{}.hub-tmp", random_hex(8)));
+    let mut renamed = false;
+    let mut rename_err = String::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        let dir_handle = open_verified_dir(dir, expected_dir_key)?;
+        let mut tf = OpenOptions::new()
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0) // 排他：置き換えまで他プロセスに書き換え・削除させない
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp)?;
+        let check = check_plain_handle(&tmp, &tf).and_then(|_| check_handle_in_dir(&tf, expected_dir_key, name));
+        if let Err(e) = check {
+            mark_delete_on_handle(&tf);
+            return Err(e);
+        }
+        if let Err(e) = tf.write_all(content.as_bytes()) {
+            mark_delete_on_handle(&tf);
+            return Err(e.into());
+        }
+        match rename_handle_into_dir(&tf, &dir_handle, name) {
+            Ok(()) => {
+                // 置き換えたあと、開いたままのハンドルで、実際に company/<name> に入ったかを確かめる（company/ ごと動かされる競合）
+                check_handle_in_dir(&tf, expected_dir_key, name)
+                    .map_err(|e| anyhow::anyhow!("{name} を書いたあとに、場所が変わっていました。中身を確かめてください（{e}）"))?;
+                renamed = true;
+            }
+            Err(e) => {
+                mark_delete_on_handle(&tf);
+                rename_err = e.to_string();
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut tf = open_no_follow(&mut opts).open(&tmp)?;
+        if let Err(e) = check_plain_handle(&tmp, &tf).and_then(|_| tf.write_all(content.as_bytes()).map_err(Into::into)) {
+            drop(tf);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(tf);
+        match std::fs::rename(&tmp, &p) {
+            Ok(()) => renamed = true,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                rename_err = e.to_string();
+            }
+        }
+    }
+    if !renamed {
+        if !existed {
+            // 新しいファイルで、置き換え（名前の変更）を受け付けない場所（クラウドの同期のドライブなど）：
+            // create_new（あれば失敗する。前もって置かれたリンクを、たどらない）で作り、ハンドルで company/ の中かを確かめてから書く
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Foundation::GENERIC_WRITE;
+                use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
+                opts.access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES).share_mode(0);
+            }
+            let mut f = open_no_follow(&mut opts)
+                .open(&p)
+                .map_err(|e| anyhow::anyhow!("{name} を作れませんでした（置き換え：{rename_err}／新しく作る：{e}）"))?;
+            if let Err(e) = check_plain_handle(&p, &f).and_then(|_| check_handle_in_dir(&f, expected_dir_key, name)) {
+                #[cfg(windows)]
+                mark_delete_on_handle(&f);
+                #[cfg(not(windows))]
+                {
+                    drop(f);
+                    let _ = std::fs::remove_file(&p);
+                }
+                return Err(e);
+            }
+            if let Err(e) = f.write_all(content.as_bytes()) {
+                // もとは無かったファイル：途中までのものは残さない
+                #[cfg(windows)]
+                let removed = mark_delete_on_handle(&f);
+                #[cfg(not(windows))]
+                let removed = {
+                    drop(f);
+                    std::fs::remove_file(&p).is_ok()
+                };
+                bail!("{name} を書く途中で失敗しました{}：{e}", if removed { "" } else { "（途中までのファイルが残っている可能性があります）" });
+            }
+        } else {
+        // 置き換えが断られた（同期のフォルダなど）：開いてから、実パスとつながりを確かめて、中身を書き直す
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            opts.share_mode(FILE_SHARE_READ);
+        }
+        let mut f = open_no_follow(&mut opts).open(&p)?;
+        check_plain_handle(&p, &f)?;
+        check_handle_in_dir(&f, expected_dir_key, name)?;
+        // 先に書いてから、余りを切る（書く途中で失敗しても、もとの中身が 0 バイトにならない）
+        f.write_all(content.as_bytes())
+            .and_then(|_| f.set_len(content.len() as u64))
+            .map_err(|e| anyhow::anyhow!("{name} を書き直す途中で失敗しました（新しい中身と古い中身が混ざっている可能性があります）：{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 指示書の置き場（company/tasks/。台帳の指示ごとに Hub が書く。tasks.rs）
+pub const TASKS_DIR: &str = "tasks";
+
+/// SHA-256 の 16 進。字をそろえずに、そのままのバイトで（指示書の指紋。改行の形が変わっても「変わった」と分かるように）
+pub(crate) fn sha_bytes_hex(data: &[u8]) -> String {
+    sha256_bytes(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn check_one_name(n: &str) -> Result<()> {
+    if n.is_empty() || n == "." || n == ".." || n.contains(['/', '\\', ':']) {
+        bail!("ファイルの名前が不正です：{n}");
+    }
+    Ok(())
+}
+
+/// 確かめたフォルダ（dir。実際の場所が expected_dir_key）の中の 1 つの名前（name）を、同じフォルダの中の、まだ無い名前（to）へ移す（指示書の .before-・.changed-）。
+/// リンク（ジャンクション・シンボリックリンク）でも、たどらずに、その名前だけを移す（中身・リンクの先には触らない）。
+/// 守りは write_in_dir と同じ：リンクをたどらない開き方・open_verified_dir・check_handle_in_dir・移したあとの確かめ。移す先がもうあれば、置き換えずに失敗する
+pub(crate) fn move_in_dir(dir: &Path, expected_dir_key: &str, name: &str, to: &str) -> Result<()> {
+    check_one_name(name)?;
+    check_one_name(to)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+        let dir_handle = open_verified_dir(dir, expected_dir_key)?;
+        let f = OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.join(name))?;
+        check_handle_is(&f, expected_dir_key, name)?;
+        rename_handle_into_dir_opt(&f, &dir_handle, to, false)?;
+        check_handle_is(&f, expected_dir_key, to).map_err(|e| anyhow!("{name} を {to} へ移したあとに、場所が変わっていました（{e}）"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected_dir_key;
+        if std::fs::symlink_metadata(dir.join(to)).is_ok() {
+            bail!("{to} がもうあります");
+        }
+        std::fs::symlink_metadata(dir.join(name))?;
+        std::fs::rename(dir.join(name), dir.join(to))?;
+        Ok(())
+    }
+}
+
+/// 確かめたフォルダの中のファイル（name）を読む。リンク・ハードリンク・フォルダの外を指すもの・max バイトを超えるものは断る。無ければ None
+pub(crate) fn read_in_dir(dir: &Path, expected_dir_key: &str, name: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    check_one_name(name)?;
+    let p = dir.join(name);
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) => {
+            if is_link_meta(&m) {
+                bail!("{name} がリンクです。読みません");
+            }
+            if !m.is_file() {
+                bail!("{name} がファイルではありません");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(windows)]
+    open_verified_dir(dir, expected_dir_key)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let f = match open_no_follow(&mut opts).open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let size = check_plain_handle(&p, &f)?;
+    check_handle_is(&f, expected_dir_key, name)?;
+    if size > max {
+        bail!("{name} が大きすぎます");
+    }
+    let mut buf = Vec::new();
+    f.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        bail!("{name} が大きすぎます");
+    }
+    Ok(Some(buf))
 }
 
 #[derive(Default)]
@@ -1266,133 +1531,47 @@ impl Hub {
         Ok(Some(t))
     }
 
+    /// 指示書の置き場 company/tasks/（tasks.rs）：company_dir と同じ検査（作業フォルダの中・登録フォルダの中・リンクでない）に、tasks/ もリンクでないことを足す。
+    /// company/ が無い事業（経営の仕組みが入っていない）には作らない。create なら、tasks/ が無いときに作る（作ったあと、実際の場所でも確かめる）。
+    /// 返すのは（tasks/ の場所、実際の場所の印〔write_in_dir などの expected_dir_key〕）
+    pub(crate) fn company_tasks_dir(&self, b: &Business, create: bool) -> Result<(PathBuf, String)> {
+        let base = self.company_dir(b)?;
+        match std::fs::symlink_metadata(&base) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!("company/ がありません（経営の仕組みが入っていない事業には、指示書を書けません）"),
+            Err(e) => return Err(e.into()),
+        }
+        let sep = std::path::MAIN_SEPARATOR;
+        let key = format!("{}{sep}{TASKS_DIR}", Self::company_dir_key(b));
+        let dir = base.join(TASKS_DIR);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Ok((dir, key));
+                }
+                std::fs::create_dir(&dir)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        self.company_dir(b)?;
+        let st = std::fs::symlink_metadata(&dir)?;
+        if is_link_meta(&st) || !st.is_dir() {
+            bail!("company/tasks/ が、リンク（ジャンクション）かファイルになっています。読み書きしません");
+        }
+        if Hub::key(&dir.to_string_lossy()) != key {
+            bail!("company/tasks/ が、事業の作業フォルダの外を指しています。読み書きしません");
+        }
+        Ok((dir, key))
+    }
+
     fn company_write(&self, b: &Business, name: &str, content: &str) -> Result<()> {
         let dir = self.company_dir(b)?;
         let expected_dir_key = Self::company_dir_key(b);
         std::fs::create_dir_all(&dir)?;
         self.company_dir(b)?; // 作ったあと（実際の場所で）も確かめる
         let p = self.company_path(b, &[name])?;
-        let existed = match std::fs::symlink_metadata(&p) {
-            Ok(_) => {
-                check_plain_path(&p)?;
-                true
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e.into()),
-        };
-        // 一時ファイルは、乱数の名前で、新しく作る（create_new：あれば失敗する。前もって置かれたリンクを、たどらない）
-        let tmp = dir.join(format!(".{name}.{}.hub-tmp", random_hex(8)));
-        let mut renamed = false;
-        let mut rename_err = String::new();
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Foundation::GENERIC_WRITE;
-            use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
-            let dir_handle = open_verified_dir(&dir, &expected_dir_key)?;
-            let mut tf = OpenOptions::new()
-                .create_new(true)
-                .access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES)
-                .share_mode(0) // 排他：置き換えまで他プロセスに書き換え・削除させない
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&tmp)?;
-            let check = check_plain_handle(&tmp, &tf).and_then(|_| check_handle_in_dir(&tf, &expected_dir_key, name));
-            if let Err(e) = check {
-                mark_delete_on_handle(&tf);
-                return Err(e);
-            }
-            if let Err(e) = tf.write_all(content.as_bytes()) {
-                mark_delete_on_handle(&tf);
-                return Err(e.into());
-            }
-            match rename_handle_into_dir(&tf, &dir_handle, name) {
-                Ok(()) => {
-                    // 置き換えたあと、開いたままのハンドルで、実際に company/<name> に入ったかを確かめる（company/ ごと動かされる競合）
-                    check_handle_in_dir(&tf, &expected_dir_key, name)
-                        .map_err(|e| anyhow::anyhow!("{name} を書いたあとに、場所が変わっていました。中身を確かめてください（{e}）"))?;
-                    renamed = true;
-                }
-                Err(e) => {
-                    mark_delete_on_handle(&tf);
-                    rename_err = e.to_string();
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            let mut tf = open_no_follow(&mut opts).open(&tmp)?;
-            if let Err(e) = check_plain_handle(&tmp, &tf).and_then(|_| tf.write_all(content.as_bytes()).map_err(Into::into)) {
-                drop(tf);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(e);
-            }
-            drop(tf);
-            match std::fs::rename(&tmp, &p) {
-                Ok(()) => renamed = true,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    rename_err = e.to_string();
-                }
-            }
-        }
-        if !renamed {
-            if !existed {
-                // 新しいファイルで、置き換え（名前の変更）を受け付けない場所（クラウドの同期のドライブなど）：
-                // create_new（あれば失敗する。前もって置かれたリンクを、たどらない）で作り、ハンドルで company/ の中かを確かめてから書く
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    use windows_sys::Win32::Foundation::GENERIC_WRITE;
-                    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_READ_ATTRIBUTES};
-                    opts.access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES).share_mode(0);
-                }
-                let mut f = open_no_follow(&mut opts)
-                    .open(&p)
-                    .map_err(|e| anyhow::anyhow!("{name} を作れませんでした（置き換え：{rename_err}／新しく作る：{e}）"))?;
-                if let Err(e) = check_plain_handle(&p, &f).and_then(|_| check_handle_in_dir(&f, &expected_dir_key, name)) {
-                    #[cfg(windows)]
-                    mark_delete_on_handle(&f);
-                    #[cfg(not(windows))]
-                    {
-                        drop(f);
-                        let _ = std::fs::remove_file(&p);
-                    }
-                    return Err(e);
-                }
-                if let Err(e) = f.write_all(content.as_bytes()) {
-                    // もとは無かったファイル：途中までのものは残さない
-                    #[cfg(windows)]
-                    let removed = mark_delete_on_handle(&f);
-                    #[cfg(not(windows))]
-                    let removed = {
-                        drop(f);
-                        std::fs::remove_file(&p).is_ok()
-                    };
-                    bail!("{name} を書く途中で失敗しました{}：{e}", if removed { "" } else { "（途中までのファイルが残っている可能性があります）" });
-                }
-            } else {
-            // 置き換えが断られた（同期のフォルダなど）：開いてから、実パスとつながりを確かめて、中身を書き直す
-            let mut opts = OpenOptions::new();
-            opts.read(true).write(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-                opts.share_mode(FILE_SHARE_READ);
-            }
-            let mut f = open_no_follow(&mut opts).open(&p)?;
-            check_plain_handle(&p, &f)?;
-            check_handle_in_dir(&f, &expected_dir_key, name)?;
-            // 先に書いてから、余りを切る（書く途中で失敗しても、もとの中身が 0 バイトにならない）
-            f.write_all(content.as_bytes())
-                .and_then(|_| f.set_len(content.len() as u64))
-                .map_err(|e| anyhow::anyhow!("{name} を書き直す途中で失敗しました（新しい中身と古い中身が混ざっている可能性があります）：{e}"))?;
-            }
-        }
+        write_in_dir(&dir, &expected_dir_key, name, content)?;
         // 書いたあとも、場所を確かめる（検査と書き込みのあいだに、リンクへ差し替えられていないか）
         self.company_dir(b)?;
         if check_plain_path(&p).is_err() {
@@ -2735,7 +2914,7 @@ impl Hub {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::guard::permission_words_in;
     use crate::hub::{By, CreateArgs, Hub, SendOpts};
@@ -2764,7 +2943,7 @@ mod tests {
         .join("\r\n")
     }
 
-    fn mk_co_hub(prefix: &str) -> (Arc<Hub>, PathBuf) {
+    pub(crate) fn mk_co_hub(prefix: &str) -> (Arc<Hub>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("{prefix}{}", random_hex(4)));
         let data_dir = dir.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -3316,6 +3495,7 @@ mod tests {
         let mut lt = LEAD_TOOLS.to_vec();
         lt.sort();
         assert_eq!(lt, vec!["company_get", "company_overview", "directory", "meeting_list", "org_metrics", "org_reports", "whoami"]);
+        assert_eq!(ORDER_READ_TOOL, "order_list");
         let mut ad = AGENT_DEPTS.to_vec();
         ad.sort();
         assert_eq!(ad, vec!["dev", "marketing", "qa", "security"]);
@@ -4471,13 +4651,13 @@ mod tests {
         assert!(hub.identity_text(&sec_of(&hub, &hq_id)).contains("【部門：秘書】"));
         assert!(hub.sender_tag_v(Some(&sid), true).contains("【送信元の部門：秘書／全社（Hub が確かめた送信元）】"));
         assert_eq!(hub.directory(Some(&hq_id), false).iter().find(|x| x["id"] == sid).unwrap()["dept"], "秘書");
-        // 事前の許可は、全体・戦略部門と同じ読むだけのもの
+        // 事前の許可は、全体・戦略部門と同じ読むだけのもの（台帳に役があるので、台帳を読む order_list も）
         hub.start_session(&sid, By::Human).unwrap();
         let args = hub.ptys.mock.lock().as_ref().unwrap().started.iter().find(|(id, _)| id == &sid).unwrap().1.clone();
         let pos = args.iter().position(|x| x == "--allowedTools").expect("--allowedTools");
         let allowed: Vec<&String> = args[pos + 1..].iter().take_while(|x| x.starts_with("mcp__")).collect();
-        assert_eq!(allowed.len(), LEAD_TOOLS.len());
-        for t in LEAD_TOOLS {
+        assert_eq!(allowed.len(), LEAD_TOOLS.len() + 1);
+        for t in LEAD_TOOLS.iter().chain([&ORDER_READ_TOOL]) {
             assert!(allowed.iter().any(|x| **x == format!("mcp__buildersloop-hub__{t}")));
         }
         // 決まり・最初の指示に、確認の画面に使われる語を入れない
