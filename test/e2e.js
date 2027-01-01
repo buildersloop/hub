@@ -155,6 +155,29 @@ public static class W {
   const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
   return String(r.stdout || '').split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 }
+// Windows の終了・再起動・サインアウトのときと同じ知らせ（WM_ENDSESSION〔0x0016〕・終わる＝1）を、この試験で起動した Hub に送る。
+// 送り先は、Hub の隠れた上の段の窓（tao の「Tao Thread Event Target」）。送った窓の数を返す
+function endSession(pid) {
+  const ps = `Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class WE {
+  delegate bool P(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static int Send(uint pid) {
+    int n = 0;
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassNameW(h, c, 64);
+      if (p == pid && c.ToString() == "Tao Thread Event Target") { if (PostMessageW(h, 0x0016, new IntPtr(1), IntPtr.Zero)) n++; } return true; }, IntPtr.Zero);
+    return n;
+  }
+}
+'@
+[WE]::Send(${Number(pid)})`;
+  const r = require('child_process').spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 30000 });
+  return parseInt(String(r.stdout || '').trim(), 10) || 0;
+}
 
 (async () => {
   // いちばん初め：決まったポートが使われていないか確かめる（使われていれば、アプリを起動せずに終わる）
@@ -708,14 +731,137 @@ public static class W {
         fs.writeFileSync(tf, 'e2e の書き換え');
         const t2 = taskOf(JSON.parse(txt(await tcall(hc, 'order_list', { ref: n }))), n);
         check('指示書：書き換えると「変わった」になり、本文は Hub の控えから返す', t2.changed === true && t2.text === body, JSON.stringify(t2).slice(0, 200));
+        // ルール 3：工程の通過は、その工程が始まった（部門長が着手した）あとの、部門長の日報があるときだけ
+        r = await tcall(hc, 'order_update', { ref: n, act: 'pass' });
+        check('ルール 3：日報の無い部門長の通過は断られる', r.isError === true && txt(r) === 'この工程が始まったあとに、今日の日報（daily_report）を書いてから、通過にしてください（ルール 3。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）', txt(r));
+        r = await tcall(hc, 'daily_report', { did: 'e2e：着手した' });
+        check('ルール 3：部門長は自分の日報を出せる', !r.isError, txt(r));
+        r = await tcall(hc, 'order_update', { ref: n, act: 'pass' });
+        check('ルール 3：日報を書いたあとは、通過できる', !r.isError && /工程|社長の確認/.test(txt(r)), txt(r));
         r = await tcall(pc, 'order_update', { ref: n, act: 'cancel' });
         check('指示書：出した社長は、指示を取り消せる（後片付け）', !r.isError, txt(r));
+        // ルール 2：社長は根に印（news）を付けられる。印の付け外しとニュースの事業は、人の画面の口だけ（MCP の道具は無い）
+        if (tools.includes('order_list') && (await inv('org:settings')).value.newsBusiness !== undefined) {
+          r = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e のルール 2', order: { act: 'instruct', business: 'orgapp', title: 'e2e の新しい版', news: 'blog' } });
+          check('ルール 2：印は release・business だけ', r.isError === true && /release/.test(txt(r)), txt(r));
+          r = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e のルール 2', order: { act: 'instruct', business: 'orgapp', title: 'e2e の新しい版', news: 'release' } });
+          const nn = Number((/台帳 #(\d+)/.exec(txt(r)) || [])[1] || 0);
+          const on = async () => ((await inv('org:orders', { ref: nn })).value.orders || []).find((o) => o.id === nn) || {};
+          check('ルール 2：社長の根の指示に、印が付く', !r.isError && nn > 0 && (await on()).news === 'release', txt(r));
+          check('ルール 2：MCP に、印やニュースの事業を変える道具は無い', !tools.some((x) => /news/i.test(x)));
+          const bad = await inv('org:setNews', 'e2e-no-such');
+          const good = await inv('org:setNews', 'orgapp');
+          const ls = JSON.parse(txt(await tcall(pc, 'order_list', {})));
+          check('ルール 2：ニュースの事業は人の画面で決め（無い事業は断る）、MCP の order_list で読める', bad.ok === false && good.ok === true && ls.settings.newsBusiness === 'orgapp', JSON.stringify(ls.settings || {}).slice(0, 200));
+          // 決裁箱の行は、Hub の側で絞る（作れなかった・途中で止まった根だけ。印の数と同じ判定。開いている根は入らない）
+          const stuck = await inv('org:orders', { newsStuck: true, limit: 300 });
+          const bdg = await inv('company:badge');
+          const rows = (stuck.value && stuck.value.orders) || [];
+          check('ルール 2：決裁箱の行（newsStuck）は、印の数と同じで、開いている根を入れない',
+            stuck.ok === true && bdg.ok === true && rows.length === bdg.value.news && !rows.some((o) => o.id === nn) && rows.every((o) => o.kind === 'root' && o.news && o.newsError && !o.newsOrder && !o.newsMaking),
+            JSON.stringify({ n: rows.length, badge: bdg.value && bdg.value.news }));
+          const off = await inv('org:orderNews', nn, '');
+          check('ルール 2：持ち主は、画面で印を外せる', off.ok === true && (await on()).news === '', JSON.stringify(off).slice(0, 200));
+          await inv('org:setNews', '');
+          r = await tcall(pc, 'order_update', { ref: nn, act: 'cancel' });
+          check('ルール 2：後片付け（社長が取り消す）', !r.isError, txt(r));
+        } else console.log('SKIP ルール 2（道具が無い版）');
         await pc.close(); await hc.close();
       }
       for (const id of [ORG.pres, ORG.head]) await inv('session:stop', id);
       fs.rmSync(path.join(WORK, 'company'), { recursive: true, force: true });
       ui.close();
     }
+  }
+
+  // ---- タスクの一覧の名前（BACKLOG.md → TASK.md）：前の名前のままでも読める。名前を変える・戻すのは人の画面だけ。両方あるときは、決裁箱に差を出して断る
+  if (rustNow && tools.includes('company_get')) {
+    check('タスクの一覧：名前を変える・戻す・ようすを見る道具は、AI には無い', !tools.some((n) => /task_?(file|rename|restore|move)/i.test(n)), tools.filter((n) => /task/i.test(n)).join(','));
+    const ui = ship ? null : await screen();
+    if (ship) console.log('SKIP タスクの一覧の名前を変える・戻す（画面を使うので、試験用の版で確かめる）');
+    else if (ui) {
+      const co = path.join(WORK, 'company'), nf = path.join(co, 'TASK.md'), of = path.join(co, 'BACKLOG.md');
+      const inv = (ch, ...a) => ui.ev(`window.hub.invoke(${[ch, ...a].map((x) => JSON.stringify(x)).join(',')})`);
+      const got = async () => JSON.parse(txt(await call('company_get', { business: 'orgapp' })));
+      const until = async (f) => { for (let i = 0; i < 40; i++) { if (await f()) return true; await sleep(250); } return false; };
+      const press = (t) => ui.ev(`(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(t)}); if (!b) return false; b.click(); return true; })()`);
+      const body = '# 一覧\r\n\r\n## 未着手\r\n- [ ] [dev] P1 e2e の前の名前の行（2026-12-31）\r\n';
+      fs.mkdirSync(co, { recursive: true });
+      fs.writeFileSync(of, body);
+      let g = await got();
+      check('タスクの一覧：BACKLOG.md だけの事業も、そのまま読める', g.taskFile === 'BACKLOG.md' && g.taskBoth === false && g.counts.todo === 1, JSON.stringify(g.counts));
+      await ui.ev('window.__confirm = window.confirm; window.confirm = (t) => { window.__asked = t; return true; }; openCompany("orgapp")');
+      let ok = await until(() => press('TASK.md に名前を変える…')) && await until(() => fs.existsSync(nf));
+      check('タスクの一覧：画面のボタンで TASK.md に変わり、中身は同じ（押す前に、組織のルールと CLAUDE.md の字を確かめる文が出る）', ok && !fs.existsSync(of) && fs.readFileSync(nf, 'utf8') === body && /組織のルール/.test(await ui.ev('window.__asked')));
+      g = await got();
+      check('タスクの一覧：変えたあとも、AI の道具で同じ行が読める', g.taskFile === 'TASK.md' && g.counts.todo === 1, JSON.stringify(g.counts));
+      fs.writeFileSync(of, body.replace('前の名前の行', '作り直された行'));
+      await ui.ev('openCompany("all")');
+      ok = await until(() => ui.ev('!!document.querySelector("[data-taskboth=orgapp]")'));
+      const box = ok ? await ui.ev('document.querySelector("[data-taskboth=orgapp]").textContent') : '';
+      check('タスクの一覧：両方あるときは、決裁箱に差つきで出る', /両方があります/.test(box) && /作り直された行/.test(box), box.slice(0, 200));
+      const rs = [await inv('company:taskRename', 'orgapp'), await inv('company:taskRestore', 'orgapp')];
+      check('タスクの一覧：両方あるときは、変える・戻すを断り、どちらのファイルも変えない', rs.every((r) => r && r.ok === false && /もうあります/.test(r.error)) && fs.readFileSync(nf, 'utf8') === body && fs.readFileSync(of, 'utf8').includes('作り直された行'), JSON.stringify(rs));
+      fs.unlinkSync(of);
+      await ui.ev('openCompany("orgapp")');
+      ok = await until(() => press('BACKLOG.md に戻す…')) && await until(() => fs.existsSync(of));
+      check('タスクの一覧：画面のボタンで BACKLOG.md に戻る（中身は同じ）', ok && !fs.existsSync(nf) && fs.readFileSync(of, 'utf8') === body);
+      await ui.ev('window.confirm = window.__confirm; true');
+      fs.rmSync(co, { recursive: true, force: true });
+      ui.close();
+    } else check('タスクの一覧：画面につながる', false);
+  }
+
+  // ---- 事業ごとの方針（各事業の GOALS.md → 全社の GOALS.md の節）：下書きを差つきで見て、画面のボタンでまとめる・戻す
+  if (rustNow && tools.includes('company_get')) {
+    check('事業ごとの方針：まとめる・戻す・下書きの道具は、AI には無い', !tools.some((n) => /goals/i.test(n)), tools.filter((n) => /goal/i.test(n)).join(','));
+    const ui = ship ? null : await screen();
+    if (ship) console.log('SKIP 事業ごとの方針にまとめる・戻す（画面を使うので、試験用の版で確かめる）');
+    else if (ui) {
+      const inv = (ch, ...a) => ui.ev(`window.hub.invoke(${[ch, ...a].map((x) => JSON.stringify(x)).join(',')})`);
+      const got = async () => JSON.parse(txt(await call('company_get', { business: 'goalsapp' })));
+      const until = async (f) => { for (let i = 0; i < 40; i++) { if (await f()) return true; await sleep(250); } return false; };
+      const press = (t) => ui.ev(`(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(t)}); if (!b) return false; b.click(); return true; })()`);
+      const boxText = () => ui.ev('(document.querySelector("[data-co=goalsmerge]") || {}).textContent || ""');
+      // 全社の事業は、下地の orghq（作業フォルダは WORK）。まとめる事業は、自分のフォルダを持つ作りものを 1 つ足す
+      const hq = path.join(WORK, 'company', 'GOALS.md'), app = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-goals-'));
+      const co = path.join(app, 'company'), gf = path.join(co, 'GOALS.md');
+      for (const d of [co, path.dirname(hq)]) fs.mkdirSync(d, { recursive: true });
+      const body = '# GOALS\r\n\r\n## 今期\r\ne2e の事業の目標\r\n';
+      fs.writeFileSync(gf, body);
+      const mk = await inv('business:upsert', { id: 'goalsapp', name: 'e2e の事業', cwd: app });
+      check('事業ごとの方針：試す事業を用意する', mk.ok, JSON.stringify(mk).slice(0, 300));
+      await inv('company:setGoals', 'orghq', '# 全社\n\n## 重点\ne2e の重点\n', '');
+      await ui.ev('window.__confirm = window.confirm; window.__alert = window.alert; window.confirm = (t) => { window.__asked = t; return true; }; window.alert = (t) => { window.__alerted = t; }; openCompany("orghq")');
+      let ok = await until(async () => /goalsapp/.test(await boxText()));
+      // goalsapp だけを選ぶ（ほかの事業の目標には触らない）
+      await ui.ev(`document.querySelectorAll('[data-co=goalsmerge] .coitem').forEach((r) => { const c = r.querySelector('input'); if (c) c.checked = r.textContent.includes('（goalsapp）'); })`);
+      ok = ok && await press('下書きを作る') && await until(async () => /\+ e2e の事業の目標/.test(await boxText()));
+      check('事業ごとの方針：下書きが、いまの全社の目標との差つきで出る（まだ何も変わらない）', ok && fs.readFileSync(gf, 'utf8') === body && !/### goalsapp/.test(fs.readFileSync(hq, 'utf8')), (await boxText()).slice(0, 300));
+      ok = await press('保存してまとめる…') && await until(() => !fs.existsSync(gf));
+      const kept = fs.readdirSync(co).filter((n) => /^GOALS\.md\.merged-\d{8}$/.test(n));
+      check('事業ごとの方針：保存すると、事業の GOALS.md は名前が変わって残る（中身は同じ）', ok && kept.length === 1 && fs.readFileSync(path.join(co, kept[0]), 'utf8') === body && /e2e の重点[\s\S]*### goalsapp/.test(fs.readFileSync(hq, 'utf8')), fs.readdirSync(co).join(','));
+      let g = await got();
+      check('事業ごとの方針：AI の道具は、全社の目標の節を返す', g.goalsSource === 'hq-section' && g.goalsVerified === true && /e2e の事業の目標/.test(g.goals), JSON.stringify([g.goalsSource, g.goalsVerified, g.goals, g.goalsNote]));
+      fs.appendFileSync(hq, '\n画面の外の書き足し\n');
+      g = await got();
+      check('事業ごとの方針：全社の目標が画面の外で変わったら、本文を渡さず「未確認」だけ', g.goals === '' && g.goalsVerified === false && /未確認/.test(g.goalsNote), JSON.stringify([g.goals, g.goalsNote]));
+      fs.writeFileSync(gf, '作り直した目標');
+      await ui.ev('openCompany("goalsapp")');
+      ok = await until(async () => /使っていません/.test(await ui.ev('document.body.textContent')));
+      const rs = await inv('company:goalsRestore', ['goalsapp']);
+      check('事業ごとの方針：作り直された GOALS.md は、画面に出し、戻すときも上書きしない', ok && rs.ok && rs.value.restored[0].ok === false && fs.readFileSync(gf, 'utf8') === '作り直した目標', JSON.stringify(rs));
+      fs.unlinkSync(gf);
+      await ui.ev('openCompany("goalsapp")');
+      check('事業ごとの方針：まとめて GOALS.md が無くなった事業の画面に、方針の節が出る', await until(async () => /この事業の方針（全社の GOALS\.md/.test(await ui.ev('document.body.textContent')) && !/まだ経営のファイル/.test(await ui.ev('document.body.textContent'))));
+      ok = await until(() => press('事業の GOALS に戻す…')) && await until(() => fs.existsSync(gf));
+      g = await got();
+      check('事業ごとの方針：画面のボタンで、事業の GOALS.md に戻る（中身は同じ）', ok && fs.readFileSync(gf, 'utf8') === body && g.goalsSource === undefined, fs.readdirSync(co).join(','));
+      await ui.ev('window.confirm = window.__confirm; window.alert = window.__alert; true');
+      await inv('business:archive', 'goalsapp', true);
+      for (const d of [app, path.dirname(hq)]) fs.rmSync(d, { recursive: true, force: true });
+      ui.close();
+    } else check('事業ごとの方針：画面につながる', false);
   }
 
   // ---- 組織のルールのファイル：人が「置く」を押した事業の作業フォルダにだけ書き、書き換えられていたら、起こす前に止める（画面が要る）
@@ -836,6 +982,97 @@ public static class W {
   }
 
   proc.kill();
+
+  // ---- 前回、Hub が正しく終わらなかったとき（#225。Rust 版）：いまの強制終了（proc.kill）が「落ちた形」。
+  // 生きている印が残り、動いていたセッションに印がある → 次の起動で、押すまで何も起こさず、画面で聞く → ふつうに閉じれば、次は聞かない
+  if (rustNow) {
+    const mark = path.join(ud, 'hub-running.json');
+    const hubJson = () => JSON.parse(fs.readFileSync(path.join(ud, 'hub.json'), 'utf8'));
+    // MCP には、いまの合言葉でつなぐ（前の確かめで、人の画面から作り直していることがあるため）
+    await sleep(2000);
+    const keys = fs.existsSync(mark) ? Object.keys(JSON.parse(fs.readFileSync(mark, 'utf8'))).sort().join(',') : '';
+    const was = hubJson().sessions.filter((x) => x.runningSince && !x.archived).map((x) => x.id);
+    check('落ちた形：生きている印（時刻と件数だけ）が残り、動いていたセッションに印がある', keys === 'aliveAt,running,startedAt' && was.length > 0, `印：${keys}／動いていた：${was.length}`);
+    const launch = async () => {
+      const p = spawn(electron, [], { env: { ...process.env, PATH: fakeBin + path.delimiter + process.env.PATH, BL_HUB_TEST: '1', BL_HUB_USERDATA: ud, BL_HUB_PORT: String(PORT), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}` }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let l = '';
+      p.stdout.on('data', (d) => l += d);
+      p.stderr.on('data', (d) => l += d);
+      for (let i = 0; i < 60 && !/\[hub\] ready/.test(l); i++) await sleep(500);
+      return { p, ready: /\[hub\] ready/.test(l) };
+    };
+    const modalText = async () => {
+      const ui = ship ? null : await screen();
+      if (!ui) return null;
+      let t = '';
+      for (let i = 0; i < 20; i++) { t = await ui.ev("(() => { const m = document.querySelector('#modal'); return m && !m.classList.contains('hidden') ? m.textContent : ''; })()"); if (t) break; await sleep(300); }
+      ui.close();
+      return t;
+    };
+    let h = await launch();
+    check('落ちたあとの起動：アプリが起動する', h.ready);
+    await sleep(3000);
+    const c2 = new Client({ name: 'e2e-crash', version: '1.0.0' });
+    await c2.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
+    const list = JSON.parse(txt(await c2.callTool({ name: 'session_list', arguments: {} })));
+    await c2.close();
+    check('落ちたあとの起動：押さなければ、どのセッションも起こさない', list.every((x) => x.status !== 'running'), list.filter((x) => x.status === 'running').map((x) => x.name).join(','));
+    const after = hubJson().sessions.filter((x) => was.includes(x.id));
+    check('落ちたあとの起動：動いていたセッションの終わりの記録が「Hub が正しく終わらなかった」になり、印は消える', after.length === was.length && after.every((x) => x.lastExit && x.lastExit.reason === 'hub-crash' && !x.runningSince), JSON.stringify(after.map((x) => x.lastExit && x.lastExit.reason)));
+    const shown = await modalText();
+    let resumed = [];
+    if (shown !== null) check('落ちたあとの起動：画面で、止まったセッションの再開を聞く', shown.includes('前回、Hub が正しく終わりませんでした') && shown.includes(`セッション ${was.length} 件`), shown.slice(0, 200));
+    // 押すと、選んだもの（既定は課長・課員でないもの）だけを、実際に再開する（試験用の版の画面で押す）
+    if (shown) {
+      const ui = await screen();
+      const picked = ui ? await ui.ev("(() => { const n = [...document.querySelectorAll('#modal .crash-row input')].filter((b) => b.checked).length; const go = [...document.querySelectorAll('#modal button')].find((b) => /選んだ \\d+ 件を再開/.test(b.textContent)); if (!go || !n) return 0; go.click(); return n; })()") : 0;
+      if (ui) ui.close();
+      let running = [];
+      const c3 = new Client({ name: 'e2e-crash-resume', version: '1.0.0' });
+      await c3.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
+      for (let i = 0; i < 40; i++) { running = JSON.parse(txt(await c3.callTool({ name: 'session_list', arguments: {} }))).filter((x) => x.status === 'running').map((x) => x.id); if (running.length >= picked && picked) break; await sleep(500); }
+      await c3.close();
+      resumed = running;
+      check('落ちたあとの起動：押すと、選んだものだけを再開する', picked > 0 && running.length === picked && running.every((id) => was.includes(id)), `選んだ：${picked}／動いている：${running.length}`);
+    }
+    // ふつうに閉じる（窓を閉じる知らせ。強制終了ではない）
+    require('child_process').spawnSync('taskkill', ['/PID', String(h.p.pid)]);
+    let gone = false;
+    for (let i = 0; i < 40 && !gone; i++) { await sleep(500); gone = h.p.exitCode !== null; }
+    check('ふつうに閉じると、生きている印を消す', gone && !fs.existsSync(mark), `終わった：${gone}／印：${fs.existsSync(mark)}`);
+    if (resumed.length) {
+      const ends = hubJson().sessions.filter((x) => resumed.includes(x.id)).map((x) => (x.lastExit || {}).reason);
+      check('ふつうに閉じると、再開したセッションの終わりの記録は「アプリを閉じた」', ends.length === resumed.length && ends.every((r) => r === 'app-quit'), JSON.stringify(ends));
+    }
+    if (!gone) h.p.kill();
+    await sleep(2000);
+    h = await launch();
+    const shown2 = await modalText();
+    check('ふつうに閉じたあとの起動：再開を聞かない', h.ready && (shown2 === null || shown2 === ''), String(shown2).slice(0, 200));
+    // Windows の終了・再起動・サインアウト（WM_ENDSESSION）で閉じたときも、ふつうの終わり：印を消し、動いていたセッションは「アプリを閉じた」
+    {
+      const c4 = new Client({ name: 'e2e-endsession', version: '1.0.0' });
+      await c4.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${hubJson().settings.token}` } } }));
+      const biz = hubJson().businesses.find((b) => !b.archived).id;
+      const sx = JSON.parse(txt(await c4.callTool({ name: 'session_create', arguments: { business: biz, name: 'Windows の終了の試し' } })));
+      let up = false;
+      for (let i = 0; i < 40 && !up; i++) { await sleep(500); up = JSON.parse(txt(await c4.callTool({ name: 'session_list', arguments: {} }))).some((x) => x.id === sx.id && x.status === 'running'); }
+      await c4.close();
+      await sleep(1500);   // 生きている印に、動いているセッションの印が付くまで
+      const sent = endSession(h.p.pid);
+      let gone2 = false;
+      for (let i = 0; i < 40 && !gone2; i++) { await sleep(500); gone2 = h.p.exitCode !== null; }
+      const sj = hubJson().sessions.find((x) => x.id === sx.id) || {};
+      check('Windows の終了の知らせで閉じると、生きている印を消し、動いていたセッションは「アプリを閉じた」になる', up && sent > 0 && gone2 && h.p.exitCode === 0 && !fs.existsSync(mark) && (sj.lastExit || {}).reason === 'app-quit' && !sj.runningSince,
+        `起動：${up}／送った窓：${sent}／終わった：${gone2}（${h.p.exitCode}）／印：${fs.existsSync(mark)}／終わりの記録：${JSON.stringify(sj.lastExit || null)}`);
+      if (!gone2) h.p.kill();
+      await sleep(2000);
+      h = await launch();
+      const shown3 = await modalText();
+      check('Windows の終了のあとの起動：再開を聞かない', h.ready && (shown3 === null || shown3 === ''), String(shown3).slice(0, 200));
+    }
+    h.p.kill();
+  }
   page.close();
   console.log(`\n${pass} passed, ${fail} failed   出力：${OUT}`);
   if (fail) console.log('--- アプリのログ（末尾） ---\n' + log.slice(-1500));

@@ -241,6 +241,16 @@ pub struct CompanyGoalRec {
     pub at: i64,
 }
 
+/// 事業の目標を、全社の GOALS.md の節にまとめた記録（hub.json の goalsMerged。goals.rs）：いつ・事業の GOALS.md を変えた名前（空なら、名前は変えていない）
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalsMerged {
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub file: String,
+}
+
 /// 組織のルールのファイル（hub.json の orgRuleFiles。orgfile.rs）：Hub が書いた中身の指紋・時刻・書いたフォルダ
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -324,6 +334,11 @@ fn lenient_company_goals<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Str
         }
     }
     Ok(out)
+}
+/// 読めない値があっても、まとめた事業だったことは残す（黙って、前の事業の目標に戻さない）
+fn lenient_goals_merged<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, GoalsMerged>, D::Error> {
+    let Value::Object(map) = Value::deserialize(d)? else { return Ok(BTreeMap::new()) };
+    Ok(map.into_iter().filter(|(_, v)| v.is_object()).map(|(k, v)| (k, serde_json::from_value(v).unwrap_or_default())).collect())
 }
 /// 指紋かフォルダの無いものは、捨てる
 fn lenient_org_rule_files<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, OrgRuleFile>, D::Error> {
@@ -483,6 +498,9 @@ pub struct Data {
     /// 経営：人が画面で保存・確認した目標のハッシュ（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_goals")]
     pub company_goals: BTreeMap<String, CompanyGoalRec>,
+    /// 経営：目標を、全社の GOALS.md の「事業ごとの方針」の節にまとめた事業（事業の id → 記録。goals.rs）。人が画面で押した事業だけ
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_goals_merged")]
+    pub goals_merged: BTreeMap<String, GoalsMerged>,
     /// 組織のルールのファイル（事業の id → Hub が書いたもの。orgfile.rs）。人が画面で「置く」を押した事業だけ
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_org_rule_files")]
     pub org_rule_files: BTreeMap<String, OrgRuleFile>,
@@ -551,6 +569,9 @@ pub struct Settings {
     /// 経営：全体・戦略の事業の id。人が画面で決める
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub hq_business: String,
+    /// 経営：ルール 2（#461 PR 5）のニュースの案を作る事業の id。人が画面で決める（IPC の org:setNews。MCP は読むだけ）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub news_business: String,
     /// 経営：AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62）。人が画面で決める（MCP は読むだけ）
     #[serde(default, skip_serializing_if = "AgentLimits::is_empty", deserialize_with = "lenient")]
     pub agent_limits: AgentLimits,
@@ -751,9 +772,17 @@ pub struct Order {
     pub result: String,
     #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "lenient_limit")]
     pub returns: u32,
-    /// 結びつけた BACKLOG の行（データ）
+    /// 結びつけた、タスクの一覧（TASK.md）の行（データ。欄の名前は前のまま）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub backlog: String,
+    /// 根だけ：ルール 2 の印（release＝新しい版・business＝新しい事業・空）。付けるのは、根を出す社長と、持ち主（画面）
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub news: String,
+    /// 根だけ：ルール 2 で Hub が作った指示の番号（作ったら、2 度は作らない）と、作れなかった理由（決裁箱に出す。作り直さない）
+    #[serde(default, skip_serializing_if = "is_zero_u64", deserialize_with = "lenient")]
+    pub news_order: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
+    pub news_error: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_vec")]
     pub history: Vec<OrderEvent>,
     /// 止まっている印（Hub の見回りが付ける。理由の種類）と、付けた時刻
@@ -768,6 +797,10 @@ pub struct Order {
     /// 段階（state）が、最後に変わった時刻（止まりの印に使う）
     #[serde(default, deserialize_with = "lenient_ms")]
     pub state_at: i64,
+    /// 根だけ：いまの工程が始まった時刻（最初の工程は着手、2 つ目からと社長の確認は、前の工程の通過）。ルール 3 の「工程が始まったあとの日報」に使う。
+    /// 前の版で記録した根には無い（0。そのときは history から取る）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub gate_at: i64,
     /// 指示書（tasks.rs）：事業の作業フォルダからの相対のパス（company\tasks\<番号>_TASK.md）と、いまの中身の指紋（sha256）。本文は hub.json に入れない（Hub の控えは org/tasks/<番号>.md）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub task_path: String,
@@ -1557,6 +1590,7 @@ mod tests {
         assert_eq!(back["settings"]["hqBusiness"], "hq");
         assert_eq!(back["companyLedger"][0]["action"], "approved");
         assert_eq!(back["companyGoals"]["a"]["hash"], "abc");
+        assert!(back.get("goalsMerged").is_none(), "まとめた事業が無ければ、書かない（前の版の hub.json と同じ形）");
         assert_eq!(back["companyStops"]["a"]["at"], 3000);
         assert_eq!(back["companyGlobalStop"]["at"], 4000);
         assert_eq!(back["sessions"][0]["dept"], "hq");

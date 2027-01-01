@@ -28,6 +28,14 @@ fn opt_s(a: &[Value], i: usize) -> String {
 fn obj(a: &[Value], i: usize) -> Map<String, Value> {
     a.get(i).and_then(|v| v.as_object()).cloned().unwrap_or_default()
 }
+/// 事業の id の並び。無い（null）なら None（＝全部）。形が違えば断る（「全部」と取り違えない）
+fn opt_ids(a: &[Value], i: usize) -> Result<Option<Vec<String>>> {
+    match a.get(i) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(l)) => l.iter().map(|x| x.as_str().map(String::from).ok_or_else(|| anyhow!("事業の id（文字列）の並びが必要です"))).collect::<Result<Vec<_>>>().map(Some),
+        _ => Err(anyhow!("事業の id の並びが必要です")),
+    }
+}
 /// 台帳の番号（数・"12"・"#12"）
 fn order_no(a: &[Value], i: usize) -> Result<u64> {
     let n = match a.get(i) {
@@ -123,6 +131,16 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.create_session(args, By::Human)?
         }
         "session:start" => hub.start_session(&s(a, 0)?, By::Human)?,
+        // 前回、Hub が正しく終わらなかったとき（#225）：止まったセッションの再開は、人が画面で押したときだけ（MCP の道具は無い）
+        "session:crashInfo" => hub.crash_info(),
+        "session:crashResume" => {
+            let ids: Vec<String> = a.first().and_then(|v| v.as_array()).map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            hub.crash_resume(&ids)
+        }
+        "session:crashDismiss" => {
+            hub.crash_dismiss();
+            Value::Null
+        }
         "session:stop" => {
             hub.stop_session(&s(a, 0)?);
             Value::Null
@@ -373,6 +391,12 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.company_set_goals(&s(a, 0)?, text, a.get(2).and_then(|v| v.as_str()))?
         }
         "company:ackGoals" => hub.company_acknowledge_goals(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
+        // 全社の必ず守るルール（RULES.md。crules.rs）：保存して確かめる・いまのファイルを確かめる。人の画面だけ（MCP からは呼ばない。不変条件 16）
+        "company:setRules" => {
+            let text = a.first().and_then(|v| v.as_str()).ok_or_else(|| anyhow!("全社のルールの内容（文字列）が必要です"))?;
+            hub.company_set_rules(text, a.get(1).and_then(|v| v.as_str()))?
+        }
+        "company:ackRules" => hub.company_ack_rules(a.first().and_then(|v| v.as_str()))?,
         "company:approve" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), true)?,
         "company:reject" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), false)?,
         "company:acknowledge" => hub.company_acknowledge(&s(a, 0)?, &opt_s(a, 1))?,
@@ -386,6 +410,19 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             let o = obj(a, 1);
             hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?
         }
+        // 事業の目標を、全社の GOALS.md の「事業ごとの方針」の節にまとめる：下書き（読むだけ）・まとめる・戻す。人の画面だけ（MCP からは呼ばない。不変条件 16）
+        "company:goalsDraft" => hub.company_goals_draft(opt_ids(a, 0)?.as_deref())?,
+        "company:goalsMerge" => {
+            // 中身が無い（届いていない）ときは、空で上書きしない
+            let items = a.get(2).and_then(|v| v.as_array()).ok_or_else(|| anyhow!("まとめる事業の並びが必要です"))?;
+            let items = items.iter().map(|x| Ok((s(&[x["id"].clone()], 0)?, s(&[x["sha"].clone()], 0)?))).collect::<Result<Vec<_>>>()?;
+            hub.company_goals_merge(&s(a, 0)?, &s(a, 1)?, &items, By::Human)?
+        }
+        "company:goalsRestore" => hub.company_goals_restore(opt_ids(a, 0)?.as_deref(), By::Human)?,
+        // タスクの一覧の名前（BACKLOG.md → TASK.md）：ようすを見る・変える・戻す。人の画面だけ（MCP からは呼ばない。不変条件 16）
+        "company:taskFiles" => hub.company_task_files(&s(a, 0)?)?,
+        "company:taskRename" => hub.company_task_rename(&s(a, 0)?, By::Human)?,
+        "company:taskRestore" => hub.company_task_restore(&s(a, 0)?, By::Human)?,
         "company:setStop" => hub.company_set_stop(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(false), a.get(2).and_then(|v| v.as_bool()).unwrap_or(false))?,
         "company:setGlobalStop" => hub.company_set_global_stop(a.first().and_then(|v| v.as_bool()).unwrap_or(false), a.get(1).and_then(|v| v.as_bool()).unwrap_or(false)),
         "company:install" => hub.company_install(&s(a, 0)?)?,
@@ -420,6 +457,9 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "org:orders" => hub.order_list_for_screen(a.first().filter(|v| v.is_object()).unwrap_or(&json!({ "state": "all", "limit": 300 }))),
         "org:orderCancel" => hub.order_cancel_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
         "org:orderMemo" => hub.order_memo_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
+        // ルール 2（#461 PR 5）：根の印の付け外しと、ニュースの事業（人の画面だけ）
+        "org:orderNews" => hub.order_news_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
+        "org:setNews" => hub.org_set_news(&opt_s(a, 0), By::Human)?,
         // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。
         "session:launchGet" => hub.launch_info(&s(a, 0)?)?,
         "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
@@ -448,6 +488,10 @@ mod tests {
         assert!(allowed("chatlog:read"));
         assert!(allowed("company:overview"));
         assert!(allowed("company:approve"));
+        assert!(allowed("company:taskRename"));
+        assert!(allowed("company:goalsMerge"));
+        assert!(allowed("company:goalsRestore"));
+        assert!(allowed("company:taskRestore"));
         assert!(allowed("session:dept"));
         assert!(allowed("session:launchGet"));
         assert!(allowed("company:startSecretary"));
@@ -466,6 +510,8 @@ mod tests {
         assert!(allowed("org:orders"));
         assert!(allowed("org:orderCancel"));
         assert!(allowed("org:orderMemo"));
+        assert!(allowed("org:orderNews"));
+        assert!(allowed("org:setNews"));
         assert!(allowed("business:pendingList"));
         for ch in crate::meetings::IPC {
             assert!(allowed(ch), "{ch}");

@@ -821,7 +821,7 @@ impl Hub {
         // 自己紹介を渡せないとき：部門の決まりを、最初の指示に入れる（役の節は、名前〔AI が付けたもの〕を省く）
         let rules_prefix = |s: &Session| -> String {
             if identity_off || !safe_arg_path(&probe) {
-                format!("{}{}\n\n---\n\n", self.rules_text_for(s, false).trim(), org_rules_block(&org))
+                format!("{}{}{}\n\n---\n\n", self.rules_text_for(s, false).trim(), org_rules_block(&org), self.company_rules_block())
             } else {
                 String::new()
             }

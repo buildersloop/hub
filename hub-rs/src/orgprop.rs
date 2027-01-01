@@ -1428,7 +1428,7 @@ impl Hub {
             let Ok(b) = self.company_biz(&it.business) else { continue };
             installed.entry(b.id.clone()).or_insert_with(|| self.company_installed(&b));
             if it.kind == "goals" && !goals.contains_key(&b.id) {
-                goals.insert(b.id.clone(), self.company_read_for_edit(&b, &["GOALS.md"]).map_err(|e| e.to_string()));
+                goals.insert(b.id.clone(), self.assert_goals_here(&b).and_then(|_| self.company_read_for_edit(&b, &["GOALS.md"])).map_err(|e| e.to_string()));
             }
         }
         let running = |id: &str| self.ptys.is_running(id);
@@ -1582,6 +1582,7 @@ impl Hub {
             }
             if it.kind == "goals" {
                 let b = self.company_biz(&it.business)?;
+                self.assert_goals_here(&b).map_err(|e| anyhow!("項目 {n}：{e}"))?;
                 let cur = self.company_read_for_edit(&b, &["GOALS.md"]).map_err(|e| anyhow!("項目 {n}：{e}"))?;
                 match cur {
                     Some(c) => it.base = sha(&c),
