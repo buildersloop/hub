@@ -913,7 +913,8 @@ impl Hub {
                     on_give_up: Some(Box::new(move |why| {
                         h2.delivering.lock().remove(&id2);
                         if why == "prompt" {
-                            h2.notice(&format!("「{name}」に、組織のルールを知らせられませんでした（確認の画面が出たままでした）。確認に答えてから、もう一度押してください"));
+                            let (why, how) = h2.prompt_block_words(&id2);
+                            h2.notice(&format!("「{name}」に、組織のルールを知らせられませんでした（{why}）。{how}、もう一度押してください"));
                         }
                     })),
                     ..Default::default()

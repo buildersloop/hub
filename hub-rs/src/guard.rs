@@ -16,9 +16,11 @@ static CTRL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\
 // 画面を消す制御（ESC[2J・別の画面への切り替え ESC[?1049h・ESC c）より前の文字は、もう画面に無い。最後のものより後だけを見る。
 // ESC[3J は、さかのぼりの記録だけを消すので、切れ目にしない。切れ目のあとに ESC[?1049l（元の画面へ戻る）があれば、全体を読む（安全な側）。
 static CLEAR_SCREEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1b\[\?1049h|\x1bc").unwrap());
-// 別の画面との切り替え（入る h・出る l）
+// 端末の再現を作り直したあとに使う「画面を全部消した所」：別の画面に入っていない時の ESC[2J・ESC c だけ（ESC[?1049h・ESC[3J は所にしない）
+static FULL_CLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1bc").unwrap());
+// 別の画面の出入り（入る h・出る l）。ESC c（端末を初めに戻す）は、元の画面に戻る
 static ALT_SWITCH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)[hl]").unwrap());
-static ALT_EXIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)l").unwrap());
+static ALT_OR_RESET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)([hl])|\x1bc").unwrap());
 
 pub fn after_last_clear(s: &str) -> &str {
     let mut end: Option<usize> = None;
@@ -140,21 +142,25 @@ pub fn permission_prompt_anywhere(text: &str) -> bool {
     !first_hit(text).is_empty()
 }
 
-/// 最後に画面を全部消した所より後の字。所は、決まった並び（ESC[2J・ESC c・別の画面へ入る ESC[?1049h）だけで決める。
-/// 並びが無いとき・所のあとに元の画面へ戻る制御があるときは None（戻った画面には、所より前の字が残りうる）
-pub fn after_full_clear(s: &str) -> Option<&str> {
-    let t = &s[CLEAR_SCREEN.find_iter(s).last()?.end()..];
-    (!leaves_alt_screen(t)).then_some(t)
+/// 最後に画面を全部消した所（ESC[2J・ESC c の後ろの位置）。決まった並びだけで決める（ESC[?1049h・ESC[3J・ほかの字は所にしない）。
+/// 別の画面の中の ESC[2J かどうかは、呼ぶ側が見る（所の後に別の画面の出入りが無く、いま別の画面にいないときだけ使う）
+pub fn last_full_clear(s: &str) -> Option<usize> {
+    FULL_CLEAR.find_iter(s).last().map(|m| m.end())
 }
 
-/// 別の画面から元の画面へ戻る制御があるか
-pub fn leaves_alt_screen(s: &str) -> bool {
-    ALT_EXIT.is_match(s)
+/// 別の画面の出入り（ESC[?1049h/l・ESC[?1047h/l・ESC[?47h/l）があるか
+pub fn switches_screen(s: &str) -> bool {
+    ALT_SWITCH.is_match(s)
 }
 
-/// 端末の再現を作り直したあと、画面全体がもう一度描かれたと言える出力か：ESC c（端末を初めに戻す）か、元の画面のままでの
-/// ESC[2J（画面を全部消す）だけ。ESC[3J（さかのぼりだけを消す）・画面の切り替え・ほかの字では、言えない。
-/// alt_screen_after：その出力を入れたあと、再現が別の画面にいるか
+/// 出力 s のあと、端末が別の画面にいるか（before：s の前）。入る h で true、出る l と ESC c で false。出入りが無ければ before のまま
+pub fn alt_screen_after(before: bool, s: &str) -> bool {
+    ALT_OR_RESET.captures_iter(s).last().map_or(before, |c| c.get(1).is_some_and(|m| m.as_str() == "h"))
+}
+
+/// 端末の再現を作り直したあと、画面全体がもう一度描かれたと言える出力か：ESC c（端末を初めに戻す）か、別の画面に入っていない時の
+/// ESC[2J（画面を全部消す）だけ。ESC[3J（さかのぼりだけを消す）・画面の出入り・ほかの字では、言えない。
+/// alt_screen_after：その出力のあと、端末が別の画面にいるか（作り直した再現ではなく、起動からの出力で数えたもの）
 pub fn redraws_whole_screen(chunk: &str, alt_screen_after: bool) -> bool {
     chunk.contains("\x1bc") || (!alt_screen_after && chunk.contains("\x1b[2J") && !ALT_SWITCH.is_match(chunk))
 }
@@ -406,23 +412,26 @@ mod tests {
 
     #[test]
     fn full_clear_point_is_decided_only_by_fixed_sequences() {
-        // 所は、最後の ESC[2J・ESC c・ESC[?1049h の後
-        assert_eq!(after_full_clear("a\x1b[2Jb\x1b[2Jc"), Some("c"));
-        assert_eq!(after_full_clear("a\x1bcb"), Some("b"));
-        assert_eq!(after_full_clear("a\x1b[?1049hb"), Some("b"));
-        // ほかの字では、所にならない・所が動かない
-        for s in ["a\x1b[3Jb", "a\x1b[Hb\x1b[Jc", "a\x1b[1Jb\x1b[0J", "a\x1b[Kb\x1b[2K", "a\x1b[?25lb\x1b[?2004h", "a\x1b[?47hb", "a\x1b[c"] {
-            assert_eq!(after_full_clear(s), None, "{s:?}");
-            assert_eq!(after_full_clear(&format!("x\x1b[2Jy{s}")), Some(format!("y{s}").as_str()), "{s:?}");
+        // 所は、最後の ESC[2J・ESC c の後ろ
+        assert_eq!(last_full_clear("a\x1b[2Jb\x1b[2Jc"), Some(10));
+        assert_eq!(last_full_clear("a\x1bcb"), Some(3));
+        // ほかの字では、所にならない・所が動かない（別の画面へ入る ESC[?1049h も）
+        for s in ["a\x1b[3Jb", "a\x1b[Hb\x1b[Jc", "a\x1b[1Jb\x1b[0J", "a\x1b[Kb\x1b[2K", "a\x1b[?25lb\x1b[?2004h", "a\x1b[?1049hb", "a\x1b[?47hb", "a\x1b[c", "2J"] {
+            assert_eq!(last_full_clear(s), None, "{s:?}");
+            assert_eq!(last_full_clear(&format!("x\x1b[2Jy{s}")), Some(5), "{s:?}");
         }
-        // 所のあとに元の画面へ戻れば、決めない
-        for s in ["a\x1b[?1049hb\x1b[?1049lc", "a\x1b[2Jb\x1b[?47l", "a\x1b[2Jb\x1b[?1047l"] {
-            assert_eq!(after_full_clear(s), None, "{s:?}");
-            assert!(leaves_alt_screen(s));
+        // 別の画面の出入り
+        for s in ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?47h", "\x1b[?47l"] {
+            assert!(switches_screen(&format!("a{s}b")), "{s:?}");
         }
+        assert!(!switches_screen("\x1b[?25l\x1b[?2004h\x1b[2J\x1bc"));
+        assert!(alt_screen_after(false, "\x1b[?1049h") && alt_screen_after(false, "\x1b[?1047h") && alt_screen_after(false, "\x1b[?47h"));
+        assert!(!alt_screen_after(true, "\x1b[?1049l") && !alt_screen_after(true, "x\x1bc"));
+        assert!(alt_screen_after(true, "x\x1b[2Jy") && !alt_screen_after(false, "x\x1b[2Jy"), "出入りが無ければ、前のまま");
+        assert!(!alt_screen_after(false, "\x1b[?1049h\x1b[?1049l") && alt_screen_after(false, "\x1bc\x1b[?1049h"));
         // 描き直されたと言えるのは、ESC c か、元の画面のままでの ESC[2J だけ
         assert!(redraws_whole_screen("\x1bc", false) && redraws_whole_screen("\x1bc", true) && redraws_whole_screen("\x1b[H\x1b[2J", false));
-        assert!(!redraws_whole_screen("\x1b[2J", true), "別の画面で消しても、元の画面は描き直されていない");
+        assert!(!redraws_whole_screen("\x1b[2J", true), "別の画面の中で消しても、元の画面は描き直されていない");
         for s in ["\x1b[3J", "\x1b[H\x1b[J", "\x1b[1J", "\x1b[2K", "\x1b[?1049h", "\x1b[?1049h\x1b[2J", "\x1b[?1049l\x1b[2J\x1b[?1049h", "\x1b[c", "2J"] {
             assert!(!redraws_whole_screen(s, false), "{s:?}");
         }

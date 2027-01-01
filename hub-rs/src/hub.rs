@@ -391,6 +391,12 @@ impl Hub {
                                 hub.note_screen_rebuilt(&id, count);
                             }
                         }
+                        // 区画の「連絡を止めています」を、すぐ消す
+                        PtyEvent::ScreenRedrawn { id, gen } => {
+                            if gen == hub.ptys.gen_of(&id) {
+                                hub.emit_ui();
+                            }
+                        }
                     }
                 }
             })
@@ -1001,6 +1007,7 @@ impl Hub {
                 let text = format!("{}{}{}", prompt_tag, if coord { COORDINATION } else { "" }, p);
                 let hub = self.clone();
                 let name = sess.name.clone();
+                let sid = id.clone();
                 // V10：台帳の【指示】つきの最初の指示（課長が作った課員）は、打つ直前に台帳と関係を見直す（待つあいだに取り消されたら、打たない）
                 // 番号は、台帳に載せたときの値（order_no）を使う。見出しがあるのに番号が無ければ、確かめられないので打たない（0 は台帳に無い）
                 let order_n = if a.order_tag.is_empty() && a.order_no.is_none() { None } else { Some(a.order_no.unwrap_or(0)) };
@@ -1018,7 +1025,8 @@ impl Hub {
                             if why == "company-stop" {
                                 hub.notice(&format!("「{name}」は、停止中の事業のセッションです。AI が書いた最初の指示は、渡しませんでした。"));
                             } else if why == "prompt" {
-                                hub.notice(&format!("「{name}」に、最初の指示を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、指示を入れ直してください。"));
+                                let (why, how) = hub.prompt_block_words(&sid);
+                                hub.notice(&format!("「{name}」に、最初の指示を渡せませんでした（{why}）。{how}、指示を入れ直してください。"));
                             }
                         })),
                         ..Default::default()
@@ -1336,7 +1344,8 @@ impl Hub {
     pub(crate) fn prompt_shown(&self, id: &str) -> bool {
         self.ptys.prompt_visible_cached(id) && self.prompt_seen(id)
     }
-    /// 端末の再現を作り直したことを、記録に残す（回数と会話の ID だけ。画面の中身は残さない）。続くときは、1・2・4・8… 回目だけ
+    /// 端末の再現を作り直したことを、記録に残す（回数と会話の ID だけ。画面の中身は残さない）。続くときは、1・2・4・8… 回目だけ。
+    /// 区画の「連絡を止めています」も、すぐ出す（画面の 2 秒ごとの取り直しは、端末に打っているあいだは止まるため）
     fn note_screen_rebuilt(&self, id: &str, count: u64) {
         if !count.is_power_of_two() {
             return;
@@ -1344,6 +1353,15 @@ impl Hub {
         let m = format!("画面の写しを作り直しました（{count} 回目）　セッション {id}");
         eprintln!("[hub] {m}");
         self.audit("Hub", "端末の再現", &m);
+        self.emit_ui();
+    }
+    /// 送れなかったわけと、どうすれば渡せるか（知らせの文）：確認の画面か、端末の再現を作り直したあとの止めか
+    pub(crate) fn prompt_block_words(&self, id: &str) -> (&'static str, &'static str) {
+        if !self.prompt_seen(id) && self.ptys.rebuilt_hold(id) {
+            ("画面の作り直しのあとで、連絡を止めています", "区画の「確かめて外す」で外してから")
+        } else {
+            ("確認の画面が出たままでした", "画面で確認に答えてから")
+        }
     }
     /// 端末の再現を作り直したあとの止めを、人が外す（画面で確かめてから。画面の IPC だけ。MCP には口を作らない）
     pub fn clear_rebuilt_hold(&self, id: &str) -> Result<Value> {
@@ -1529,7 +1547,9 @@ impl Hub {
                     }
                     let n = h3.session(&i3).and_then(|s| s.inbox).map(|x| x.len()).unwrap_or(0).max(p3.lock().len());
                     if h3.inbox_noticed.lock().insert(i3.clone()) {
-                        let (a, b) = if why == "prompt" {
+                        let (a, b) = if why == "prompt" && h3.prompt_block_words(&i3).0 != "確認の画面が出たままでした" {
+                            ("画面の作り直しのあとで、連絡を止めています", "区画の「確かめて外す」で外すと、渡します。")
+                        } else if why == "prompt" {
                             ("確認の画面が出ています", "確認に答えると、渡します。")
                         } else if why == "company-stop" {
                             ("停止中の事業です", "停止を解くと、渡します。")
@@ -1938,7 +1958,11 @@ impl Hub {
             }
             if hub.prompt_visible(&id) || hub.is_waiting(&id) {
                 let name = hub.session(&id).map(|s| clean_label(&s.name, 80)).unwrap_or_else(|| id.clone());
-                hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面か、入力した文の中に、確認の画面に使われる語（「Do you want to proceed」など）があったか、Claude Code が確認の答えを待っていたためです。画面を確かめて、問題がなければ Enter を押してください。"));
+                if !hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id) {
+                    hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面の作り直しのあとで、連絡を止めているためです。区画の画面を確かめて、問題がなければ「確かめて外す」で外してから、Enter を押してください。"));
+                } else {
+                    hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面か、入力した文の中に、確認の画面に使われる語（「Do you want to proceed」など）があったか、Claude Code が確認の答えを待っていたためです。画面を確かめて、問題がなければ Enter を押してください。"));
+                }
                 if let Some(f) = done {
                     f(false);
                 }
@@ -2336,7 +2360,8 @@ impl Hub {
                         hub2.delivering.lock().remove(&ex_id2);
                     }
                     if why == "prompt" {
-                        hub2.notice(&format!("「{ex_name}」に、{what}を渡せませんでした（確認の画面が出たままでした）。画面で確認に答えてから、もう一度押してください。"));
+                        let (why, how) = hub2.prompt_block_words(&ex_id2);
+                        hub2.notice(&format!("「{ex_name}」に、{what}を渡せませんでした（{why}）。{how}、もう一度押してください。"));
                     }
                     // 起動のあいだは、預かった送信を渡すのを止めていた（delivering）。動いていれば、預かりを渡し直す（確認の画面が消えるのを待って渡す）
                     let has = hub2.session(&ex_id2).and_then(|s| s.inbox).map(|x| !x.is_empty()).unwrap_or(false);
@@ -3920,14 +3945,10 @@ mod tests {
         }
         s
     }
-    /// 本物の部品で、端末の再現を作り直させる
+    /// 端末の再現を作り直したことにする
     fn rebuild_screen(hub: &Arc<Hub>, id: &str) {
         let (_, before) = hub.ptys.test_rebuilt(id);
-        hub.ptys.resize(id, 80, 24);
-        hub.ptys.test_output(id, "\x1b[1;79H\u{3042}", 9000);
-        hub.ptys.resize(id, 79, 24);
-        hub.ptys.test_resized(id, 9000);
-        hub.ptys.test_output(id, "\x1b[1;79Hx", 9000);
+        hub.ptys.test_break_screen(id);
         assert_eq!(hub.ptys.test_rebuilt(id), (true, before + 1), "端末の再現が作り直された");
     }
     fn human_keys_pass(hub: &Arc<Hub>, id: &str) {
@@ -4004,6 +4025,96 @@ mod tests {
         rebuild_screen(&hub, &id);
         hub.ptys.test_output(&id, &redraws(6000), 9000);
         assert!(!hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stopping_inside_the_screen_rebuilds_it_and_sets_the_mark() {
+        // 端末の再現の中で本当に止まる：出力の読み取りは続き、再現を作り直して印を立て、回数を数える
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        hub.ptys.test_panic_next(&id);
+        hub.ptys.test_output(&id, "\x1b[21;3H  ⏸ manual mode on", 9000);
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert!(hub.ptys.screen_text(&id).trim().is_empty(), "作り直した再現は、空から始まる");
+        assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
+        // 続く出力は、作り直した再現に入る
+        hub.ptys.test_output(&id, BOX, 9000);
+        assert!(hub.ptys.screen_text(&id).contains("manual mode on"));
+        assert_eq!(hub.prompt_block_words(&id).0, "確認の画面が出たままでした");
+        hub.ptys.test_output(&id, &redraws(6000), 9000);
+        assert!(!hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id));
+        assert_eq!(hub.prompt_block_words(&id).0, "画面の作り直しのあとで、連絡を止めています", "知らせの文は、止めのわけに合わせる");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebuilt_screen_holds_across_the_other_screen() {
+        // 確認を描く → 別の画面へ入る → 長い出力 → 元の画面へ戻る：印のあいだは断る
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, "\x1b[?1049h", 9000);
+        assert!(hub.ptys.rebuilt_hold(&id), "別の画面にいるあいだは、断る");
+        // 別の画面の中の ESC[2J は、所にならず、印も外さない
+        hub.ptys.test_output(&id, &format!("\x1b[2J{}", redraws(6000)), 9000);
+        assert!(hub.ptys.test_rebuilt(&id).0 && hub.ptys.rebuilt_hold(&id));
+        hub.ptys.test_output(&id, &format!("\x1b[?1049l{}{BOX}", redraws(3000)), 9000);
+        assert!(!hub.prompt_seen(&id), "控えの末尾と、いまの再現には、確認の語が無い");
+        assert!(hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err(), "所の後に別の画面の出入りがあれば、断る");
+        human_keys_pass(&hub, &id);
+        // 元の画面で全部消せば、ふだんどおり
+        hub.ptys.test_output(&id, &format!("{UI}{BOX}"), 9000);
+        assert!(!hub.ptys.test_rebuilt(&id).0 && !hub.prompt_visible(&id) && send(&hub, &id).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 別の画面にいるあいだに作り直した：作り直した再現は元の画面から始まるが、別の画面の中の ESC[2J では、印は外れない
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK, "\x1b[?1049h"] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, &format!("\x1b[2J{}", redraws(3000)), 9000);
+        assert!(hub.ptys.test_rebuilt(&id).0 && hub.ptys.rebuilt_hold(&id));
+        // 出入りの並びが、2 つの出力にまたがっても数える
+        hub.ptys.test_output(&id, "ab\x1b[?10", 9000);
+        hub.ptys.test_output(&id, "49l", 9000);
+        hub.ptys.test_output(&id, "\x1b[2J", 9000);
+        assert!(!hub.ptys.test_rebuilt(&id).0, "元の画面へ戻ったあとの ESC[2J で、印は外れる");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 別の画面にいるあいだに作り直し → 別の画面の中の ESC[2J → 長い出力 → 元の画面へ戻る → 長い出力：断る（状態が idle・読めない、の両方）
+        for st in ["idle", ""] {
+            let (hub, d, id) = prompt_hub(st);
+            for x in [UI, ASK, "\x1b[?1049h"] {
+                hub.ptys.test_output(&id, x, 9000);
+            }
+            rebuild_screen(&hub, &id);
+            for x in ["\x1b[2J".to_string(), redraws(6000), "\x1b[?1049l".to_string(), redraws(6000)] {
+                hub.ptys.test_output(&id, &x, 9000);
+            }
+            assert!(hub.ptys.test_rebuilt(&id).0 && !hub.prompt_seen(&id), "{st}");
+            assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err(), "{st}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        // 別の画面に入る字と、作り直しが、同じ出力のかたまりにある
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        hub.ptys.test_panic_next(&id);
+        hub.ptys.test_output(&id, "\x1b[?1049h\x1b[2J", 9000);
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert!(hub.ptys.rebuilt_hold(&id), "別の画面にいるあいだは、断る");
+        for x in ["\x1b[2J".to_string(), redraws(6000), "\x1b[?1049l".to_string(), redraws(6000)] {
+            hub.ptys.test_output(&id, &x, 9000);
+        }
+        assert!(hub.ptys.test_rebuilt(&id).0 && !hub.prompt_seen(&id) && hub.prompt_visible(&id) && send(&hub, &id).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 

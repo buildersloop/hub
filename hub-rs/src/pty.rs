@@ -15,7 +15,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::chatapprove::{self, Line, LineBook, Mark};
-use crate::guard::{after_full_clear, after_last_clear, input_box_visible, leaves_alt_screen, looks_like_permission_prompt, no_prompt_trace, permission_prompt_anywhere, redraws_whole_screen, strip_ansi};
+use crate::guard::{after_last_clear, alt_screen_after, input_box_visible, last_full_clear, looks_like_permission_prompt, no_prompt_trace, permission_prompt_anywhere, redraws_whole_screen, strip_ansi, switches_screen};
 use crate::store::Session;
 use crate::util::{now_ms, tail_utf16, transcript_path};
 
@@ -37,6 +37,8 @@ pub enum PtyEvent {
     HumanLine { id: String, line: Line, gen: u64 },
     /// 端末の再現を作り直した（count：この起動で何回目か）
     ScreenRebuilt { id: String, count: u64, gen: u64 },
+    /// 作り直したあと、画面全体が描き直された（印が外れた）
+    ScreenRedrawn { id: String, gen: u64 },
 }
 
 #[cfg(windows)]
@@ -117,6 +119,13 @@ pub struct PtyRec {
     screen_bad: AtomicBool,
     /// 端末の再現を作り直した回数（この起動で）
     rebuilt: AtomicU64,
+    /// 端末が、いま別の画面（ESC[?1049h など）にいるか。起動からの出力で数える（端末の再現を作り直しても、消えない）
+    alt_screen: AtomicBool,
+    /// 前の出力の末尾（別の画面の出入りの並びが、2 つの出力にまたがったときのため）
+    esc_tail: Mutex<String>,
+    /// 試験：次の出力で、端末の再現の中で止まる（作り直しの道を通す）
+    #[cfg(test)]
+    test_panic: AtomicBool,
     resized_at: AtomicI64,
     last_output_at: AtomicI64,
     started_at: i64,
@@ -554,6 +563,10 @@ impl PtyManager {
             stale_to: AtomicU64::new(0),
             screen_bad: AtomicBool::new(false),
             rebuilt: AtomicU64::new(0),
+            alt_screen: AtomicBool::new(false),
+            esc_tail: Mutex::default(),
+            #[cfg(test)]
+            test_panic: AtomicBool::new(false),
             resized_at: AtomicI64::new(now_ms()),
             last_output_at: AtomicI64::new(now_ms()),
             started_at: now_ms(),
@@ -581,7 +594,7 @@ impl PtyManager {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                let rebuilt = r2.rebuilt.load(Ordering::SeqCst);
+                let (rebuilt, bad) = (r2.rebuilt.load(Ordering::SeqCst), r2.screen_bad.load(Ordering::SeqCst));
                 let replies = {
                     let (row, col) = Self::feed_screen(&r2, &chunk[..n]);
                     terminal_replies(&mut tail, &chunk[..n], row, col)
@@ -589,6 +602,8 @@ impl PtyManager {
                 let count = r2.rebuilt.load(Ordering::SeqCst);
                 if count != rebuilt {
                     let _ = tx.send(PtyEvent::ScreenRebuilt { id: id.clone(), count, gen });
+                } else if bad && !r2.screen_bad.load(Ordering::SeqCst) {
+                    let _ = tx.send(PtyEvent::ScreenRedrawn { id: id.clone(), gen });
                 }
                 // 端末への問い合わせ（カーソルの位置・端末の種類）には、Hub が答える（画面に区画が無くても、止まらないように）。入力欄は変わらないので、人の 1 行の帳面には付けない
                 if !replies.is_empty() {
@@ -629,13 +644,33 @@ impl PtyManager {
     /// 画面全体が描き直されるまでは「当てにならない」とする（描き直されたと言えるのは redraws_whole_screen の並びだけ）
     fn feed_screen(r: &PtyRec, chunk: &[u8]) -> (u16, u16) {
         r.last_output_at.store(now_ms(), Ordering::SeqCst);
+        let text = String::from_utf8_lossy(chunk);
+        // 別の画面にいるかは、端末の再現とは別に数える（作り直した再現は、元の画面から始まるため）。またがった並びは、前の末尾と合わせて見る
+        let alt = {
+            let mut tail = r.esc_tail.lock();
+            let alt = alt_screen_after(r.alt_screen.load(Ordering::SeqCst), &format!("{tail}{text}"));
+            let mut cut = text.len().saturating_sub(16);
+            while !text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            *tail = text[cut..].to_string();
+            alt
+        };
+        r.alt_screen.store(alt, Ordering::SeqCst);
         let mut sc = r.screen.lock();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sc.process(chunk))).is_err() {
+        let fed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if r.test_panic.swap(false, Ordering::SeqCst) {
+                panic!("試験：端末の再現の中で止まる");
+            }
+            sc.process(chunk)
+        }));
+        if fed.is_err() {
             let (rows, cols) = sc.screen().size();
             *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
             r.screen_bad.store(true, Ordering::SeqCst);
             r.rebuilt.fetch_add(1, Ordering::SeqCst);
-        } else if r.screen_bad.load(Ordering::SeqCst) && redraws_whole_screen(&String::from_utf8_lossy(chunk), sc.screen().alternate_screen()) {
+        } else if r.screen_bad.load(Ordering::SeqCst) && redraws_whole_screen(&text, alt) {
             r.screen_bad.store(false, Ordering::SeqCst);
         }
         r.output_rev.fetch_add(1, Ordering::SeqCst);
@@ -804,9 +839,13 @@ impl PtyManager {
         }
         Self::rebuilt_text(&r).is_none_or(|t| permission_prompt_anywhere(&t))
     }
-    /// 作り直しのあとに見る字：控えの末尾 REBUILT_WINDOW の中で、最後に画面を全部消した所より後。
-    /// その所が無いときは、確かめた所（stale_to）より後か、起動からの出力の全部（どちらも、末尾の中にあるときだけ）。決められなければ None
+    /// 作り直しのあとに見る字：控えの末尾 REBUILT_WINDOW の中で、最後に画面を全部消した所（ESC[2J・ESC c）より後。
+    /// その所が無いときは、起動のはじめ（控えが全部残っているとき）か、確かめた所（stale_to）より後。
+    /// いま別の画面にいる・所が決められない・所の後に別の画面の出入りがあるときは None（決められない）
     fn rebuilt_text(r: &PtyRec) -> Option<String> {
+        if r.alt_screen.load(Ordering::SeqCst) {
+            return None;
+        }
         let (raw, known_from, whole) = {
             let b = r.buf.lock();
             let kept_from = b.1.saturating_sub(b.0.len() as u64);
@@ -824,15 +863,13 @@ impl PtyManager {
             });
             (b.0[start..].to_string(), known_from, kept_from == 0 && start == 0)
         };
-        if let Some(t) = after_full_clear(&raw) {
-            return Some(plain_text(t));
-        }
-        // 全部消した所が無い（か、そのあとに元の画面へ戻った）：起動からの出力が全部残っていれば、全部を見る
-        if whole {
-            return Some(plain_text(&raw));
-        }
-        let t = &raw[known_from?..];
-        (!leaves_alt_screen(t)).then(|| plain_text(t))
+        let at = match last_full_clear(&raw) {
+            Some(c) => c,
+            None if whole => 0,
+            None => known_from?,
+        };
+        let t = &raw[at..];
+        (!switches_screen(t)).then(|| plain_text(t))
     }
     /// 作り直しのあとの止めを、人が外す（画面で確かめたとき）：ここまでの出力は確かめたとし、印を外す。外したら true
     pub fn clear_rebuilt(&self, id: &str) -> bool {
@@ -1220,6 +1257,10 @@ mod tests {
             r.screen_bad.store(true, Ordering::SeqCst);
             r.rebuilt.fetch_add(1, Ordering::SeqCst);
         }
+        /// 試験：次の出力を入れるとき、端末の再現の中で止まるようにする
+        pub(crate) fn test_panic_next(&self, id: &str) {
+            self.get(id).unwrap().test_panic.store(true, Ordering::SeqCst);
+        }
         /// 試験：作り直したあとの印と、作り直した回数
         pub(crate) fn test_rebuilt(&self, id: &str) -> (bool, u64) {
             let r = self.get(id).unwrap();
@@ -1245,6 +1286,10 @@ mod tests {
             stale_to: AtomicU64::new(0),
             screen_bad: AtomicBool::new(false),
             rebuilt: AtomicU64::new(0),
+            alt_screen: AtomicBool::new(false),
+            esc_tail: Mutex::default(),
+            #[cfg(test)]
+            test_panic: AtomicBool::new(false),
             resized_at: AtomicI64::new(0),
             last_output_at: AtomicI64::new(0),
             started_at: 0,
