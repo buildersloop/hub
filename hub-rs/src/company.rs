@@ -1820,6 +1820,23 @@ impl Hub {
         (Some(rec.hash == sha(g) && !has_invisible(g)), Some(rec.at))
     }
 
+    /// ルール 3（社長の根の完了。#461 の PR 3）：全社の事業の company/reports/<day>.md に字があるか。名前は、ちょうどこの形だけ
+    /// （REPORT_NAME は秘書のまとめ -secretary.md などにも合うので使わない）。読み方は company_read_full と同じ守り（リンク・登録の外・大きすぎを断る）。
+    /// 読めないときは断る（安全な側）。返すのは理由だけで、日報の中身は出さない
+    pub(crate) fn company_report_today(&self, day: &str) -> Result<bool> {
+        let name = format!("{day}.md");
+        let hq = self.company_hq_id();
+        if hq.is_empty() {
+            bail!("全社の事業が決まっていないので、今日の全社の日報（company/reports/{name}）を確かめられません（ルール 3）");
+        }
+        let b = self.company_biz(&hq)?;
+        match self.company_read_full(&b, &["reports", &name]) {
+            Ok(Some(t)) => Ok(!t.trim().is_empty()),
+            Ok(None) => Ok(false),
+            Err(e) => bail!("今日の全社の日報（company/reports/{name}）を読めないので、確かめられません（ルール 3。{e}）"),
+        }
+    }
+
     fn company_reports(&self, b: &Business) -> Vec<String> {
         let Ok(dir) = self.company_path(b, &["reports"]) else {
             return Vec::new();

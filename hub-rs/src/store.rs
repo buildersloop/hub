@@ -786,6 +786,10 @@ pub struct Order {
     /// 段階（state）が、最後に変わった時刻（止まりの印に使う）
     #[serde(default, deserialize_with = "lenient_ms")]
     pub state_at: i64,
+    /// 根だけ：いまの工程が始まった時刻（最初の工程は着手、2 つ目からと社長の確認は、前の工程の通過）。ルール 3 の「工程が始まったあとの日報」に使う。
+    /// 前の版で記録した根には無い（0。そのときは history から取る）
+    #[serde(default, skip_serializing_if = "is_zero_i64", deserialize_with = "lenient_ms")]
+    pub gate_at: i64,
     /// 指示書（tasks.rs）：事業の作業フォルダからの相対のパス（company\tasks\<番号>_TASK.md）と、いまの中身の指紋（sha256）。本文は hub.json に入れない（Hub の控えは org/tasks/<番号>.md）
     #[serde(default, skip_serializing_if = "String::is_empty", deserialize_with = "lenient")]
     pub task_path: String,
