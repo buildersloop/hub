@@ -708,6 +708,13 @@ public static class W {
         fs.writeFileSync(tf, 'e2e の書き換え');
         const t2 = taskOf(JSON.parse(txt(await tcall(hc, 'order_list', { ref: n }))), n);
         check('指示書：書き換えると「変わった」になり、本文は Hub の控えから返す', t2.changed === true && t2.text === body, JSON.stringify(t2).slice(0, 200));
+        // ルール 3：工程の通過は、その工程が始まった（部門長が着手した）あとの、部門長の日報があるときだけ
+        r = await tcall(hc, 'order_update', { ref: n, act: 'pass' });
+        check('ルール 3：日報の無い部門長の通過は断られる', r.isError === true && txt(r) === 'この工程が始まったあとに、今日の日報（daily_report）を書いてから、通過にしてください（ルール 3。日報は丸ごと置きかわるので、今日の前の分も残して書き直す）', txt(r));
+        r = await tcall(hc, 'daily_report', { did: 'e2e：着手した' });
+        check('ルール 3：部門長は自分の日報を出せる', !r.isError, txt(r));
+        r = await tcall(hc, 'order_update', { ref: n, act: 'pass' });
+        check('ルール 3：日報を書いたあとは、通過できる', !r.isError && /工程|社長の確認/.test(txt(r)), txt(r));
         r = await tcall(pc, 'order_update', { ref: n, act: 'cancel' });
         check('指示書：出した社長は、指示を取り消せる（後片付け）', !r.isError, txt(r));
         await pc.close(); await hc.close();
