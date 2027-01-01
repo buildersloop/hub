@@ -27,6 +27,8 @@ const STALE_QUIET_MS: i64 = 2000;
 const SCREEN_SCROLLBACK: usize = 200;
 /// 端末の再現を作り直したあとに見る、控えの末尾の大きさ（バイト）
 const REBUILT_WINDOW: usize = 128 * 1024;
+/// 別の画面の出入りを数えるとき、前の出力から持ち越す末尾の長さ（並びが、いくつの出力に分かれても数える）
+const ESC_TAIL: usize = 64;
 
 pub enum PtyEvent {
     /// end：このセッションの出力の、通しのバイト数（画面の描き直しと、あとから届く出力の重なりを見分ける）
@@ -648,12 +650,14 @@ impl PtyManager {
         // 別の画面にいるかは、端末の再現とは別に数える（作り直した再現は、元の画面から始まるため）。またがった並びは、前の末尾と合わせて見る
         let alt = {
             let mut tail = r.esc_tail.lock();
-            let alt = alt_screen_after(r.alt_screen.load(Ordering::SeqCst), &format!("{tail}{text}"));
-            let mut cut = text.len().saturating_sub(16);
-            while !text.is_char_boundary(cut) {
+            let joined = format!("{tail}{text}");
+            let alt = alt_screen_after(r.alt_screen.load(Ordering::SeqCst), &joined);
+            // 持ち越す末尾は、前の末尾といまの出力をつないだ字から作る（3 つ以上に分かれた並びも、つながる）
+            let mut cut = joined.len().saturating_sub(ESC_TAIL);
+            while !joined.is_char_boundary(cut) {
                 cut += 1;
             }
-            *tail = text[cut..].to_string();
+            *tail = joined[cut..].to_string();
             alt
         };
         r.alt_screen.store(alt, Ordering::SeqCst);

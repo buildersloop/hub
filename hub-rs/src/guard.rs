@@ -18,9 +18,17 @@ static CTRL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x08\x0b\x0c\
 static CLEAR_SCREEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1b\[\?1049h|\x1bc").unwrap());
 // 端末の再現を作り直したあとに使う「画面を全部消した所」：別の画面に入っていない時の ESC[2J・ESC c だけ（ESC[?1049h・ESC[3J は所にしない）
 static FULL_CLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[2J|\x1bc").unwrap());
-// 別の画面の出入り（入る h・出る l）。ESC c（端末を初めに戻す）は、元の画面に戻る
-static ALT_SWITCH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)[hl]").unwrap());
-static ALT_OR_RESET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?(?:1049|1047|47)([hl])|\x1bc").unwrap());
+// 画面のモードの指定（ESC[?…h・ESC[?…l。ほかのモードとまとめた ESC[?25;1049h も）と、ESC c（端末を初めに戻す。元の画面に戻る）
+static PRIVATE_MODE_OR_RESET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[\?([0-9;]*)([hl])|\x1bc").unwrap());
+
+/// 別の画面の出入りを、出た順に（true＝入る・false＝出る）。モードの指定の数を ; で割り、1049・1047・47 が 1 つでもあれば出入り。
+/// with_reset なら、ESC c も「出る」に数える
+fn screen_moves(s: &str, with_reset: bool) -> impl Iterator<Item = bool> + '_ {
+    PRIVATE_MODE_OR_RESET.captures_iter(s).filter_map(move |c| match (c.get(1), c.get(2)) {
+        (Some(p), Some(hl)) => p.as_str().split(';').any(|n| matches!(n.parse::<u32>(), Ok(1049 | 1047 | 47))).then(|| hl.as_str() == "h"),
+        _ => with_reset.then_some(false),
+    })
+}
 
 pub fn after_last_clear(s: &str) -> &str {
     let mut end: Option<usize> = None;
@@ -148,21 +156,21 @@ pub fn last_full_clear(s: &str) -> Option<usize> {
     FULL_CLEAR.find_iter(s).last().map(|m| m.end())
 }
 
-/// 別の画面の出入り（ESC[?1049h/l・ESC[?1047h/l・ESC[?47h/l）があるか
+/// 別の画面の出入り（ESC[?1049h/l・ESC[?1047h/l・ESC[?47h/l。ほかのモードとまとめた指定も）があるか
 pub fn switches_screen(s: &str) -> bool {
-    ALT_SWITCH.is_match(s)
+    screen_moves(s, false).next().is_some()
 }
 
 /// 出力 s のあと、端末が別の画面にいるか（before：s の前）。入る h で true、出る l と ESC c で false。出入りが無ければ before のまま
 pub fn alt_screen_after(before: bool, s: &str) -> bool {
-    ALT_OR_RESET.captures_iter(s).last().map_or(before, |c| c.get(1).is_some_and(|m| m.as_str() == "h"))
+    screen_moves(s, true).last().unwrap_or(before)
 }
 
 /// 端末の再現を作り直したあと、画面全体がもう一度描かれたと言える出力か：ESC c（端末を初めに戻す）か、別の画面に入っていない時の
 /// ESC[2J（画面を全部消す）だけ。ESC[3J（さかのぼりだけを消す）・画面の出入り・ほかの字では、言えない。
 /// alt_screen_after：その出力のあと、端末が別の画面にいるか（作り直した再現ではなく、起動からの出力で数えたもの）
 pub fn redraws_whole_screen(chunk: &str, alt_screen_after: bool) -> bool {
-    chunk.contains("\x1bc") || (!alt_screen_after && chunk.contains("\x1b[2J") && !ALT_SWITCH.is_match(chunk))
+    chunk.contains("\x1bc") || (!alt_screen_after && chunk.contains("\x1b[2J") && !switches_screen(chunk))
 }
 
 // 確認の画面のかけら。「確認が消えた」と言うときだけに使う、広めの見方
@@ -425,6 +433,14 @@ mod tests {
             assert!(switches_screen(&format!("a{s}b")), "{s:?}");
         }
         assert!(!switches_screen("\x1b[?25l\x1b[?2004h\x1b[2J\x1bc"));
+        // ほかのモードとまとめた指定も、出入りに数える（数は ; で割って見る）
+        for s in ["\x1b[?25;1049h", "\x1b[?1049;25h", "\x1b[?1;47;2004l", "\x1b[?01049h", "\x1b[?;1047h"] {
+            assert!(switches_screen(s), "{s:?}");
+        }
+        assert!(!switches_screen("\x1b[?25;2004h\x1b[?10490h\x1b[?104h\x1b[?1;25l"));
+        assert!(alt_screen_after(false, "\x1b[?25;1049h") && !alt_screen_after(true, "\x1b[?1049;25l"));
+        assert!(alt_screen_after(true, "\x1b[?25;2004l"), "ほかのモードだけなら、前のまま");
+        assert!(!redraws_whole_screen("\x1b[?25;1049l\x1b[2J", false) && !redraws_whole_screen("\x1b[2J", alt_screen_after(false, "\x1b[?2004;1049h")));
         assert!(alt_screen_after(false, "\x1b[?1049h") && alt_screen_after(false, "\x1b[?1047h") && alt_screen_after(false, "\x1b[?47h"));
         assert!(!alt_screen_after(true, "\x1b[?1049l") && !alt_screen_after(true, "x\x1bc"));
         assert!(alt_screen_after(true, "x\x1b[2Jy") && !alt_screen_after(false, "x\x1b[2Jy"), "出入りが無ければ、前のまま");

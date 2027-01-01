@@ -4087,6 +4087,32 @@ mod tests {
         assert!(!hub.ptys.test_rebuilt(&id).0, "元の画面へ戻ったあとの ESC[2J で、印は外れる");
         let _ = std::fs::remove_dir_all(&d);
 
+        // 別の画面に入る並びが、3 つ以上の出力に分かれても・ほかのモードとまとめても、入ったと数える（別の画面の中の ESC[2J では、印は外れない）
+        let splits: [&[&str]; 5] = [
+            &["\x1b[?", "10", "49h"],
+            &["\x1b", "[", "?", "1", "0", "4", "9", "h"],
+            &["\x1b[?25;1049h"],
+            &["\x1b[?25;", "10", "49", "h"],
+            &["\x1b[?1;25;1000;1006;2004;", "1049h"],
+        ];
+        for parts in splits {
+            let (hub, d, id) = prompt_hub("idle");
+            for x in [UI, ASK] {
+                hub.ptys.test_output(&id, x, 9000);
+            }
+            rebuild_screen(&hub, &id);
+            for x in parts {
+                hub.ptys.test_output(&id, x, 9000);
+            }
+            hub.ptys.test_output(&id, &format!("\x1b[2J{}", redraws(6000)), 9000);
+            assert!(hub.ptys.test_rebuilt(&id).0 && hub.ptys.rebuilt_hold(&id), "{parts:?}");
+            for x in ["\x1b[?1049l".to_string(), redraws(6000)] {
+                hub.ptys.test_output(&id, &x, 9000);
+            }
+            assert!(hub.ptys.test_rebuilt(&id).0 && !hub.prompt_seen(&id) && hub.prompt_visible(&id) && send(&hub, &id).is_err(), "{parts:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         // 別の画面にいるあいだに作り直し → 別の画面の中の ESC[2J → 長い出力 → 元の画面へ戻る → 長い出力：断る（状態が idle・読めない、の両方）
         for st in ["idle", ""] {
             let (hub, d, id) = prompt_hub(st);
