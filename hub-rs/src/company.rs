@@ -1580,7 +1580,7 @@ impl Hub {
         Ok((dir, key))
     }
 
-    fn company_write(&self, b: &Business, name: &str, content: &str) -> Result<()> {
+    pub(crate) fn company_write(&self, b: &Business, name: &str, content: &str) -> Result<()> {
         let dir = self.company_dir(b)?;
         let expected_dir_key = Self::company_dir_key(b);
         std::fs::create_dir_all(&dir)?;
@@ -1791,6 +1791,23 @@ impl Hub {
         (Some(rec.hash == sha(g) && !has_invisible(g)), Some(rec.at))
     }
 
+    /// ルール 3（社長の根の完了。#461 の PR 3）：全社の事業の company/reports/<day>.md に字があるか。名前は、ちょうどこの形だけ
+    /// （REPORT_NAME は秘書のまとめ -secretary.md などにも合うので使わない）。読み方は company_read_full と同じ守り（リンク・登録の外・大きすぎを断る）。
+    /// 読めないときは断る（安全な側）。返すのは理由だけで、日報の中身は出さない
+    pub(crate) fn company_report_today(&self, day: &str) -> Result<bool> {
+        let name = format!("{day}.md");
+        let hq = self.company_hq_id();
+        if hq.is_empty() {
+            bail!("全社の事業が決まっていないので、今日の全社の日報（company/reports/{name}）を確かめられません（ルール 3）");
+        }
+        let b = self.company_biz(&hq)?;
+        match self.company_read_full(&b, &["reports", &name]) {
+            Ok(Some(t)) => Ok(!t.trim().is_empty()),
+            Ok(None) => Ok(false),
+            Err(e) => bail!("今日の全社の日報（company/reports/{name}）を読めないので、確かめられません（ルール 3。{e}）"),
+        }
+    }
+
     fn company_reports(&self, b: &Business) -> Vec<String> {
         let Ok(dir) = self.company_path(b, &["reports"]) else {
             return Vec::new();
@@ -1955,6 +1972,10 @@ impl Hub {
             "businesses": list,
             // AI が動かせる数の枠と、全体・戦略部門が依頼を送れる事業（#62。人が画面で決める。MCP は読むだけ）
             "agentLimits": self.agent_limits_info(),
+            // 全社の必ず守るルール（RULES.md）：true 確かめた控えとファイルが同じ／false 確かめたあとに変わった（配るのは控えのまま）／null まだ確かめていない（配らない）
+            "rulesVerified": self.company_rules_verified(),
+            // 控えはあるのに配れない形（字と指紋が合わない など。配っていない。持ち主が確かめ直す）
+            "rulesBroken": self.company_rules_broken(),
         });
         // 会話での承認の「入・切」（人の画面だけ。切り替えるボタンに使う）
         if ui {
@@ -1971,6 +1992,10 @@ impl Hub {
         if let Value::Object(ref mut o) = s {
             o.insert("units".into(), Value::Array(self.company_units(&b.id)));
             o.insert("agentLimit".into(), self.agent_limit_of(&b.id));
+            // 全社の事業：全社の必ず守るルール（RULES.md の、持ち主が確かめた控え。crules.rs）
+            if b.id == self.company_hq_id() {
+                self.company_rules_fields(o, ui);
+            }
         }
         let Some(snap) = snap else {
             return Ok(s);
@@ -2122,6 +2147,11 @@ impl Hub {
             "limitTotal": limit_total,
             // V10.1：オーナーがまだ決めていない組織の変更案の数（「🏛 経営」の印。中身は、人の画面の org:proposals で読む）
             "proposals": self.org_proposals_open(),
+            // #461 PR 5：ルール 2 のニュースの案の指示を作れなかった根の数（決裁箱。印を外すと消える）
+            // 決裁箱の行（org:orders の newsStuck）と同じ判定で数える（作っている途中は入れない）
+            "news": self.store.data.lock().orders.iter().filter(|o| crate::orders::news_stuck(o)).count(),
+            // RULES.md が、持ち主が確かめたあとに変わった（1 か 0。決裁箱で差を見て、確かめ直すか、控えの字で書き戻す）
+            "rules": self.company_rules_badge(),
         });
         *self.company_badge_cache.lock() = Some((now_ms(), v.clone()));
         v

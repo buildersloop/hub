@@ -350,6 +350,8 @@ impl Hub {
         });
         hub.sync_attached();
         hub.chat_load();
+        // ルール 2（#461 PR 5）：ニュースの案の指示を作る途中で止まった根を、決裁箱に出す（作り直さない）
+        hub.rule2_recover();
         (hub, rx)
     }
 
@@ -2095,7 +2097,7 @@ impl Hub {
             .iter()
             .map(|s| s.to_string()),
         );
-        lines.join("\n") + &self.dept_block(s) + &org_rules_block(&org)
+        lines.join("\n") + &self.dept_block(s) + &org_rules_block(&org) + &self.company_rules_block()
     }
 
     // ---- 経営：部門の割り当て・社長の起動・停止検査・起動の設定・計画の承認待ち
@@ -2215,7 +2217,7 @@ impl Hub {
         let prompt = format!(
             "{}{}",
             if via_prompt {
-                format!("{}{}\n\n---\n\n", self.rules_text(dept, &b.id).trim(), org_rules_block(&org))
+                format!("{}{}{}\n\n---\n\n", self.rules_text(dept, &b.id).trim(), org_rules_block(&org), self.company_rules_block())
             } else {
                 String::new()
             },

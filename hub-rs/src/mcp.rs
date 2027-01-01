@@ -1017,6 +1017,12 @@ mod tests {
         for bad in [
             "company_set_goals",
             "company_acknowledge_goals",
+            // 全社の必ず守るルール（RULES.md）の保存・確かめも、人の画面だけ（crules.rs）
+            "company_set_rules",
+            "company_ack_rules",
+            "company:setRules",
+            "company:ackRules",
+            "rules_record",
             "company_decide",
             "company_acknowledge",
             "company_mark_looked",
@@ -1048,6 +1054,11 @@ mod tests {
             "set_session_unit",
             "agent_limits",
             "company:setLimits",
+            // ルール 2 の印の付け外し・ニュースの事業も、人の入口だけ
+            "order_news_human",
+            "org_set_news",
+            "org:orderNews",
+            "org:setNews",
             // V10 の全社の組織：役を付ける・外す・初めての起動は、人の画面（IPC の org:*）だけ
             "org_set_head",
             "org_set_chief",

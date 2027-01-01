@@ -135,6 +135,8 @@ function drawOrgFiles() {
   box.replaceChildren(
     el('h4', { textContent: '📄 作業フォルダのファイル（サブエージェントと、Hub の外の Claude Code にも届ける）' }),
     el('div', { className: 'codim', textContent: '「置く」を押した事業の作業フォルダの .claude/rules/buildersloop-hub/ に、Hub がこのルールを書きます。サブエージェントにも届きます（組み込みの Explore・Plan などを除く）。保存し直すと、Hub が書いたままのものは書き直します。書き換えられたり、ほかのものが足されたりしたら、勝手には直さず、ここと左の一覧に ⚠ を出し（1 分ごとにも見ます）、その事業のセッションを起こす前に止めます。' }),
+    // 全社のルールの控えを、ファイルに書いていないわけ（書けない字があるとき。組織のルールの分は書いている）
+    ...(orgFiles.rulesSkip ? [el('div', { className: 'cobox warn', textContent: `⚠ ${orgFiles.rulesSkip}` })] : []),
     ...orgFiles.items.map(row),
     el('div', { className: 'corow', style: 'margin-top:10px' },
       el('span', { className: 'grow codim', textContent: '動いているセッションには、保存しただけでは届きません。' }),
