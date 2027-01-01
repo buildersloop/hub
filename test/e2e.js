@@ -665,6 +665,54 @@ public static class W {
     console.log('SKIP 決裁箱の番号と印（道具が無い版）');
   }
 
+  // ---- 指示書とルール 1：社長 → 部門長の根の指示で、Hub が company/tasks/<番号>_TASK.md を書く。本文を返すのは確かめた関係者と人の画面だけ、着手は読んでから
+  if (rustNow && tools.includes('order_list')) {
+    const ui = ship ? null : await screen();
+    if (ship) console.log('SKIP 指示書とルール 1（社長と部門長を画面で起こすので、試験用の版で確かめる）');
+    else if (ui) {
+      const inv = (ch, ...a) => ui.ev(`window.hub.invoke(${[ch, ...a].map((x) => JSON.stringify(x)).join(',')})`);
+      const tdir = path.join(WORK, 'company', 'tasks');
+      fs.mkdirSync(path.join(WORK, 'company'), { recursive: true });
+      const tokOf = async (id) => { const f = path.join(fakeBin, `tok-${id}.txt`); for (let i = 0; i < 60 && !fs.existsSync(f); i++) await sleep(250); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim() : ''; };
+      for (const id of [ORG.pres, ORG.head]) { try { fs.unlinkSync(path.join(fakeBin, `tok-${id}.txt`)); } catch { /* 無ければよい */ } await inv('session:start', id); }
+      const up = (await untilReady(ORG.pres)) && (await untilReady(ORG.head));
+      const tp = await tokOf(ORG.pres), th = await tokOf(ORG.head);
+      check('指示書：社長と部門長が起動し、それぞれの合言葉を受け取る', up && !!tp && !!th && tp !== token && th !== token && tp !== th);
+      if (tp && th) {
+        const as = async (tok) => { const c = new Client({ name: 'e2e-task', version: '1.0.0' }); await c.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: { Authorization: `Bearer ${tok}` } } })); return c; };
+        const pc = await as(tp), hc = await as(th);
+        const tcall = (c, name, args) => c.callTool({ name, arguments: args });
+        const taskOf = (l, n) => ((l.orders || []).find((o) => o.id === n) || {}).task || {};
+        const sr = await tcall(pc, 'session_send', { id: ORG.head, text: 'e2e の依頼の本文', order: { act: 'instruct', business: 'orgapp', title: 'e2e の指示書', done_when: '読んでから着手', background: 'e2e の背景' } });
+        const n = Number((/台帳 #(\d+)/.exec(txt(sr)) || [])[1] || 0);
+        const tf = path.join(tdir, `${n}_TASK.md`);
+        const body = n && fs.existsSync(tf) ? fs.readFileSync(tf, 'utf8') : '';
+        check('指示書：社長の根の指示で、Hub が company/tasks/<番号>_TASK.md を書き、受け付けの文で知らせる', !sr.isError && n > 0 && body.includes(`- 台帳：#${n}（根の指示）`) && body.includes('## 依頼\ne2e の依頼の本文\n') && body.includes('## 背景\ne2e の背景\n') && /受けた人は、着手の前に order_list/.test(txt(sr)), txt(sr) + '｜' + body.slice(0, 200));
+        let r = await tcall(hc, 'order_update', { ref: n, act: 'start' });
+        check('ルール 1：読む前の着手は断られる', r.isError === true && txt(r) === `先に指示書を読んでください（order_list ref=${n}）。ルール 1`, txt(r));
+        const t0 = taskOf(JSON.parse(txt(await call('order_list', { ref: n }))), n);
+        check('指示書：共通の合言葉の order_list には、本文を返さない（パス・指紋・変わったかは返す）', t0.text === undefined && /^[0-9a-f]{64}$/.test(t0.sha || '') && t0.relPath === `company\\tasks\\${n}_TASK.md` && t0.changed === false, JSON.stringify(t0).slice(0, 200));
+        r = await tcall(hc, 'order_update', { ref: n, act: 'start' });
+        check('ルール 1：ほかの人が読んでも、受けた人が読むまでは着手できない', r.isError === true, txt(r));
+        const t1 = taskOf(JSON.parse(txt(await tcall(hc, 'order_list', { ref: n }))), n);
+        check('指示書：受けた部門長の order_list には、本文を返す（書いたファイルと同じ）', t1.text === body && t1.changed === false && t1.readAt > 0, JSON.stringify(t1).slice(0, 200));
+        r = await tcall(hc, 'order_update', { ref: n, act: 'start' });
+        check('ルール 1：読んだあとは、着手できる', !r.isError, txt(r));
+        const sv = await inv('org:orders', { ref: n });
+        check('指示書：人の画面の口（org:orders）は、本文を返す', sv && sv.ok && taskOf(sv.value, n).text === body, JSON.stringify(sv).slice(0, 200));
+        fs.writeFileSync(tf, 'e2e の書き換え');
+        const t2 = taskOf(JSON.parse(txt(await tcall(hc, 'order_list', { ref: n }))), n);
+        check('指示書：書き換えると「変わった」になり、本文は Hub の控えから返す', t2.changed === true && t2.text === body, JSON.stringify(t2).slice(0, 200));
+        r = await tcall(pc, 'order_update', { ref: n, act: 'cancel' });
+        check('指示書：出した社長は、指示を取り消せる（後片付け）', !r.isError, txt(r));
+        await pc.close(); await hc.close();
+      }
+      for (const id of [ORG.pres, ORG.head]) await inv('session:stop', id);
+      fs.rmSync(path.join(WORK, 'company'), { recursive: true, force: true });
+      ui.close();
+    }
+  }
+
   // ---- 組織のルールのファイル：人が「置く」を押した事業の作業フォルダにだけ書き、書き換えられていたら、起こす前に止める（画面が要る）
   const ruleFile = path.join(WORK, '.claude', 'rules', 'buildersloop-hub', 'hub-org-rules.md');
   if (rustNow) {

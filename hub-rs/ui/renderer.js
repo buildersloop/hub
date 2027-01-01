@@ -1631,6 +1631,17 @@ function orderActs(o) {
   return acts;
 }
 // 1 件の木（根から子まで）：工程の帯・各指示の履歴・完了条件・BACKLOG の行
+// 指示書（Hub が台帳から作った company/tasks/<番号>_TASK.md）。本文は AI の文を含むデータなので、文字として出す。
+// 本文を返すのは、人の画面の口（org:orders の ref）だけ（MCP の共通の合言葉には返さない）
+function ledgerTaskBox(t) {
+  const head = `指示書：${t.relPath || ''}（sha256 ${String(t.sha || '').slice(0, 16)}）`
+    + (t.changed ? '　⚠ Hub が書いたものと違います（見回りが Hub の控えで書き戻します）' : '')
+    + (t.readAt ? `　受けた人が読んだ：${fmtAt(t.readAt)}` : '');
+  const d = el('details', { className: 'ldtask' }, el('summary', { className: t.changed ? 'cowarn' : 'codim', textContent: head }));
+  if (typeof t.text === 'string') d.append(el('pre', { className: 'cobreak', style: 'white-space:pre-wrap;line-height:1.6;max-height:360px;overflow:auto;margin:4px 0', textContent: t.text }));
+  else if (t.textError) d.append(el('div', { className: 'cowarn', textContent: t.textError }));
+  return d;
+}
 function ledgerTree(list, ref) {
   const close = el('button', { textContent: '閉じる', onclick: () => { ledgerRef = 0; if (coTabRender) coTabRender(); } });
   if (!list.length) return el('div', { className: 'cobox warn' }, el('div', { className: 'corow' }, el('span', { textContent: `台帳 #${ref} が見つかりません（閉じて 30 日を過ぎた記録は、データのフォルダの org/ に移しています）` }), el('span', { className: 'grow' }), close));
@@ -1653,6 +1664,7 @@ function ledgerTree(list, ref) {
       ...(o.stalled ? [el('span', { className: 'cowarn', textContent: `　⚠ ${o.stalled.label}（${fmtAt(o.stalled.since)} から）` })] : [])),
       ...(o.doneWhen ? [el('div', { className: 'codim cobreak', textContent: `完了条件：${o.doneWhen}` })] : []),
       ...(o.backlog ? [el('div', { className: 'codim cobreak', textContent: `BACKLOG の行：${o.backlog}` })] : []),
+      ...(o.task ? [ledgerTaskBox(o.task)] : []),
       ...(o.to.duty ? [el('div', { className: 'codim cobreak', textContent: `受けた人の担当：${o.to.duty}` })] : []),
       el('div', { className: 'ldhist' }, ...(o.history || []).map((h) => el('div', { className: 'coline', textContent: `${fmtAt(h.at)}　${h.whoName || h.who}　${HIST_LABEL[h.what] || h.what}${h.note ? `「${h.note}」` : ''}` }))),
       el('div', { className: 'corow' }, ...orderActs(o)));

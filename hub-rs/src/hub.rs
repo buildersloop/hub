@@ -13,7 +13,7 @@ use crate::activity::{empty_activity, find_conflicts, overlaps, read_conversatio
 use crate::chatapprove::{Line, Mark};
 use crate::chatlog::{ChatLog, SendMeta, SessionMeta};
 use crate::claude_status::ClaudeStatus;
-use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, unit_label, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS};
+use crate::company::{dept_def, is_hq_dept, is_human_dept, start_prompt, unit_label, AGENT_DEPTS, DEPT_KEYS, LEAD_TOOLS, ORDER_READ_TOOL};
 use crate::org::OrgRole;
 use crate::guard::{
     control_char_in, has_invisible, has_typed_input, is_approval_only, key_seq, looks_like_permission_prompt, mark_invisible, permission_words_in,
@@ -1212,9 +1212,19 @@ impl Hub {
             }
             // 社長・全体・戦略部門・秘書：経営の状況を読む Hub のツール（読むだけ）を、事前に許可する。ほかのセッションを動かすもの・書き込みは、含めない。
             let ed = self.dept_of(&s);
+            let role = self.org_role(&s);
             if is_human_dept(ed) && !s.args.iter().any(|x| x == "--allowedTools") {
                 id_args.push("--allowedTools".into());
                 id_args.extend(LEAD_TOOLS.iter().map(|t| format!("mcp__buildersloop-hub__{t}")));
+                // 社長・秘書（台帳に役のある人）には、台帳を読む order_list も足す。前の版の社長（lead）は台帳に役が無く、指示を受けないので、足さない
+                if matches!(role, OrgRole::President | OrgRole::Secretary) {
+                    id_args.push(format!("mcp__buildersloop-hub__{ORDER_READ_TOOL}"));
+                }
+            } else if !s.args.iter().any(|x| x == "--allowedTools") && matches!(role, OrgRole::Head(_) | OrgRole::Chief { .. } | OrgRole::Member { .. }) {
+                // 部門長・課長・課員（役のある人だけ）：台帳を読む order_list の 1 つだけを、事前に許可する（ルール 1：着手の前に、自分の指示書を読む）。
+                // 名前そのもので渡す（* は使わない）。役の無い人・前の版の役には渡さない
+                id_args.push("--allowedTools".into());
+                id_args.push(format!("mcp__buildersloop-hub__{ORDER_READ_TOOL}"));
             }
         }
         self.ready.lock().remove(id); // 起動のたびに、入力を受けられるようになるまで、エージェントの入力を止める
