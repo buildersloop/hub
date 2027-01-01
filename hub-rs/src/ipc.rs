@@ -400,6 +400,10 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             let o = obj(a, 1);
             hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?
         }
+        // タスクの一覧の名前（BACKLOG.md → TASK.md）：ようすを見る・変える・戻す。人の画面だけ（MCP からは呼ばない。不変条件 16）
+        "company:taskFiles" => hub.company_task_files(&s(a, 0)?)?,
+        "company:taskRename" => hub.company_task_rename(&s(a, 0)?, By::Human)?,
+        "company:taskRestore" => hub.company_task_restore(&s(a, 0)?, By::Human)?,
         "company:setStop" => hub.company_set_stop(&s(a, 0)?, a.get(1).and_then(|v| v.as_bool()).unwrap_or(false), a.get(2).and_then(|v| v.as_bool()).unwrap_or(false))?,
         "company:setGlobalStop" => hub.company_set_global_stop(a.first().and_then(|v| v.as_bool()).unwrap_or(false), a.get(1).and_then(|v| v.as_bool()).unwrap_or(false)),
         "company:install" => hub.company_install(&s(a, 0)?)?,
@@ -465,6 +469,8 @@ mod tests {
         assert!(allowed("chatlog:read"));
         assert!(allowed("company:overview"));
         assert!(allowed("company:approve"));
+        assert!(allowed("company:taskRename"));
+        assert!(allowed("company:taskRestore"));
         assert!(allowed("session:dept"));
         assert!(allowed("session:launchGet"));
         assert!(allowed("company:startSecretary"));

@@ -10,6 +10,7 @@ const IB_KINDS = [
   ['news', 'ルール 2：ニュースの案を作れなかった・途中で止まった根', '社長が「📰」の印を付けた根を完了にしたのに、Hub がマーケティング部長へのニュースの案の指示を作れなかった・作る途中で止まったものです（理由つき。Hub は作り直しません）。途中で止まった根は、指示がもう台帳にあるかもしれないので、先に台帳で同じ題の指示を探します。あれば「印を外す」だけ。無いときや、作れなかった根は、理由を直してから、社長に新しい指示を頼むか、「印を外す」で、ここから消します。'],
   ['asks', '会議の「持ち主が決めること」', '経営会議で、社長があなたに聞いたことです。印（対応した・見送る）は、社長に知らせるだけで、承認ではありません。'],
   ['rules', '全社のルール（RULES.md）の変更', 'RULES.md が、あなたが確かめたあとに書き換えられました（配っているのは、確かめた版のまま）。または、Hub に控えた字が壊れて、配っていません。中身を見て、確かめ直すか、確かめた字でファイルを書き戻します。'],
+  ['tasks', 'タスクの一覧が 2 つある事業', 'company/ に BACKLOG.md（前の名前）と TASK.md の両方があります。Hub と AI が読むのは TASK.md だけです。差を見て、どちらを残すかを決めてください。'],
 ];
 const ibUser = {};   // 種類ごとに、人が開いた（true）・たたんだ（false）。開き直しても、そのまま。件数が 0 の種類は、人が開いたとき・直前の操作の結果を見せるときだけ開く
 const ibSeen = {};   // CLAUDE.md の変更案ごとに、差分を出したか（差分を見るまでは、反映を押せない）
@@ -52,7 +53,7 @@ const apCell = (b) => [b.pendingItems.length || '', b.unverifiedItems.filter(apW
 function coBadge(v) {
   const u = Number(v.unverified) || 0;
   // 決裁箱の種類ごと（短い名前・くわしい名前・数）。0 件の種類は出さない
-  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['ルール 2', 'ニュースの案を作れなかった・途中で止まった根', v.news], ['会議', '会議の「持ち主が決めること」', v.asks], ['RULES', '全社のルール（RULES.md）の変更', v.rules]]
+  const kinds = [['承認', '承認待ち', v.pending], ['計画', '計画の承認待ち', v.plans], ['組織', '組織の変更案', v.proposals], ['CLAUDE.md', 'CLAUDE.md の変更案', v.claudemd], ['ルール 2', 'ニュースの案を作れなかった・途中で止まった根', v.news], ['会議', '会議の「持ち主が決めること」', v.asks], ['RULES', '全社のルール（RULES.md）の変更', v.rules], ['一覧', 'タスクの一覧が 2 つある事業', v.tasks]]
     .filter((x) => Number(x[2]) > 0);
   const total = kinds.reduce((n, x) => n + Number(x[2]), 0);
   const parts = [...(v.globalStop ? ['⏸ 全体停止中'] : []), ...kinds.map((x) => `${x[0]} ${x[2]}`)];
@@ -217,6 +218,8 @@ async function coInbox(ov) {
     const rg = await window.hub.invoke('company:get', ov.hq);
     secs.rules = rg.ok ? { count: 1, kids: coRulesBox(rg.value, () => ibRefresh('rules')) } : { count: null, kids: [ibErr('全社のルール（RULES.md）', rg.error)] };
   } else secs.rules = { count: 0, kids: [ibNone()] };
+  // 7. タスクの一覧が 2 つある事業（tasklist.js）
+  secs.tasks = await taskBothInbox(live);
 
   const total = IB_KINDS.reduce((n, [k]) => n + (secs[k].count || 0), 0);
   const box = el('div', { className: 'cobox ibox' + (total || secs.approvals.warn ? ' warn' : '') });

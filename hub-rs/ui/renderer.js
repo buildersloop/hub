@@ -1109,7 +1109,7 @@ async function openChatLog() {
 }
 
 // ---------------------------------------------------------------- 経営（全体・戦略部門・秘書と、事業ごとの管理）
-// 形は、各事業の作業フォルダの company/（GOALS・BACKLOG・DECISIONS・APPROVALS・reports・STOP）。社長（Claude Code）が読み書きする。
+// 形は、各事業の作業フォルダの company/（GOALS・TASK〔タスクの一覧〕・DECISIONS・APPROVALS・reports・STOP）。社長（Claude Code）が読み書きする。
 // 人（オーナー）の仕事（目標を書く・承認／却下・緊急停止・日報を読む・社長と秘書の起動）を、ここで行う。エージェント（MCP）からは、読むだけ。
 // AI が書いた文（やること・判断の記録・承認待ち・日報・計画の本文）は、Hub が見えない文字を ⟦?⟧ の印にして渡す。ここでは textContent でだけ出す。
 // V10：社長は全社で 1 人（全体・戦略の事業の hq）。前の版の「事業の社長」（lead）は役なし（新しくは付けない）
@@ -1322,9 +1322,9 @@ async function setHqFlow(id) {
   if (v && v.notice) alert(v.notice);
 }
 function installBtn(b) {
-  return el('button', { className: 'on', textContent: '仕組みを入れる', title: '作業フォルダの company/ に、GOALS・BACKLOG・DECISIONS・APPROVALS・reports を作ります（あるファイルは、そのまま）',
+  return el('button', { className: 'on', textContent: '仕組みを入れる', title: '作業フォルダの company/ に、GOALS・TASK（タスクの一覧）・DECISIONS・APPROVALS・reports を作ります（あるファイルは、そのまま）',
     onclick: () => {
-      if (!confirm(`「${b.name}」の作業フォルダに company/ を作り、管理のファイル（GOALS・BACKLOG・DECISIONS・APPROVALS・reports）を入れます。あるファイルは、上書きしません。よいですか？\n\n${b.dir}`)) return;
+      if (!confirm(`「${b.name}」の作業フォルダに company/ を作り、管理のファイル（GOALS・TASK〔タスクの一覧〕・DECISIONS・APPROVALS・reports）を入れます。あるファイルは、上書きしません。よいですか？\n\n${b.dir}`)) return;
       coDo('company:install', [b.id], '入れました', b.id);
     } });
 }
@@ -1444,6 +1444,7 @@ async function coBizTab(live) {
     el('div', { className: 'coscroll' }, el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows))];
   const gch = live.filter((b) => b.goalsVerified === false);
   if (gch.length) out.push(coH('⚠ 目標が、画面の外で変わった事業'), ...gch.map((b) => el('div', { className: 'coitem warn' }, el('div', { className: 'cotext', textContent: `${b.name}：GOALS.md が、最後に画面で保存した内容と違います。` }), el('div', { className: 'coacts' }, el('button', { textContent: '見る', onclick: () => openCompany(b.id) })))));
+  out.push(...await taskRenameList(live));
   out.push(await coBizSettings());
   return out;
 }
@@ -1652,7 +1653,7 @@ function coUnitMake() {
     el('span', { className: 'codim', textContent: '（次の画面で、名前・担当範囲・部門・工程・課の既定のモデルと effort を決めます）' })));
 }
 // ---------------------------------------------------------------- 台帳（V10 の ②・④）
-// 一覧（課・メンバー・段階・事業で絞る。止まっているものを先に、理由つき）。1 件を押すと、根から子までの木・工程の帯・履歴・BACKLOG の行。
+// 一覧（課・メンバー・段階・事業で絞る。止まっているものを先に、理由つき）。1 件を押すと、根から子までの木・工程の帯・履歴・TASK の行。
 // 持ち主の操作は、取り消しとメモだけ（OK・通過・完了は、役の仕事なので、画面からは付けない）。題・メモ・名前は AI が書いたデータ：textContent・value だけで入れる。
 const ORDER_STATE_CLS = { reported: 'coattn', review: 'coattn', returned: 'cowarn', done: 'codim', canceled: 'codim' };
 const gateName = (k) => (k === 'review' ? '社長の確認' : (ORG_DEPT_LABEL[k] || k).replace(/部$/, ''));
@@ -1711,7 +1712,7 @@ function orderActs(o, compact) {
   } }));
   return acts;
 }
-// 1 件の木（根から子まで）：工程の帯・各指示の履歴・完了条件・BACKLOG の行
+// 1 件の木（根から子まで）：工程の帯・各指示の履歴・完了条件・TASK の行
 // 指示書（Hub が台帳から作った company/tasks/<番号>_TASK.md）。本文は AI の文を含むデータなので、文字として出す。
 // 本文を返すのは、人の画面の口（org:orders の ref）だけ（MCP の共通の合言葉には返さない）
 function ledgerTaskBox(t) {
@@ -1744,7 +1745,7 @@ function ledgerTree(list, ref) {
       el('span', { className: ORDER_STATE_CLS[o.state] || '', textContent: `　${o.stateLabel}${o.resultLabel && ['reported', 'done'].includes(o.state) ? `（${o.resultLabel}）` : ''}` }),
       ...(o.stalled ? [el('span', { className: 'cowarn', textContent: `　⚠ ${o.stalled.label}（${fmtAt(o.stalled.since)} から）` })] : [])),
       ...(o.doneWhen ? [el('div', { className: 'codim cobreak', textContent: `完了条件：${o.doneWhen}` })] : []),
-      ...(o.backlog ? [el('div', { className: 'codim cobreak', textContent: `BACKLOG の行：${o.backlog}` })] : []),
+      ...(o.backlog ? [el('div', { className: 'codim cobreak', textContent: `TASK の行（タスクの一覧）：${o.backlog}` })] : []),
       ...(o.task ? [ledgerTaskBox(o.task)] : []),
       ...(o.to.duty ? [el('div', { className: 'codim cobreak', textContent: `受けた人の担当：${o.to.duty}` })] : []),
       el('div', { className: 'ldhist' }, ...(o.history || []).map((h) => el('div', { className: 'coline', textContent: `${fmtAt(h.at)}　${h.whoName || h.who}　${HIST_LABEL[h.what] || h.what}${h.note ? `「${h.note}」` : ''}` }))),
@@ -2012,13 +2013,14 @@ async function coBiz(id) {
   // 全社の必ず守るルール（全社の事業だけ。目標の隣。crules.rs）
   if (c.rulesMax) out.push(coSection('📘 全社のルール（RULES.md：あなたが確かめた版だけを、全セッションに配る）', c.rulesVerified !== true || !!coRulesDraft.d,
     ...coRulesBox(c, () => { refreshCompanyBadge(); openCompany(c.id); })));
-  // バックログ（社長が書いた文。見えない文字は ⟦?⟧ の印）
+  // タスクの一覧（TASK.md。前の名前は BACKLOG.md。社長・課長が書いた文。見えない文字は ⟦?⟧ の印）
   const lines = (label, list) => (list.length ? [el('div', { className: 'cosub', textContent: `${label}（${list.length}）` }),
     ...list.map((x) => el('div', { className: 'coline' + (hasMark(x.text) ? ' warn' : '') }, x.dept ? el('span', { className: 'cotag', textContent: x.dept }) : '', x.prio ? el('span', { className: 'coprio ' + x.prio, textContent: x.prio }) : '', el('span', { textContent: x.text })))] : []);
   const tDept = el('select', { style: 'width:auto' }, ...['', 'dev', 'qa', 'security', 'marketing'].map((v) => el('option', { value: v, textContent: v || '（部門なし）' })));
   const tPrio = el('select', { style: 'width:auto' }, ...['P1', 'P2', 'P3'].map((v) => el('option', { value: v, textContent: v, selected: v === 'P2' })));
   const tText = el('input', { placeholder: 'タスクの内容（1 行）', style: 'flex:1;width:auto;min-width:220px' });
-  out.push(coSection(`バックログ（進行中 ${c.counts.doing}・未着手 ${c.counts.todo}・ブロック ${c.counts.blocked}・完了 ${c.counts.done}）`, true,
+  out.push(coSection(`${c.taskBoth ? '⚠ ' : ''}タスクの一覧（進行中 ${c.counts.doing}・未着手 ${c.counts.todo}・ブロック ${c.counts.blocked}・完了 ${c.counts.done}）`, true,
+    ...await taskListInfo(c.id),
     ...lines('進行中', c.backlog.doing), ...lines('未着手', c.backlog.todo), ...lines('ブロック中', c.backlog.blocked), ...lines('完了（最近）', c.backlog.done.slice().reverse()),
     el('div', { className: 'corow', style: 'margin-top:8px' }, tDept, tPrio, tText,
       el('button', { textContent: '＋ 未着手に足す', onclick: () => { if (!tText.value.trim()) return toast('内容を書いてください'); coDo('company:addTask', [c.id, { dept: tDept.value, prio: tPrio.value, text: tText.value }], '足しました'); } }))));

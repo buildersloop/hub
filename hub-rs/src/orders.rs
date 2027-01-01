@@ -403,7 +403,7 @@ impl Spec {
             gate: s_of(v, "gate").to_string(),
             title: s_of(v, "title").to_string(),
             done_when: v.get("done_when").or_else(|| v.get("doneWhen")).and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            // task は backlog の別名（TASK の行。PR 6 の TASK.md への改名のあとも、同じ欄で受ける）
+            // task は backlog の別名（TASK の行＝タスクの一覧〔TASK.md〕の行。欄の名前 backlog は、いまの台帳と道具のために変えない）
             backlog: if s_of(v, "backlog").is_empty() { s_of(v, "task").to_string() } else { s_of(v, "backlog").to_string() },
             result: s_of(v, "result").to_string(),
             news: s_of(v, "news").trim().to_string(),
@@ -842,7 +842,7 @@ impl Hub {
                     bail!("指示には title（題。1 行 80 字まで）が要ります");
                 }
                 let done = ai_line(&sp.done_when, DONE_MAX, "完了条件")?;
-                let backlog = ai_line(&sp.backlog, BACKLOG_MAX, "BACKLOG の行")?;
+                let backlog = ai_line(&sp.backlog, BACKLOG_MAX, "TASK の行")?;
                 // 指示書の欄（依頼＝本文・背景・範囲外・報告のしかた）：台帳に載せる前に検査する
                 let ex = TaskExtra::parse(spec, body)?;
                 let is_root = sp.parent == 0 && sp.gate.is_empty();
@@ -877,7 +877,7 @@ impl Hub {
                     data.push_str(&format!("\n［完了条件］{done}"));
                 }
                 if !backlog.is_empty() {
-                    data.push_str(&format!("\n［BACKLOG の行］{backlog}"));
+                    data.push_str(&format!("\n［TASK の行］{backlog}"));
                 }
                 if o.kind == "root" {
                     let g: Vec<String> = o.gates.iter().map(|k| gate_label(k)).collect();
@@ -2090,7 +2090,7 @@ impl Hub {
         ];
         match &r {
             OrgRole::President => {
-                lines.push("- 部門長への頼みは、根の指示：session_send に order={act:\"instruct\", business:\"事業 id\", title:\"題（80 字まで）\", done_when:\"完了条件\", gates:[\"security\"]（足したい工程があれば）, backlog:\"結びつける BACKLOG の行\"} を付け、宛先は部門長の ID。".into());
+                lines.push("- 部門長への頼みは、根の指示：session_send に order={act:\"instruct\", business:\"事業 id\", title:\"題（80 字まで）\", done_when:\"完了条件\", gates:[\"security\"]（足したい工程があれば）, backlog:\"結びつける、タスクの一覧（TASK.md）の行\"} を付け、宛先は部門長の ID。".into());
                 lines.push(BACKGROUND_BLOCK.into());
                 lines.push("- 工程：最初は受けた部門長の部門。開発なら品質保証を Hub が必ず足す。課の工程と、オーナーの決まり（いつもセキュリティ）も Hub が足す（減らせない）。工程は部門長の pass で進み、最後に「社長の確認」になる。".into());
                 lines.push("- 社長の確認になったら、確かめて order_update の done（完了）。直してほしければ return（note に理由）で、最初の工程へ戻す。".into());
@@ -3864,7 +3864,7 @@ mod tests {
         let e = err(&send(&hub, &t.pres, &t.dev_head, "", json!({ "act": "instruct", "business": "office", "title": "範囲外", "out_of_scope": "a\u{0007}b" })));
         assert!(e.contains("制御文字"), "{e}");
         assert!(hub.store.data.lock().orders.is_empty());
-        // 根：本文（【】は［］）・背景・範囲外・報告のしかた・BACKLOG の行
+        // 根：本文（【】は［］）・背景・範囲外・報告のしかた・TASK の行
         ok(&send(&hub, &t.pres, &t.dev_head, "画面の【文言】を直す\n2 行目", json!({ "act": "instruct", "business": "office", "title": "画面を直す", "done_when": "試験が通る", "backlog": "[開発] 画面", "background": "前の版で崩れた", "out_of_scope": "リリース", "report_how": "3 行で" })));
         let r = last_order(&hub);
         let ro = order(&hub, r);
@@ -3893,7 +3893,12 @@ mod tests {
         ] {
             assert!(text.contains(&want), "{want}\n---\n{text}");
         }
-        assert!(ok(&send(&hub, &t.pres, &t.qa_head, "", json!({ "act": "instruct", "business": "office", "title": "知らせの確認" }))).contains("受けた人は、着手の前に order_list の ref="), "受け付けの文に、指示書とルール 1");
+        assert!(typed(&hub, &t.dev_head).contains("\n［TASK の行］[開発] 画面\n"), "{}", typed(&hub, &t.dev_head));
+        // task は backlog の別名（台帳の欄の名前は backlog のまま）
+        assert!(ok(&send(&hub, &t.pres, &t.qa_head, "", json!({ "act": "instruct", "business": "office", "title": "知らせの確認", "task": "[品質保証] 別名の行" }))).contains("受けた人は、着手の前に order_list の ref="), "受け付けの文に、指示書とルール 1");
+        let q = order(&hub, last_order(&hub));
+        assert_eq!(q.backlog, "[品質保証] 別名の行");
+        assert!(std::fs::read_to_string(task_file(&hub, &q)).unwrap().contains("## TASK の行\n[品質保証] 別名の行\n"));
         // 子：本文なし・既定の報告のしかた（order の report）
         ok(&upd(&hub, &t.dev_head, r, "start"));
         ok(&send(&hub, &t.dev_head, &t.chief, "", json!({ "act": "instruct", "parent": r, "title": "画面の文言" })));
