@@ -67,6 +67,18 @@
        "type": "string",
        "description": "完了条件（300 字まで）"
       },
+      "background": {
+       "type": "string",
+       "description": "背景・条件（2000 字まで。受ける人が親の指示書を読まなくても分かるように）。指示書に入る"
+      },
+      "out_of_scope": {
+       "type": "string",
+       "description": "範囲外（1000 字まで）。指示書に入る"
+      },
+      "report_how": {
+       "type": "string",
+       "description": "報告のしかた（300 字まで。省けば Hub の既定）。指示書に入る"
+      },
       "parent": {
        "type": "integer",
        "description": "親の指示の番号（自分が受けた、開いている指示）"
@@ -182,7 +194,7 @@
     },
     "order": {
      "type": "object",
-     "description": "台帳の送信（指示・報告・連絡）",
+     "description": "台帳の送信（指示・報告・連絡）。instruct の本文（依頼）は 6000 字まで。Hub が事業の company/tasks/<番号>_TASK.md に指示書を作る（作れなければ指示を断る）",
      "properties": {
       "act": {
        "type": "string",
@@ -231,9 +243,25 @@
        "type": "string",
        "description": "instruct：完了条件（300 字まで）"
       },
+      "background": {
+       "type": "string",
+       "description": "instruct：背景・条件（2000 字まで。受ける人が親の指示書を読まなくても分かるように）。指示書に入る"
+      },
+      "out_of_scope": {
+       "type": "string",
+       "description": "instruct：範囲外（1000 字まで）。指示書に入る"
+      },
+      "report_how": {
+       "type": "string",
+       "description": "instruct：報告のしかた（300 字まで。省けば Hub の既定）。指示書に入る"
+      },
       "backlog": {
        "type": "string",
        "description": "instruct（根の指示）：結びつける BACKLOG の行（200 字まで）"
+      },
+      "task": {
+       "type": "string",
+       "description": "instruct（根の指示）：backlog と同じ（どちらか 1 つ）"
       },
       "result": {
        "type": "string",
