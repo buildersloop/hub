@@ -29,6 +29,7 @@ mod platform;
 mod pty;
 mod screenenv;
 mod store;
+mod tasks;
 mod util;
 
 use serde_json::{json, Value};
