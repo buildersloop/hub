@@ -1564,7 +1564,7 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const vm = require('vm');
     const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), addEventListener() {}, get text() { return (this.textContent || '') + this.kids.map((k) => k.text || '').join(''); } });
     const ctx = vm.createContext({ el: mk, UNV_WHY: '記録の無い [x]', ODD_WHY: '節と印が合わない', approvalRow: () => mk('div'), unverifiedRow: () => mk('div'), approvedRow: () => mk('div') });
-    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk });', ctx);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'inbox.js'), 'utf8') + '\n;Object.assign(globalThis, { apShelves, apText, apAsk, apCell, apUnrec, coBadge, chatSwitch, chatAsk, newsHead });', ctx);
     return ctx;
   };
   // タスクの一覧の名前（BACKLOG.md → TASK.md。hub-rs/ui/tasklist.js）
@@ -1692,6 +1692,18 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual(side({ id: 'a' })[0].textContent, '📋2⚠1');
     assert.deepStrictEqual(side({ id: 'b' }), []);
   });
+  // ルール 2 の決裁箱と台帳の見出し：「先に台帳を見る」は、作っている途中で止まった根（sending）だけ。作る前に止まった根（wait）は、指示が作られていない
+  check('ルール 2：止まった根の見出しは、作っている途中（先に台帳を見る）と作る前（指示は作られていない）と作れなかったを分ける', () => {
+    const ui = inboxUi();
+    assert.deepStrictEqual(['sending', 'wait', '', undefined].map((k) => ui.newsHead({ newsStopped: k })), ['途中で止まった（先に台帳を見る）', '作る前に止まった（指示は作られていない）', '作れなかった理由', '作れなかった理由']);
+    assert.deepStrictEqual(['sending', 'wait', ''].map((k) => ui.newsHead({ newsStopped: k }, true)), ['ルール 2：途中で止まった', 'ルール 2：作る前に止まった', 'ルール 2 の指示を作れなかった']);
+    assert.ok(!ui.newsHead({ newsStopped: 'wait' }).includes('台帳を見る'), '作る前に止まった根に、台帳を見るよう言わない');
+    // 決裁箱と台帳の画面は、この見出しを使う（Hub の newsStopped を、真偽で読まない）
+    const rd = (f) => fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', f), 'utf8');
+    assert.ok(rd('inbox.js').includes('${newsHead(o)}：${o.newsError}'));
+    assert.strictEqual(rd('renderer.js').split('${newsHead(o, true)}：${o.newsError}').length - 1, 2);
+    assert.ok(!/newsStopped \?/.test(rd('renderer.js') + rd('inbox.js')));
+  });
   check('決裁箱：棚の見出しは、決めるものの数と ⚠ の数を分けて出す。済んだの棚だけ、たたむ', () => {
     const ui = inboxUi();
     const r = (shelf, unv, o = {}) => ({ b: { id: 'a', name: 'A' }, x: { shelf, ...o }, unv });
@@ -1706,6 +1718,25 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const why = (...x) => ui.apShelves(x.map((o) => r('decide', true, o)), 0, true)[0].text;
     const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
     assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
+  });
+  // 全社のルールの書きかけ：RULES.md がまだ無いとき（base は ""）に、書きかけを残して描き直しても「変わりました」と誤って出さない
+  check('全社のルール：RULES.md が無いときの書きかけで、「書きかけのあとに RULES.md が変わりました」と誤って出さない', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+    const code = /\nconst coRulesDraft = \{\};[^\n]*\nfunction coRulesBox\(c, after\) \{[\s\S]*?\n\}\n/.exec(src)[0];
+    const el = (tag, p = {}, ...kids) => ({ tag, ...p, kids });
+    const mk = () => new Function('el', 'toast', 'window', 'confirm', 'lineDiff', 'goneBox', 'goneLines', `${code}; return { box: coRulesBox, draft: coRulesDraft };`)(el, () => {}, {}, () => false, () => null, () => '', () => []);
+    const texts = (out) => out.filter((k) => k && k.textContent).map((k) => k.textContent).join('|');
+    const type = (out, v) => { const ta = out.find((k) => k && k.tag === 'textarea'); ta.value = v; ta.oninput(); };
+    const changed = '書きかけのあとに、RULES.md が変わりました';
+    for (const [first, then, warn] of [[null, null, false], ['', '', false], ['A', 'A', false], [null, 'B', true], ['A', 'B', true], ['A', null, true]]) {
+      const { box, draft } = mk();
+      const c = { rulesFile: first, rules: '', rulesMax: 20000 };
+      type(box(c, () => {}), '書いた字');
+      assert.strictEqual(draft.d.base, first ?? '', '無いファイルの base は ""');
+      const t = texts(box({ ...c, rulesFile: then }, () => {}));
+      assert.strictEqual(t.includes(changed), warn, `${first} → ${then}：${t}`);
+      assert.strictEqual(t.includes('（保存していない書きかけがあります）'), !warn, t);
+    }
   });
   // 共通の合言葉を作り直す（#227）：人の画面だけ。MCP の道具には無い。値を画面に出さない
   check('合言葉の作り直し：人の画面の確かめの窓だけが呼び、MCP の道具には無く、画面に値を渡さない', () => {
