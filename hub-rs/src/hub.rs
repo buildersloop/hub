@@ -1350,7 +1350,7 @@ impl Hub {
         let logged = count.is_power_of_two();
         if logged {
             let m = format!("画面の写しを作り直しました（{count} 回目）　セッション {id}");
-            eprintln!("[hub] {m}");
+            eprintln!("[hub] {} {m}", crate::store::stamp()); // 試験の落ちなどと、どちらが先かを照らせるよう、時刻を付ける
             self.audit("Hub", "端末の再現", &m);
         }
         if fresh || logged {
