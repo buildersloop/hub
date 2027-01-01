@@ -30,7 +30,9 @@ const REBUILT_WINDOW: usize = 128 * 1024;
 /// 別の画面の出入りを数えるとき、前の出力から持ち越す末尾の長さ（並びが、いくつの出力に分かれても数える）
 const ESC_TAIL: usize = 64;
 /// 端末の再現を触る所の印（試験で、その所で止めるため。配る exe には、止めるしかけが無い）
+#[cfg(test)]
 pub(crate) const TEST_STOP_FEED: u8 = 1;
+#[cfg(test)]
 pub(crate) const TEST_STOP_RESIZE: u8 = 2;
 pub(crate) const TEST_STOP_READ: u8 = 4;
 pub(crate) const TEST_STOP_MODES: u8 = 8;

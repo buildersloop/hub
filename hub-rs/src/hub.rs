@@ -4057,14 +4057,21 @@ mod tests {
         use crate::pty::{TEST_STOP_READ, TEST_STOP_RESIZE};
         // 大きさを変える途中で止まる：新しい大きさで作り直し、印を立て、回数を数える。別の画面の数えと、持ち越した並びは残す
         let (hub, d, id) = prompt_hub("idle");
-        for x in [UI, ASK, "\x1b[?1049h", "ab\x1b[?10"] {
+        for x in [UI, ASK, "\x1b[?1049h"] {
             hub.ptys.test_output(&id, x, 9000);
         }
         hub.ptys.test_stop_next(&id, TEST_STOP_RESIZE);
         hub.ptys.resize(&id, 100, 30);
         assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
         assert_eq!(hub.ptys.test_screen_size(&id), (30, 100), "新しい大きさで作り直す");
-        assert!(hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err(), "別の画面にいる数えは、作り直しで消えない");
+        assert!(hub.ptys.rebuilt_hold(&id) && send(&hub, &id).is_err());
+        hub.ptys.test_output(&id, "\x1b[2J", 9000);
+        assert!(hub.ptys.test_rebuilt(&id).0 && send(&hub, &id).is_err(), "別の画面にいる数えは、作り直しで消えない（別の画面の中の ESC[2J では外れない）");
+        // 分かれて届く並びの途中で、もう一度止まる：持ち越した並びも、作り直しで消えない
+        hub.ptys.test_output(&id, "ab\x1b[?10", 9000);
+        hub.ptys.test_stop_next(&id, TEST_STOP_RESIZE);
+        hub.ptys.resize(&id, 90, 28);
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 2));
         hub.ptys.test_output(&id, "49l", 9000);
         hub.ptys.test_output(&id, "\x1b[2J", 9000);
         assert!(!hub.ptys.test_rebuilt(&id).0, "持ち越した並びで元の画面へ戻ったと数え、そのあとの ESC[2J で外れる");
