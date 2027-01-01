@@ -1439,6 +1439,11 @@ impl Hub {
     pub fn is_ready(&self, id: &str) -> bool {
         self.ready.lock().contains(id)
     }
+    /// 待つ前と同じ起動の回か（Enter を書く直前に見直す）。need_ready：いまも入力を受けられる状態かも見る
+    /// （文の道は、打つ前に準備の印が立っていたときだけ。最初の指示は、印が立つ前に打つことがあるため）
+    fn same_start(&self, id: &str, gen: u64, need_ready: bool) -> bool {
+        self.ptys.gen_of(id) == gen && (!need_ready || self.is_ready(id))
+    }
     #[cfg(test)]
     pub(crate) fn set_ready_for_test(&self, id: &str) {
         self.ready.lock().insert(id.to_string());
@@ -1974,6 +1979,7 @@ impl Hub {
     /// 文字を入れてから、間を置いて Enter を送る（Claude Code は、貼り付けの直後の Enter を無視するため）。
     /// Enter の直前に、もう一度、確認の画面が出ていないか見る。打った文そのものに確認の語があるときも、区別せずに Enter を控える。
     pub fn type_and_submit(self: &Arc<Self>, id: &str, text: &str, enter: bool, done: Option<Box<dyn FnOnce(bool) + Send>>) -> bool {
+        let (gen, was_ready) = (self.ptys.gen_of(id), self.is_ready(id));
         let ok = self.ptys.write(id, &to_terminal_input(text, false));
         if !ok || !enter {
             if let Some(f) = done {
@@ -2006,6 +2012,14 @@ impl Hub {
                 } else {
                     hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面か、入力した文の中に、確認の画面に使われる語（「Do you want to proceed」など）があったか、Claude Code が確認の答えを待っていたためです。画面を確かめて、問題がなければ Enter を押してください。"));
                 }
+                if let Some(f) = done {
+                    f(false);
+                }
+                return;
+            }
+            if !hub.same_start(&id, gen, was_ready) {
+                let name = hub.session(&id).map(|s| clean_label(&s.name, 80)).unwrap_or_else(|| id.clone());
+                hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。待っているあいだに、会話が起動し直されました。入力を受けられるようになってから、送り直してください"));
                 if let Some(f) = done {
                     f(false);
                 }
@@ -3115,6 +3129,7 @@ impl Hub {
     fn agent_enter(&self, id: &str, seq: &str) -> Result<bool> {
         self.assert_no_permission_prompt(id, By::Agent)?;
         self.assert_not_waiting(id)?;
+        let gen = self.ptys.gen_of(id);
         std::thread::sleep(Duration::from_millis(600));
         if !self.ptys.is_running(id) {
             bail!("セッションが止まりました（Enter は送っていません）");
@@ -3122,6 +3137,9 @@ impl Hub {
         self.refresh_status(true);
         self.assert_no_permission_prompt(id, By::Agent)?;
         self.assert_not_waiting(id)?;
+        if !self.same_start(id, gen, true) {
+            bail!("待っているあいだに、会話が起動し直されました（Enter は送っていません）。入力を受けられるようになってから、送り直してください");
+        }
         Ok(self.ptys.write(id, seq))
     }
 
@@ -4283,6 +4301,78 @@ mod tests {
     }
     fn write_status(d: &Path, file: &str, v: Value) {
         std::fs::write(d.join("sessions").join(file), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn first_text_typed_before_the_ready_mark_is_still_sent() {
+        // 準備の印が立つ前に打つ最初の指示・預かりの配達：同じ起動の回なら、Enter を書く
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        hub.ptys.test_output(&id, BOX, 9000);
+        hub.ready.lock().remove(&id);
+        assert!(hub.type_and_submit(&id, "最初の指示です", true, None));
+        std::thread::sleep(Duration::from_millis(1100));
+        let w = writes(&hub);
+        assert!(w.len() == 2 && w[0].contains("最初の指示です") && w[1] == "\r", "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // 印が立つ前でも、待つあいだに起動し直したら、Enter は書かない
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        hub.ptys.test_output(&id, BOX, 9000);
+        hub.ready.lock().remove(&id);
+        let (h2, id2) = (hub.clone(), id.clone());
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            h2.ptys.test_new_gen(&id2);
+            h2.ptys.test_output(&id2, UI, 9000);
+            h2.ptys.test_output(&id2, BOX, 9000);
+        });
+        assert!(hub.type_and_submit(&id, "最初の指示です", true, None));
+        t.join().unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        let w = writes(&hub);
+        assert!(w.iter().any(|x| x.contains("最初の指示です")) && !w.iter().any(|x| x == "\r"), "{w:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn enter_is_not_written_when_the_session_restarts_while_waiting() {
+        // 3 つの道（session_send の空の文・AI の session_key の enter・文を送る道）とも、待つあいだに起動し直したら Enter を書かない
+        // restart 0：準備が外れる（起動し直しの途中）　1：別の起動の回になる（準備は済んだまま）
+        for path in 0..3 {
+            for restart in 0..2 {
+                let (hub, d, id) = prompt_hub("idle");
+                hub.ptys.test_output(&id, UI, 9000);
+                hub.ptys.test_output(&id, BOX, 9000);
+                let (h2, id2) = (hub.clone(), id.clone());
+                let t = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if restart == 0 {
+                        h2.ready.lock().remove(&id2);
+                    } else {
+                        h2.ptys.test_new_gen(&id2);
+                        h2.ptys.test_output(&id2, UI, 9000);
+                        h2.ptys.test_output(&id2, BOX, 9000);
+                    }
+                });
+                let r = match path {
+                    0 => hub.send_from_agent(&id, "", true, None, None).map(|_| ()),
+                    1 => hub.send_key(&id, "enter", 1, By::Agent).map(|_| ()),
+                    _ => send(&hub, &id).map(|_| ()),
+                };
+                t.join().unwrap();
+                if path == 2 {
+                    // 文は打てる。Enter は、裏で待ったあとに決める
+                    assert!(r.is_ok(), "{path} {restart}");
+                    std::thread::sleep(Duration::from_millis(900));
+                    assert!(writes(&hub).iter().any(|w| w.contains("次の仕事です")), "{path} {restart}");
+                } else {
+                    assert!(r.unwrap_err().to_string().contains("起動し直され"), "{path} {restart}");
+                }
+                assert!(!writes(&hub).iter().any(|w| w == "\r"), "{path} {restart}");
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
     }
 
     #[test]
