@@ -2147,6 +2147,9 @@ impl Hub {
             "limitTotal": limit_total,
             // V10.1：オーナーがまだ決めていない組織の変更案の数（「🏛 経営」の印。中身は、人の画面の org:proposals で読む）
             "proposals": self.org_proposals_open(),
+            // #461 PR 5：ルール 2 のニュースの案の指示を作れなかった根の数（決裁箱。印を外すと消える）
+            // 決裁箱の行（org:orders の newsStuck）と同じ判定で数える（作っている途中は入れない）
+            "news": self.store.data.lock().orders.iter().filter(|o| crate::orders::news_stuck(o)).count(),
             // RULES.md が、持ち主が確かめたあとに変わった（1 か 0。決裁箱で差を見て、確かめ直すか、控えの字で書き戻す）
             "rules": self.company_rules_badge(),
         });

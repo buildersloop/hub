@@ -424,6 +424,9 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
         "org:orders" => hub.order_list_for_screen(a.first().filter(|v| v.is_object()).unwrap_or(&json!({ "state": "all", "limit": 300 }))),
         "org:orderCancel" => hub.order_cancel_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
         "org:orderMemo" => hub.order_memo_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
+        // ルール 2（#461 PR 5）：根の印の付け外しと、ニュースの事業（人の画面だけ）
+        "org:orderNews" => hub.order_news_human(order_no(a, 0)?, &opt_s(a, 1), By::Human)?,
+        "org:setNews" => hub.org_set_news(&opt_s(a, 0), By::Human)?,
         // 起動の設定（モデル・effort・mode）と、計画（plan mode）の承認待ちの一覧：人（画面）だけ。計画への答えは、端末で人が選ぶ（Hub は選ばない）。
         "session:launchGet" => hub.launch_info(&s(a, 0)?)?,
         "session:launchSet" => hub.set_session_launch(&s(a, 0)?, &obj(a, 1))?,
@@ -470,6 +473,8 @@ mod tests {
         assert!(allowed("org:orders"));
         assert!(allowed("org:orderCancel"));
         assert!(allowed("org:orderMemo"));
+        assert!(allowed("org:orderNews"));
+        assert!(allowed("org:setNews"));
         assert!(allowed("business:pendingList"));
         for ch in crate::meetings::IPC {
             assert!(allowed(ch), "{ch}");
