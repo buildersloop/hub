@@ -371,6 +371,12 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             hub.company_set_goals(&s(a, 0)?, text, a.get(2).and_then(|v| v.as_str()))?
         }
         "company:ackGoals" => hub.company_acknowledge_goals(&s(a, 0)?, a.get(1).and_then(|v| v.as_str()))?,
+        // 全社の必ず守るルール（RULES.md。crules.rs）：保存して確かめる・いまのファイルを確かめる。人の画面だけ（MCP からは呼ばない。不変条件 16）
+        "company:setRules" => {
+            let text = a.first().and_then(|v| v.as_str()).ok_or_else(|| anyhow!("全社のルールの内容（文字列）が必要です"))?;
+            hub.company_set_rules(text, a.get(1).and_then(|v| v.as_str()))?
+        }
+        "company:ackRules" => hub.company_ack_rules(a.first().and_then(|v| v.as_str()))?,
         "company:approve" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), true)?,
         "company:reject" => hub.company_decide(&s(a, 0)?, &opt_s(a, 1), false)?,
         "company:acknowledge" => hub.company_acknowledge(&s(a, 0)?, &opt_s(a, 1))?,
