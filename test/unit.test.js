@@ -1656,6 +1656,25 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     const [X, O] = [{ checked: true, section: 'done' }, { checked: false, section: 'done' }];
     assert.deepStrictEqual([[X], [O], [X, O]].map((l) => [why(...l).includes('記録の無い [x]'), why(...l).includes('節と印が合わない')]), [[true, false], [false, true], [true, true]]);
   });
+  // 全社のルールの書きかけ：RULES.md がまだ無いとき（base は ""）に、書きかけを残して描き直しても「変わりました」と誤って出さない
+  check('全社のルール：RULES.md が無いときの書きかけで、「書きかけのあとに RULES.md が変わりました」と誤って出さない', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
+    const code = /\nconst coRulesDraft = \{\};[^\n]*\nfunction coRulesBox\(c, after\) \{[\s\S]*?\n\}\n/.exec(src)[0];
+    const el = (tag, p = {}, ...kids) => ({ tag, ...p, kids });
+    const mk = () => new Function('el', 'toast', 'window', 'confirm', 'lineDiff', 'goneBox', 'goneLines', `${code}; return { box: coRulesBox, draft: coRulesDraft };`)(el, () => {}, {}, () => false, () => null, () => '', () => []);
+    const texts = (out) => out.filter((k) => k && k.textContent).map((k) => k.textContent).join('|');
+    const type = (out, v) => { const ta = out.find((k) => k && k.tag === 'textarea'); ta.value = v; ta.oninput(); };
+    const changed = '書きかけのあとに、RULES.md が変わりました';
+    for (const [first, then, warn] of [[null, null, false], ['', '', false], ['A', 'A', false], [null, 'B', true], ['A', 'B', true], ['A', null, true]]) {
+      const { box, draft } = mk();
+      const c = { rulesFile: first, rules: '', rulesMax: 20000 };
+      type(box(c, () => {}), '書いた字');
+      assert.strictEqual(draft.d.base, first ?? '', '無いファイルの base は ""');
+      const t = texts(box({ ...c, rulesFile: then }, () => {}));
+      assert.strictEqual(t.includes(changed), warn, `${first} → ${then}：${t}`);
+      assert.strictEqual(t.includes('（保存していない書きかけがあります）'), !warn, t);
+    }
+  });
   // 共通の合言葉を作り直す（#227）：人の画面だけ。MCP の道具には無い。値を画面に出さない
   check('合言葉の作り直し：人の画面の確かめの窓だけが呼び、MCP の道具には無く、画面に値を渡さない', () => {
     const rs = path.join(__dirname, '..', 'hub-rs');

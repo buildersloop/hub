@@ -2082,7 +2082,7 @@ impl Hub {
             .iter()
             .map(|s| s.to_string()),
         );
-        lines.join("\n") + &self.dept_block(s) + &org_rules_block(&org)
+        lines.join("\n") + &self.dept_block(s) + &org_rules_block(&org) + &self.company_rules_block()
     }
 
     // ---- 経営：部門の割り当て・社長の起動・停止検査・起動の設定・計画の承認待ち
@@ -2202,7 +2202,7 @@ impl Hub {
         let prompt = format!(
             "{}{}",
             if via_prompt {
-                format!("{}{}\n\n---\n\n", self.rules_text(dept, &b.id).trim(), org_rules_block(&org))
+                format!("{}{}{}\n\n---\n\n", self.rules_text(dept, &b.id).trim(), org_rules_block(&org), self.company_rules_block())
             } else {
                 String::new()
             },

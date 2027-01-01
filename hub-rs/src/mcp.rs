@@ -1017,6 +1017,12 @@ mod tests {
         for bad in [
             "company_set_goals",
             "company_acknowledge_goals",
+            // 全社の必ず守るルール（RULES.md）の保存・確かめも、人の画面だけ（crules.rs）
+            "company_set_rules",
+            "company_ack_rules",
+            "company:setRules",
+            "company:ackRules",
+            "rules_record",
             "company_decide",
             "company_acknowledge",
             "company_mark_looked",

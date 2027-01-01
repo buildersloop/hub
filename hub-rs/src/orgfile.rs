@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock};
 use crate::company::{check_handle_in_dir, check_plain_handle, is_link_meta, open_no_follow, remove_verified_file, sha, write_in_dir};
 use crate::guard::mark_invisible;
 use crate::hub::{org_rules_block, By, Hub, SendOpts};
-use crate::store::{Business, OrgFilePass, OrgRuleFile, Session};
+use crate::store::{Business, Data, OrgFilePass, OrgRuleFile, Session};
 use crate::util::{clean_label, now_ms};
 
 /// 書くフォルダ（作業フォルダから）。最後の 1 つは Hub だけのフォルダ
@@ -89,6 +89,23 @@ fn not_for_file(rules: &str) -> Option<(usize, &'static str)> {
             None
         }
     })
+}
+
+/// ファイルに書くルールの文：組織のルールと、そのあとに全社の必ず守るルール（RULES.md の、持ち主が確かめた控え。確かめていなければ足さない。crules.rs）
+/// 組織のルールのファイルに書く字：組織のルールと、全社のルールの控え。控えに、作業フォルダのファイルへ書けない字があるときは、
+/// 組織のルールの分だけ（控えのせいで、組織のルールの直しまで書けなくならないように。わけは rules_file_skip で画面に出す）
+fn file_rules(d: &Data) -> String {
+    let sec = crate::crules::rules_file_section(d);
+    if not_for_file(&sec).is_some() {
+        return d.settings.org_rules.clone();
+    }
+    format!("{}{sec}", d.settings.org_rules)
+}
+
+/// 全社のルールの控えを、組織のルールのファイルに書いていないわけ（書いていれば None）
+pub(crate) fn rules_file_skip(d: &Data) -> Option<String> {
+    let sec = crate::crules::rules_file_section(d);
+    not_for_file(&sec).map(|(_, what)| format!("全社のルール（RULES.md の、確かめた控え）に、{what}があるので、作業フォルダの組織のルールのファイルには、組織のルールの分だけを書いています（自己紹介・最初の指示には配っています。RULES.md から外して確かめ直すと、ファイルにも足します）"))
 }
 
 /// ファイルの中身
@@ -525,7 +542,7 @@ impl Hub {
     pub fn org_files(&self) -> Value {
         let (list, recs, rules) = {
             let d = self.store.data.lock();
-            (d.businesses.clone(), d.org_rule_files.clone(), d.settings.org_rules.clone())
+            (d.businesses.clone(), d.org_rule_files.clone(), file_rules(&d))
         };
         let mut warn = 0;
         let items: Vec<Value> = list
@@ -547,7 +564,8 @@ impl Hub {
                 json!({ "id": b.id, "name": clean_label(&b.name, 60), "archived": b.archived, "state": st.key(), "warn": st.warn(), "label": label_of(st, &why), "file": file, "blocks": st.blocks(), "refused": refused, "at": rec.map(|r| r.at).unwrap_or(0), "passes": rec.map(|r| r.passes.iter().map(|p| json!({ "at": p.at, "seen": cut_seen(&p.seen) })).collect::<Vec<_>>()).unwrap_or_default() })
             })
             .collect();
-        json!({ "items": items, "warn": warn, "running": self.org_rules_targets().len() })
+        let skip = rules_file_skip(&self.store.data.lock());
+        json!({ "items": items, "warn": warn, "running": self.org_rules_targets().len(), "rulesSkip": skip })
     }
 
     /// 置く・置き直す（人が画面で押した事業だけ）
@@ -558,7 +576,7 @@ impl Hub {
         let (b, rec, rules) = {
             let d = self.store.data.lock();
             let b = d.businesses.iter().find(|b| b.id == id).cloned().ok_or_else(|| anyhow!("その事業がありません"))?;
-            (b, d.org_rule_files.get(id).cloned(), d.settings.org_rules.clone())
+            (b, d.org_rule_files.get(id).cloned(), file_rules(&d))
         };
         if b.archived {
             bail!("片付けた事業には、置けません");
@@ -610,7 +628,11 @@ impl Hub {
         let _g = self.org_file_lock.lock();
         self.assert_safe_folder(&b.cwd)?;
         if let Some((n, what)) = not_for_file(rules) {
-            bail!("組織のルールの {n} 行目に、{what}があります。作業フォルダのファイルには書きません（ルールの文から外してから、もう一度）");
+            let org_lines = self.store.data.lock().settings.org_rules.lines().count();
+            if n <= org_lines {
+                bail!("組織のルールの {n} 行目に、{what}があります。作業フォルダのファイルには書きません（ルールの文から外してから、もう一度）");
+            }
+            bail!("全社のルール（RULES.md の、確かめた控え）に、{what}があります。作業フォルダのファイルには書きません（RULES.md から外して確かめ直してから、もう一度）");
         }
         let cwd = Path::new(&b.cwd);
         let f = DIRS.iter().fold(cwd.to_path_buf(), |p, d| p.join(d)).join(FILE);
@@ -698,7 +720,7 @@ impl Hub {
     pub(crate) fn org_files_refresh(&self) {
         let (list, recs, rules) = {
             let d = self.store.data.lock();
-            (d.businesses.clone(), d.org_rule_files.clone(), d.settings.org_rules.clone())
+            (d.businesses.clone(), d.org_rule_files.clone(), file_rules(&d))
         };
         for (id, rec) in &recs {
             let Some(b) = list.iter().find(|b| b.id == *id) else { continue };
@@ -766,7 +788,7 @@ impl Hub {
     pub fn org_file_show(&self, id: &str) -> Result<Value> {
         let (rec, rules) = {
             let d = self.store.data.lock();
-            (d.org_rule_files.get(id).cloned().ok_or_else(|| anyhow!("この事業には、置いていません"))?, d.settings.org_rules.clone())
+            (d.org_rule_files.get(id).cloned().ok_or_else(|| anyhow!("この事業には、置いていません"))?, file_rules(&d))
         };
         let body = self.org_file_body(id, &rec);
         let seen = body.seen().unwrap_or_default();
@@ -858,7 +880,7 @@ impl Hub {
             let d = self.store.data.lock();
             let Some(rec) = d.org_rule_files.get(business).cloned() else { return };
             let Some(b) = d.businesses.iter().find(|b| b.id == business).cloned() else { return };
-            (b, rec, d.settings.org_rules.clone())
+            (b, rec, file_rules(&d))
         };
         let (st, why) = self.org_file_state(&b, Some(&rec), &rules);
         let before = {

@@ -11,6 +11,7 @@ mod chatlog;
 mod claude_status;
 mod company;
 mod connections;
+mod crules;
 mod guard;
 mod hub;
 mod inbox;
