@@ -124,12 +124,12 @@ fn section(t: &str) -> String {
         t.trim_end().to_string()
     }
 }
-/// 報告のしかたの既定（受ける人の役で決まる：課長・課員は order の report、部門長は工程の通過）
+/// 報告のしかたの既定（受ける人の役で決まる：課長・課員は order の report、部門長は工程の通過）。どちらも、前に日報を出す（ルール 3）
 fn default_report_how(o: &Order) -> String {
     if o.kind == "child" {
-        format!("終わったら、出した人へ報告する：session_send に order={{act:\"report\", ref:{}, result:\"done\"・\"partial\"・\"failed\"}} を付け、本文に、変えたこと・確かめたこと・残ったことを短く書く。", o.id)
+        format!("終わったら、出した人へ報告する：session_send に order={{act:\"report\", ref:{}, result:\"done\"・\"partial\"・\"failed\"}} を付け、本文に、変えたこと・確かめたこと・残ったことを短く書く。「完了」（done）の前に、着手のあとに、今日の日報を daily_report で出す（ルール 3。丸ごと置きかわるので、今日の前の分も残して書き直す）。", o.id)
     } else {
-        format!("自分の工程の子の指示がすべて閉じたら、order_update の pass（工程の通過。ref は根の番号 #{}）で返す。", o.root)
+        format!("自分の工程の子の指示がすべて閉じたら、order_update の pass（工程の通過。ref は根の番号 #{}）で返す。通過の前に、この工程が始まったあとに、今日の日報を daily_report で出す（ルール 3。丸ごと置きかわるので、今日の前の分も残して書き直す）。", o.root)
     }
 }
 
