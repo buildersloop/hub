@@ -552,6 +552,22 @@ public static class WE {
     const ml = await call('meeting_list', {});
     const mlv = ml.isError ? {} : JSON.parse(txt(ml));
     check('V10 ③：meeting_list が読める（会議は開いていない・印は承認ではないと書く・画面用の全件は返さない）', !ml.isError && mlv.open === null && /承認ではありません/.test(mlv.note || '') && mlv.openAsks === undefined, txt(ml).slice(0, 200));
+    // 日報の一覧（org:reportRoster）は、人の画面の IPC だけ。MCP には道具が無い
+    check('日報のタブ：日報の一覧の道具は、MCP に無い', !tools.some((n) => /roster/i.test(n)), tools.filter((n) => /report/.test(n)).join(','));
+    if (exe && !ship) {
+      const ui = await screen();
+      if (ui) {
+        const untilOk = async (f, ms = 8000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await f()) return true; await sleep(200); } return false; };
+        const ros = await ui.ev(`window.hub.invoke('org:reportRoster', {})`);
+        const ids = ros.ok ? ros.value.people.map((p) => p.session) : [];
+        check('日報のタブ：画面の一覧は、役のある人（部門長・課長・課員）だけで、片付けた人・社長は入らない', ros.ok && ids.join(',') === [ORG.head, ORG.chief, ORG.member].join(',') && ros.value.counts.reported === 0 && ros.value.basis === 'now', JSON.stringify(ros).slice(0, 300));
+        await ui.ev(`(() => { coTab = 'reports'; openCompany('all'); return 0; })()`);
+        const tab = () => ui.ev(`(() => { const b = document.querySelector('#modal [data-co="reports"]'); return b ? b.textContent : ''; })()`);
+        check('日報のタブ：「🏛 経営」の日報のタブに、役のある人と、まだ出していない人が出る', await untilOk(async () => /役のある人 3 人/.test(await tab()) && /e2e課員/.test(await tab()) && /まだ出していません/.test(await tab())), (await tab()).slice(0, 300));
+        await ui.ev(`(() => { closeModal(); return 0; })()`).catch(() => {});
+        ui.close();
+      }
+    }
   } else {
     console.log('SKIP V10 ③ の日報・数字・経営会議（道具が無い版）');
   }

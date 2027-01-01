@@ -1305,11 +1305,11 @@ async function openCompany(scope = coScope) {
   if (keepTop) card.scrollTop = keepTop;
   else if (focus) focus.scrollIntoView({ block: 'start' });
 }
-// ---------------------------------------------------------------- 経営の全体の画面（V10 ④）：上に組織図、下にタブ（組織／台帳／経営会議／事業／設定）
+// ---------------------------------------------------------------- 経営の全体の画面（V10 ④）：上に組織図、下にタブ（組織／台帳／経営会議／日報／事業／設定）
 // 作り直しは最小限：いまある節を、タブに振り分けた。選んだタブは覚えておき、操作のあとに開き直しても、同じタブを見せる（coFocus → タブ）。
 let coTab = 'org';
-const CO_TABS = [['org', '組織'], ['ledger', '台帳'], ['meeting', '経営会議'], ['biz', '事業'], ['settings', '設定']];
-const CO_FOCUS_TAB = { org: 'org', ledger: 'ledger', settings: 'settings', limits: 'settings', meetings: 'meeting', biz: 'biz', bizset: 'biz' };
+const CO_TABS = [['org', '組織'], ['ledger', '台帳'], ['meeting', '経営会議'], ['reports', '日報'], ['biz', '事業'], ['settings', '設定']];
+const CO_FOCUS_TAB = { org: 'org', ledger: 'ledger', settings: 'settings', limits: 'settings', meetings: 'meeting', reports: 'reports', biz: 'biz', bizset: 'biz' };
 const HQ_MIN_AI = 6;   // 全社の事業に要る AI の数（社長・秘書・部門長 4 人）
 let coTabRender = null;   // いまのタブだけを描き直す（台帳の絞り込み・木を開く。画面全体は開き直さない）
 async function coAll(ov) {
@@ -1360,6 +1360,7 @@ async function coTabBody(k, ov, O, x) {
   if (k === 'org') return [coHqBox(ov, x.hq, x.live), O ? coOrg(ov, O) : el('div', { className: 'cobox warn', textContent: '組織図を読めませんでした（「更新」で読み直します）' }), coUnitMake()];
   if (k === 'ledger') return [await coLedger(O)];
   if (k === 'meeting') { const s = await coMeetings(ov); s.open = true; return [s]; }
+  if (k === 'reports') return [await coReports(ov, O, x)];
   if (k === 'biz') return coBizTab(x.live);
   return [...(x.hqLow ? [el('div', { className: 'cobox warn', textContent: `⚠ 全社の事業「${x.hq.name}」の AI の枠が ${x.hqSt.limit} です。社長・秘書・部門長 4 人で ${HQ_MIN_AI} 人が要ります（足りないと、AI から部門長を起こせないことがあります）。下の「AI の枠」で、${HQ_MIN_AI} 以上にするのがおすすめです。` })] : []),
     await coLaunchSettings(), coLimits(ov)];
