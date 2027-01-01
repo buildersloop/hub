@@ -510,7 +510,7 @@ impl Hub {
             o.insert("inbox".into(), json!(inbox));
             o.insert("ready".into(), json!(running && self.ready.lock().contains(&s.id)));
             // 端末の再現を作り直したあとの止め（画面に「連絡を止めています」と、外すボタンを出す）
-            if running && self.ptys.rebuilt_hold(&s.id) {
+            if running && self.rebuilt_hold(&s.id) {
                 o.insert("rebuiltHold".into(), json!(true));
             }
         }
@@ -1330,7 +1330,31 @@ impl Hub {
         let root_pids: Vec<Option<u32>> = running.iter().map(|(_, p)| *p).collect();
         let trees = crate::memory::process_trees(&root_pids);
         let expected: Vec<(String, Vec<u32>)> = running.into_iter().zip(trees).map(|((id, _), pids)| (id, pids)).collect();
+        // 状態を読む前に、控えの終わりと時刻を記録する（作り直しのあとのしるしの所に使う）
+        for (id, _) in &expected {
+            self.ptys.mark_output(id);
+        }
         self.status.refresh(force, &expected);
+        // 作り直しの印のある会話：作り直しより後に idle と書かれていれば、しるしにする
+        for (id, pids) in &expected {
+            if let Some(after) = self.ptys.rebuilt_since(id) {
+                if let Some(t) = self.status.idle_sign(id, pids, after) {
+                    self.ptys.set_rebuilt_sign(id, t);
+                }
+            }
+        }
+    }
+    /// 作り直しのあとの止め（PtyManager::rebuilt_hold）。作り直しより後に Claude Code が idle と書いたしるしがあり、
+    /// いまの状態が読めて waiting でないときだけ、しるしの所より前の出力を見ない
+    pub(crate) fn rebuilt_hold(&self, id: &str) -> bool {
+        if !self.ptys.rebuilt_hold(id) {
+            return false;
+        }
+        if !self.ptys.has_rebuilt_sign(id) {
+            return true;
+        }
+        let pids = self.ptys.pid(id).map(crate::memory::process_tree).unwrap_or_default();
+        self.ptys.rebuilt_hold_signed(id, self.status.known_not_waiting(id, &pids))
     }
     /// Claude Code が「この会話は、人の答えを待っている」と知らせているか
     pub fn is_waiting(&self, id: &str) -> bool {
@@ -1347,7 +1371,7 @@ impl Hub {
     /// エージェントの入力を止めるか：確認の画面が見えている（prompt_seen）か、端末の再現を作り直したあとの止め（PtyManager::rebuilt_hold）がある（安全な側）
     /// 安全の検査に使うので、控え（キャッシュ）を使わず、毎回見る（不変条件 13）
     pub fn prompt_visible(&self, id: &str) -> bool {
-        self.prompt_seen(id) || self.ptys.rebuilt_hold(id)
+        self.prompt_seen(id) || self.rebuilt_hold(id)
     }
     /// 確認の画面が見えているか：出力の控えの文字と、端末の再現（いま見えている画面）の、どちらかに見えれば「見えている」
     /// 控えの文字にだけ残っているときは、消えたと言えるかを確かめる（prompt_gone。言えなければ「見えている」）
@@ -1373,7 +1397,7 @@ impl Hub {
     }
     /// 送れなかったわけと、どうすれば渡せるか（知らせの文）：確認の画面か、端末の再現を作り直したあとの止めか
     pub(crate) fn prompt_block_words(&self, id: &str) -> (&'static str, &'static str) {
-        if !self.prompt_seen(id) && self.ptys.rebuilt_hold(id) {
+        if !self.prompt_seen(id) && self.rebuilt_hold(id) {
             ("画面の作り直しのあとで、連絡を止めています", "区画の「確かめて外す」で外してから")
         } else {
             ("確認の画面が出たままでした", "画面で確認に答えてから")
@@ -1382,7 +1406,9 @@ impl Hub {
     /// 端末の再現を作り直したあとの止めを、人が外す（画面で確かめてから。画面の IPC だけ。MCP には口を作らない）
     pub fn clear_rebuilt_hold(&self, id: &str) -> Result<Value> {
         let s = self.session(id).ok_or_else(|| anyhow!("セッションがありません"))?;
-        let cleared = self.ptys.clear_rebuilt(id);
+        let Some(cleared) = self.ptys.clear_rebuilt(id) else {
+            bail!("画面の写しに入った出力を、まだ確かめ終えていません。少し待って、もう一度押してください");
+        };
         if cleared {
             self.audit("人", "端末の再現", &format!("作り直しのあとの止めを、画面で外しました　「{}」（{id}）", clean_label(&s.name, 80)));
         }
@@ -1975,7 +2001,7 @@ impl Hub {
             }
             if hub.prompt_visible(&id) || hub.is_waiting(&id) {
                 let name = hub.session(&id).map(|s| clean_label(&s.name, 80)).unwrap_or_else(|| id.clone());
-                if !hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id) {
+                if !hub.prompt_seen(&id) && hub.rebuilt_hold(&id) {
                     hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面の作り直しのあとで、連絡を止めているためです。区画の画面を確かめて、問題がなければ「確かめて外す」で外してから、Enter を押してください。"));
                 } else {
                     hub.notice(&format!("「{name}」に文を入力しましたが、送信（Enter）はしていません。画面か、入力した文の中に、確認の画面に使われる語（「Do you want to proceed」など）があったか、Claude Code が確認の答えを待っていたためです。画面を確かめて、問題がなければ Enter を押してください。"));
@@ -2909,7 +2935,7 @@ impl Hub {
         if self.prompt_seen(id) {
             bail!("画面に、権限の確認（承認の質問）が出ています。エージェントからは、Enter・文字の入力ができません。人がアプリの画面で答えてください");
         }
-        if by != By::Human && self.ptys.rebuilt_hold(id) {
+        if by != By::Human && self.rebuilt_hold(id) {
             bail!("連絡を止めています（画面の作り直しのあと）。画面全体が描き直されるか、人がアプリの画面で確かめて外すまで、エージェントからは、Enter・文字の入力ができません");
         }
         Ok(())
@@ -2972,9 +2998,7 @@ impl Hub {
                 bail!("エージェントからのキー入力は、設定で無効です");
             }
             self.assert_ready(&s)?;
-            self.assert_no_permission_prompt(id, By::Agent)?;
-            self.assert_not_waiting(id)?;
-            return Ok(json!(self.ptys.write(id, "\r")));
+            return Ok(json!(self.agent_enter(id, "\r")?));
         }
         if is_approval_only(raw) {
             bail!("承認・確認だけの入力（y・はい・1 など）は、MCP から送れません。権限の承認は、人がアプリの画面で行ってください");
@@ -3072,10 +3096,33 @@ impl Hub {
                 self.assert_not_waiting(id)?;
             }
         }
-        for _ in 0..times.clamp(1, 10) {
-            self.ptys.write(id, seq);
+        let agent_enter = by == By::Agent && k == "enter";
+        for i in 0..times.clamp(1, 10) {
+            if !agent_enter {
+                self.ptys.write(id, seq);
+            } else if let Err(e) = self.agent_enter(id, seq) {
+                if i == 0 {
+                    return Err(e);
+                }
+                bail!("Enter を {i} 回送ったあと、止めました：{e}");
+            }
         }
         Ok(true)
+    }
+
+    /// AI が Enter だけを送るとき（session_send の空の文・AI の session_key の enter）：文を送るときと同じく、
+    /// 見直す → 600ms 待つ → 状態を取り直して見直す → 通ったときだけ Enter を書く。止めたら、書かずに断る
+    fn agent_enter(&self, id: &str, seq: &str) -> Result<bool> {
+        self.assert_no_permission_prompt(id, By::Agent)?;
+        self.assert_not_waiting(id)?;
+        std::thread::sleep(Duration::from_millis(600));
+        if !self.ptys.is_running(id) {
+            bail!("セッションが止まりました（Enter は送っていません）");
+        }
+        self.refresh_status(true);
+        self.assert_no_permission_prompt(id, By::Agent)?;
+        self.assert_not_waiting(id)?;
+        Ok(self.ptys.write(id, seq))
     }
 
     // ---- 共同作業ボード
@@ -4143,6 +4190,166 @@ mod tests {
         assert!(looks_like_permission_prompt(&hub.ptys.prompt_text(&id)), "確かめた所は動かない");
         assert!(hub.prompt_visible(&id) && send(&hub, &id).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebuilt_hold_waits_until_the_output_reaches_the_record() {
+        use crate::pty::{TEST_STOP_FEED, TEST_STOP_READ};
+        // 再現に入れる途中で止まり、控えに足す前：断る（キーの Enter も）。人が外すのも、もう一度押してもらう
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        hub.ptys.test_output(&id, &redraws(6000), 9000);
+        hub.ptys.test_stop_next(&id, TEST_STOP_FEED);
+        hub.ptys.test_output_screen_only(&id, BOX, 9000);
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert!(!hub.prompt_seen(&id) && hub.ptys.rebuilt_hold(&id));
+        assert!(send(&hub, &id).is_err());
+        assert!(hub.send_key(&id, "enter", 1, By::Agent).is_err());
+        assert!(hub.clear_rebuilt_hold(&id).unwrap_err().to_string().contains("もう一度押して"));
+        assert!(hub.ptys.test_rebuilt(&id).0, "外れない");
+        // 控えに足したあとは、いつもの見方に戻る
+        hub.ptys.test_output_buf_only(&id, BOX);
+        assert!(!hub.ptys.rebuilt_hold(&id) && !hub.prompt_visible(&id));
+        assert_eq!(hub.clear_rebuilt_hold(&id).unwrap(), json!(true));
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 再現に入れ終わり、控えに足す前に、読む側で止まる：断る
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        hub.ptys.test_output(&id, &redraws(6000), 9000);
+        hub.ptys.test_output_screen_only(&id, BOX, 9000);
+        assert!(!hub.prompt_visible(&id), "印が無ければ、控えの追いつきでは止めない");
+        hub.ptys.test_stop_next(&id, TEST_STOP_READ);
+        assert!(hub.prompt_visible(&id));
+        assert_eq!(hub.ptys.test_rebuilt(&id), (true, 1));
+        assert!(send(&hub, &id).is_err());
+        hub.ptys.test_output_buf_only(&id, BOX);
+        assert!(!hub.ptys.rebuilt_hold(&id));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn agent_enter_waits_and_looks_again_on_both_paths() {
+        let enter = |hub: &Arc<Hub>, id: &str, path: usize| if path == 0 { hub.send_from_agent(id, "", true, None, None).map(|_| ()) } else { hub.send_key(id, "enter", 1, By::Agent).map(|_| ()) };
+        // 待っているあいだに確認が出たら、どちらの道でも Enter を書かない
+        for path in 0..2 {
+            let (hub, d, id) = prompt_hub("idle");
+            hub.ptys.test_output(&id, UI, 9000);
+            hub.ptys.test_output(&id, BOX, 9000);
+            let (h2, id2) = (hub.clone(), id.clone());
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                h2.ptys.test_output(&id2, ASK, 0);
+            });
+            let r = enter(&hub, &id, path);
+            t.join().unwrap();
+            assert!(r.is_err(), "{path}");
+            assert!(!writes(&hub).iter().any(|w| w == "\r"), "{path}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // 確認が出なければ、待ってから Enter を書く
+        for path in 0..2 {
+            let (hub, d, id) = prompt_hub("idle");
+            hub.ptys.test_output(&id, UI, 9000);
+            hub.ptys.test_output(&id, BOX, 9000);
+            let at = std::time::Instant::now();
+            assert!(enter(&hub, &id, path).is_ok() && at.elapsed() >= Duration::from_millis(600), "{path}");
+            assert_eq!(writes(&hub), vec!["\r".to_string()], "{path}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        // 人のキーは待たない
+        let (hub, d, id) = prompt_hub("idle");
+        hub.ptys.test_output(&id, UI, 9000);
+        hub.ptys.test_output(&id, BOX, 9000);
+        let at = std::time::Instant::now();
+        assert!(hub.send_key(&id, "enter", 1, By::Human).unwrap());
+        assert!(at.elapsed() < Duration::from_millis(600));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 作り直しの前に確認が出て、作り直しのあとは語の無い出力だけ（確認の字は控えの中だけに残る）。状態は updatedAt 5（作り直しより前）の idle
+    fn rebuilt_with_old_prompt() -> (Arc<Hub>, PathBuf, String) {
+        let (hub, d, id) = prompt_hub("idle");
+        for x in [UI, ASK] {
+            hub.ptys.test_output(&id, x, 9000);
+        }
+        rebuild_screen(&hub, &id);
+        hub.ptys.test_output(&id, &redraws(6000), 9000);
+        hub.ptys.test_output(&id, BOX, 9000);
+        hub.refresh_status(true);
+        assert!(!hub.prompt_seen(&id) && hub.rebuilt_hold(&id) && !hub.ptys.has_rebuilt_sign(&id), "作り直しより前に書かれた idle は、しるしにしない");
+        std::thread::sleep(Duration::from_millis(5));
+        (hub, d, id)
+    }
+    fn write_status(d: &Path, file: &str, v: Value) {
+        std::fs::write(d.join("sessions").join(file), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn rebuilt_hold_eases_after_an_idle_written_after_the_rebuild() {
+        let (hub, d, id) = rebuilt_with_old_prompt();
+        assert!(send(&hub, &id).is_err());
+        // 作り直しのあとに idle と書かれた：それより前の確認の字は見ない
+        write_status(&d, "1.json", json!({ "pid": 1, "sessionId": id, "status": "idle", "updatedAt": now_ms() }));
+        hub.refresh_status(true);
+        assert!(hub.ptys.has_rebuilt_sign(&id));
+        assert!(!hub.rebuilt_hold(&id) && !hub.prompt_visible(&id));
+        assert!(hub.ptys.test_rebuilt(&id).0 && hub.ptys.rebuilt_hold(&id), "印と、しるしを使わない見方は、そのまま");
+        assert!(hub.public_session(&hub.session(&id).unwrap()).get("rebuiltHold").is_none());
+        assert!(send(&hub, &id).is_ok());
+        // いまの状態が waiting・無いときは、しるしがあっても止める
+        for st in ["waiting", ""] {
+            set_status(&d, &id, st);
+            hub.refresh_status(true);
+            assert!(hub.rebuilt_hold(&id) && send(&hub, &id).is_err(), "{st}");
+        }
+        set_status(&d, &id, "idle");
+        hub.refresh_status(true);
+        assert!(!hub.rebuilt_hold(&id));
+        // しるしのあとに新しい確認の字が来たら、止める
+        hub.ptys.test_output(&id, ASK, 0);
+        assert!(hub.rebuilt_hold(&id));
+        // 作り直したら、しるしは外れる
+        rebuild_screen(&hub, &id);
+        assert!(!hub.ptys.has_rebuilt_sign(&id));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebuilt_sign_does_not_skip_output_that_came_after_the_idle() {
+        let (hub, d, id) = rebuilt_with_old_prompt();
+        write_status(&d, "1.json", json!({ "pid": 1, "sessionId": id, "status": "idle", "updatedAt": now_ms() }));
+        std::thread::sleep(Duration::from_millis(5));
+        // idle と書かれたあとに届いた確認の字は、しるしの所より後に残る
+        hub.ptys.test_output(&id, &format!("{}{ASK}", redraws(200)), 0);
+        hub.refresh_status(true);
+        assert!(hub.ptys.has_rebuilt_sign(&id) && hub.rebuilt_hold(&id));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rebuilt_sign_needs_an_idle_of_this_conversation_written_after_the_rebuild() {
+        type Case = fn(&str, i64) -> Vec<(&'static str, Value)>;
+        let cases: [(&str, Case); 3] = [
+            ("作り直しのあとの busy", |id, t| vec![("1.json", json!({ "pid": 1, "sessionId": id, "status": "busy", "updatedAt": t }))]),
+            ("同じ会話の片方が waiting", |id, t| {
+                vec![
+                    ("1.json", json!({ "pid": 1, "sessionId": id, "status": "idle", "updatedAt": t })),
+                    ("2.json", json!({ "pid": 2, "sessionId": id, "status": "waiting", "updatedAt": 5 })),
+                ]
+            }),
+            ("updatedAt が無い", |id, _| vec![("1.json", json!({ "pid": 1, "sessionId": id, "status": "idle" }))]),
+        ];
+        for (name, files) in cases {
+            let (hub, d, id) = rebuilt_with_old_prompt();
+            for (f, v) in files(&id, now_ms()) {
+                write_status(&d, f, v);
+            }
+            hub.refresh_status(true);
+            assert!(!hub.ptys.has_rebuilt_sign(&id) && hub.rebuilt_hold(&id), "{name}");
+            assert!(send(&hub, &id).is_err(), "{name}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

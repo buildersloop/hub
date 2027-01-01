@@ -27,6 +27,8 @@ const STALE_QUIET_MS: i64 = 2000;
 const SCREEN_SCROLLBACK: usize = 200;
 /// 端末の再現を作り直したあとに見る、控えの末尾の大きさ（バイト）
 const REBUILT_WINDOW: usize = 128 * 1024;
+/// 控えの終わりの記録（時刻と、控えの終わりのバイト数）を、いくつまで残すか
+const SIGN_MARKS: usize = 256;
 /// 別の画面の出入りを数えるとき、前の出力から持ち越す末尾の長さ（並びが、いくつの出力に分かれても数える）
 const ESC_TAIL: usize = 64;
 /// 端末の再現を触る所の印（試験で、その所で止めるため。配る exe には、止めるしかけが無い）
@@ -108,6 +110,15 @@ mod job {
     }
 }
 
+/// 作り直しのあとのしるし：Claude Code が、作り直しより後に idle と書いたとき、その時刻より前に控えにあった出力の終わり（sign）。
+/// marks は、状態を読む前に記録した（時刻, 控えの終わり）
+#[derive(Default)]
+struct RebuiltSign {
+    rebuilt_ms: i64,
+    sign: u64,
+    marks: std::collections::VecDeque<(i64, u64)>,
+}
+
 pub struct PtyRec {
     writer: Mutex<Box<dyn Write + Send>>,
     /// 人がいま打っている 1 行の帳面（会話での承認。chatapprove.rs）。実際に書いた順に付けるため、writer の鍵を持ったまま変える
@@ -134,6 +145,12 @@ pub struct PtyRec {
     esc_tail: Mutex<String>,
     /// 作り直したことを、出力の外（大きさを変える・画面を読む）から画面に知らせる先（会話の ID と、知らせの列）
     rebuilt_note: Option<(String, Sender<PtyEvent>)>,
+    /// 出力を端末の再現に入れ始めた回数と、控えに足し終えた回数（字が無くて控えに足さない回も数える）。
+    /// 2 つが違うあいだは、再現に入ったのに控えにまだ無い出力がある
+    fed_in: AtomicU64,
+    fed_done: AtomicU64,
+    /// 作り直しのあとのしるし（作り直した時刻・しるしの所・控えの終わりの記録）。この鍵は、ほかの鍵を持ったまま取ってよい一番内側
+    rebuilt_sign: Mutex<RebuiltSign>,
     /// 試験：次に、端末の再現の中で止まる所（TEST_STOP_* の組み合わせ）
     #[cfg(test)]
     test_panic: std::sync::atomic::AtomicU8,
@@ -577,6 +594,9 @@ impl PtyManager {
             alt_screen: AtomicBool::new(false),
             esc_tail: Mutex::default(),
             rebuilt_note: Some((sess.id.clone(), self.tx.clone())),
+            fed_in: AtomicU64::new(0),
+            fed_done: AtomicU64::new(0),
+            rebuilt_sign: Mutex::new(RebuiltSign::default()),
             #[cfg(test)]
             test_panic: std::sync::atomic::AtomicU8::new(0),
             resized_at: AtomicI64::new(now_ms()),
@@ -607,6 +627,8 @@ impl PtyManager {
                     Ok(n) => n,
                 };
                 let (rebuilt, bad) = (r2.rebuilt.load(Ordering::SeqCst), r2.screen_bad.load(Ordering::SeqCst));
+                // 再現 → 控えの順は変えない。入れ始めと足し終えを数える
+                r2.fed_in.fetch_add(1, Ordering::SeqCst);
                 let replies = {
                     let (row, col) = Self::feed_screen(&r2, &chunk[..n]);
                     terminal_replies(&mut tail, &chunk[..n], row, col)
@@ -625,11 +647,13 @@ impl PtyManager {
                 pending.extend_from_slice(&chunk[..n]);
                 let text = take_utf8(&mut pending);
                 if text.is_empty() {
+                    r2.fed_done.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 // 控えに足すのと、通しの番号を決めるのは、同じ鍵の中で行う（描き直しの控えと、知らせの順がずれないように）
                 let mut b = r2.buf.lock();
                 let end = Self::feed_buf(&r2, &mut b, &text);
+                r2.fed_done.fetch_add(1, Ordering::SeqCst);
                 let _ = tx.send(PtyEvent::Data { id: id.clone(), text, end, gen });
                 drop(b);
             }
@@ -691,6 +715,7 @@ impl PtyManager {
     /// 別の画面にいるかの数え（alt_screen・esc_tail）は、残す
     fn rebuild_screen(r: &PtyRec, sc: &mut vt100::Parser, rows: u16, cols: u16) -> (u64, bool) {
         *sc = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+        Self::reset_sign(r);
         let fresh = !r.screen_bad.swap(true, Ordering::SeqCst);
         let count = r.rebuilt.fetch_add(1, Ordering::SeqCst) + 1;
         r.output_rev.fetch_add(1, Ordering::SeqCst);
@@ -775,7 +800,12 @@ impl PtyManager {
         let line = if r.claude {
             let look = r.line.lock().needs_look(data, mark);
             // 画面を読む途中で止まったときは、確認が見えているとみなす（止める側）
-            let prompt = look && (asking || looks_like_permission_prompt(&Self::prompt_text_rec(r)) || Self::screen_text_checked(r).map_or(true, |t| looks_like_permission_prompt(&t)));
+            // 作り直しの印のあいだは、エージェントの入力を止めるのと同じ見方でも見る（打鍵は断らない。承認の行に数えないだけ）
+            let prompt = look
+                && (asking
+                    || looks_like_permission_prompt(&Self::prompt_text_rec(r))
+                    || Self::screen_text_checked(r).map_or(true, |t| looks_like_permission_prompt(&t))
+                    || Self::rebuilt_hold_rec(r));
             r.line.lock().human(data, mark, prompt, now_ms())
         } else {
             None
@@ -900,23 +930,79 @@ impl PtyManager {
 
     /// 端末の再現を作り直したあと（画面全体が描き直されるまで）、エージェントの入力を止めるか。
     /// 最後に画面を全部消した所より後の控えを全部見て（確認の語の見方は、控えの末尾を見るときと同じ）、語があれば止める。
-    /// その所が控えの中で決められないときも止める。人の入力は、ここを見ない
+    /// その所が控えの中で決められないとき・控えが再現に追いついていないときも止める。人のキーの入力は断らない
+    /// （人の打鍵は、会話での承認の行に数えるかだけを、ここで見る）
     pub fn rebuilt_hold(&self, id: &str) -> bool {
-        let Some(r) = self.get(id) else { return false };
-        if !r.screen_bad.load(Ordering::SeqCst) {
-            return false;
+        self.get(id).is_some_and(|r| Self::rebuilt_hold_rec(&r))
+    }
+    fn rebuilt_hold_rec(r: &PtyRec) -> bool {
+        r.screen_bad.load(Ordering::SeqCst) && Self::rebuilt_text(r, None).is_none_or(|t| permission_prompt_anywhere(&t))
+    }
+    /// 作り直しのあとの止めを、しるしも使って見る（use_sign：しるしを使ってよいか。決めるのは呼ぶ側〔Hub::rebuilt_hold〕）。
+    /// しるしを使うときは、しるしの所より前の出力を見ない。ほかの止める形（所が決められない・別の画面・控えの追いつき）は同じ
+    pub fn rebuilt_hold_signed(&self, id: &str, use_sign: bool) -> bool {
+        self.get(id).is_some_and(|r| {
+            let sign = if use_sign { Some(r.rebuilt_sign.lock().sign).filter(|s| *s > 0) } else { None };
+            r.screen_bad.load(Ordering::SeqCst) && Self::rebuilt_text(&r, sign).is_none_or(|t| permission_prompt_anywhere(&t))
+        })
+    }
+    /// 作り直した：時刻を控え、しるしを外す
+    fn reset_sign(r: &PtyRec) {
+        let mut g = r.rebuilt_sign.lock();
+        g.rebuilt_ms = now_ms();
+        g.sign = 0;
+    }
+    /// 控えの終わりと、その時刻を記録する（Claude Code の状態を読む前に呼ぶ。しるしの所を決めるのに使う）
+    pub fn mark_output(&self, id: &str) {
+        let Some(r) = self.get(id) else { return };
+        // 時刻は、控えの終わりを読んだあとに取る（その時刻には、そこまでの出力が控えにあった）
+        let (end, ms) = {
+            let b = r.buf.lock();
+            (b.1, now_ms())
+        };
+        let mut g = r.rebuilt_sign.lock();
+        g.marks.push_back((ms, end));
+        while g.marks.len() > SIGN_MARKS {
+            g.marks.pop_front();
         }
-        Self::rebuilt_text(&r).is_none_or(|t| permission_prompt_anywhere(&t))
+    }
+    /// 作り直しの印があれば、作り直した時刻
+    pub fn rebuilt_since(&self, id: &str) -> Option<i64> {
+        let r = self.get(id)?;
+        let g = r.rebuilt_sign.lock();
+        r.screen_bad.load(Ordering::SeqCst).then_some(g.rebuilt_ms)
+    }
+    /// Claude Code が、作り直しより後の時刻 t に idle と書いた：t 以前に記録した控えの終わりを、しるしの所にする
+    /// （そこまでの出力は t より前に控えにあり、t には確認が開いていなかった）。t 以前の記録が無ければ、しるしにしない
+    pub fn set_rebuilt_sign(&self, id: &str, t: i64) {
+        let Some(r) = self.get(id) else { return };
+        let mut g = r.rebuilt_sign.lock();
+        if !r.screen_bad.load(Ordering::SeqCst) || t <= g.rebuilt_ms {
+            return;
+        }
+        if let Some(pos) = g.marks.iter().filter(|m| m.0 <= t).map(|m| m.1).max() {
+            g.sign = g.sign.max(pos);
+        }
+    }
+    /// しるしがあるか
+    pub fn has_rebuilt_sign(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|r| r.rebuilt_sign.lock().sign > 0)
+    }
+    /// 出力を再現に入れ始めた回数と、控えに足し終えた回数
+    fn fed_counts(r: &PtyRec) -> (u64, u64) {
+        (r.fed_in.load(Ordering::SeqCst), r.fed_done.load(Ordering::SeqCst))
     }
     /// 作り直しのあとに見る字：控えの末尾 REBUILT_WINDOW の中で、最後に画面を全部消した所（ESC[2J・ESC c）より後。
     /// その所が無いときは、起動のはじめ（控えが全部残っているとき）か、確かめた所（stale_to）より後。
-    /// いま別の画面にいる・所が決められない・所の後に別の画面の出入りがあるときは None（決められない）
-    fn rebuilt_text(r: &PtyRec) -> Option<String> {
+    /// いま別の画面にいる・所が決められない・所の後に別の画面の出入りがある・控えが再現に追いついていない
+    /// （写す前と後の両方で見る）ときは None（決められない）。sign（しるしの所）があれば、そこより前も見ない
+    fn rebuilt_text(r: &PtyRec, sign: Option<u64>) -> Option<String> {
         if r.alt_screen.load(Ordering::SeqCst) {
             return None;
         }
-        let (raw, known_from, whole) = {
+        let (raw, known_from, whole, caught, sign_from) = {
             let b = r.buf.lock();
+            let fed = Self::fed_counts(r);
             let kept_from = b.1.saturating_sub(b.0.len() as u64);
             let mut start = b.0.len().saturating_sub(REBUILT_WINDOW);
             while !b.0.is_char_boundary(start) {
@@ -930,23 +1016,40 @@ impl PtyManager {
                 }
                 from - start
             });
-            (b.0[start..].to_string(), known_from, kept_from == 0 && start == 0)
+            let sign_from = sign.filter(|s| *s >= kept_from + start as u64).map(|s| {
+                let mut from = ((s - kept_from) as usize).min(b.0.len());
+                while !b.0.is_char_boundary(from) {
+                    from += 1;
+                }
+                from - start
+            });
+            let raw = b.0[start..].to_string();
+            (raw, known_from, kept_from == 0 && start == 0, fed.0 == fed.1 && Self::fed_counts(r) == fed, sign_from)
         };
+        if !caught {
+            return None;
+        }
         let at = match last_full_clear(&raw) {
             Some(c) => c,
             None if whole => 0,
             None => known_from?,
         };
+        let at = sign_from.map_or(at, |s| at.max(s));
         let t = &raw[at..];
         (!switches_screen(t)).then(|| plain_text(t))
     }
-    /// 作り直しのあとの止めを、人が外す（画面で確かめたとき）：ここまでの出力は確かめたとし、印を外す。外したら true
-    pub fn clear_rebuilt(&self, id: &str) -> bool {
-        let Some(r) = self.get(id) else { return false };
+    /// 作り直しのあとの止めを、人が外す（画面で確かめたとき）：ここまでの出力は確かめたとし、印を外す。外したら Some(true)。
+    /// 印があって、再現に入ったのに控えにまだ無い出力があるときは、外さない（None。少し待って、もう一度押してもらう）
+    pub fn clear_rebuilt(&self, id: &str) -> Option<bool> {
+        let Some(r) = self.get(id) else { return Some(false) };
         let b = r.buf.lock();
+        let fed = Self::fed_counts(&r);
+        if fed.0 != fed.1 && r.screen_bad.load(Ordering::SeqCst) {
+            return None;
+        }
         r.stale_to.fetch_max(b.1, Ordering::SeqCst);
         r.output_rev.fetch_add(1, Ordering::SeqCst);
-        r.screen_bad.swap(false, Ordering::SeqCst)
+        Some(r.screen_bad.swap(false, Ordering::SeqCst))
     }
 
     /// いま見えている画面の字。読む途中で止まったら None（作り直して印を立てる）
@@ -1326,16 +1429,29 @@ mod tests {
         }
         /// 試験：出力が ago ミリ秒前に届いたことにする
         pub(crate) fn test_output(&self, id: &str, out: &str, ago: i64) {
+            self.test_output_screen_only(id, out, ago);
+            self.test_output_buf_only(id, out);
+        }
+        /// 試験：出力を再現にだけ入れる（出力を読む糸の、入れ始めから控えに足し終えるまでのあいだ）
+        pub(crate) fn test_output_screen_only(&self, id: &str, out: &str, ago: i64) {
             let r = self.get(id).unwrap();
+            r.fed_in.fetch_add(1, Ordering::SeqCst);
             Self::feed_screen(&r, out.as_bytes());
-            Self::feed_buf(&r, &mut r.buf.lock(), out);
             r.last_output_at.store(now_ms() - ago, Ordering::SeqCst);
+        }
+        /// 試験：再現に入れた出力を、控えに足す
+        pub(crate) fn test_output_buf_only(&self, id: &str, out: &str) {
+            let r = self.get(id).unwrap();
+            let mut b = r.buf.lock();
+            Self::feed_buf(&r, &mut b, out);
+            r.fed_done.fetch_add(1, Ordering::SeqCst);
         }
         /// 試験：端末の再現が壊れて、作り直したことにする
         pub(crate) fn test_break_screen(&self, id: &str) {
             let r = self.get(id).unwrap();
             let (rows, cols) = r.screen.lock().screen().size();
             *r.screen.lock() = vt100::Parser::new(rows, cols, SCREEN_SCROLLBACK);
+            Self::reset_sign(&r);
             r.screen_bad.store(true, Ordering::SeqCst);
             r.rebuilt.fetch_add(1, Ordering::SeqCst);
         }
@@ -1371,6 +1487,9 @@ mod tests {
             alt_screen: AtomicBool::new(false),
             esc_tail: Mutex::default(),
             rebuilt_note: None,
+            fed_in: AtomicU64::new(0),
+            fed_done: AtomicU64::new(0),
+            rebuilt_sign: Mutex::new(RebuiltSign::default()),
             #[cfg(test)]
             test_panic: std::sync::atomic::AtomicU8::new(0),
             resized_at: AtomicI64::new(0),
@@ -1426,6 +1545,22 @@ mod tests {
         type_keys(&m, "決-12 承認\r");
         assert_eq!(next().expect("行").bad, Some(chatapprove::Bad::Prompt));
         assert_eq!(m.test_rebuilt("s1"), (true, 1));
+    }
+
+    #[test]
+    fn human_approval_lines_look_at_the_whole_output_while_the_screen_mark_is_up() {
+        // 作り直しの印のあいだは、控えの末尾より前（最後に全部消した所より後）に確認の語があれば、人の承認の行に数えない
+        let out = format!("\x1b[2J Do you want to create memo.txt?\r\n \u{276f} 1. Yes\r\n   2. No\r\n{}", "done line\r\n".repeat(600));
+        let (m, next) = human_lines(&out, true, false);
+        type_keys(&m, "決-12 承認\r");
+        assert_eq!(next().expect("行").bad, None, "印が無ければ、いつもの見方（控えの末尾と画面）");
+        let (m, next) = human_lines(&out, true, false);
+        m.test_break_screen("s1");
+        assert!(!looks_like_permission_prompt(&m.prompt_text("s1")) && !looks_like_permission_prompt(&m.screen_text("s1")));
+        type_keys(&m, "決-12 承認\r");
+        assert_eq!(next().expect("行").bad, Some(chatapprove::Bad::Prompt));
+        // 人の打鍵そのものは断らない
+        assert!(m.write_ordered("s1", "a".into(), Mark::Key));
     }
 
     fn human_lines(initial: &str, claude: bool, asking: bool) -> (PtyManager, impl Fn() -> Option<Line>) {
