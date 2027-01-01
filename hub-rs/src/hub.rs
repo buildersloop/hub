@@ -2097,7 +2097,7 @@ impl Hub {
             .iter()
             .map(|s| s.to_string()),
         );
-        lines.join("\n") + &self.dept_block(s) + &org_rules_block(&org) + &self.company_rules_block()
+        lines.join("\n") + &self.dept_block(s) + &self.policy_block(s) + &org_rules_block(&org) + &self.company_rules_block()
     }
 
     // ---- 経営：部門の割り当て・社長の起動・停止検査・起動の設定・計画の承認待ち

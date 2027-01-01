@@ -13,6 +13,7 @@ mod company;
 mod connections;
 mod crash;
 mod crules;
+mod goals;
 mod guard;
 mod hub;
 mod inbox;

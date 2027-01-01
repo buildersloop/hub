@@ -28,6 +28,14 @@ fn opt_s(a: &[Value], i: usize) -> String {
 fn obj(a: &[Value], i: usize) -> Map<String, Value> {
     a.get(i).and_then(|v| v.as_object()).cloned().unwrap_or_default()
 }
+/// 事業の id の並び。無い（null）なら None（＝全部）。形が違えば断る（「全部」と取り違えない）
+fn opt_ids(a: &[Value], i: usize) -> Result<Option<Vec<String>>> {
+    match a.get(i) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(l)) => l.iter().map(|x| x.as_str().map(String::from).ok_or_else(|| anyhow!("事業の id（文字列）の並びが必要です"))).collect::<Result<Vec<_>>>().map(Some),
+        _ => Err(anyhow!("事業の id の並びが必要です")),
+    }
+}
 /// 台帳の番号（数・"12"・"#12"）
 fn order_no(a: &[Value], i: usize) -> Result<u64> {
     let n = match a.get(i) {
@@ -400,6 +408,15 @@ pub fn dispatch(hub: &Arc<Hub>, info: &UiInfo, ch: &str, a: &[Value]) -> Result<
             let o = obj(a, 1);
             hub.company_add_task(&s(a, 0)?, o.get("dept").and_then(|v| v.as_str()), o.get("prio").and_then(|v| v.as_str()), o.get("text").and_then(|v| v.as_str()))?
         }
+        // 事業の目標を、全社の GOALS.md の「事業ごとの方針」の節にまとめる：下書き（読むだけ）・まとめる・戻す。人の画面だけ（MCP からは呼ばない。不変条件 16）
+        "company:goalsDraft" => hub.company_goals_draft(opt_ids(a, 0)?.as_deref())?,
+        "company:goalsMerge" => {
+            // 中身が無い（届いていない）ときは、空で上書きしない
+            let items = a.get(2).and_then(|v| v.as_array()).ok_or_else(|| anyhow!("まとめる事業の並びが必要です"))?;
+            let items = items.iter().map(|x| Ok((s(&[x["id"].clone()], 0)?, s(&[x["sha"].clone()], 0)?))).collect::<Result<Vec<_>>>()?;
+            hub.company_goals_merge(&s(a, 0)?, &s(a, 1)?, &items, By::Human)?
+        }
+        "company:goalsRestore" => hub.company_goals_restore(opt_ids(a, 0)?.as_deref(), By::Human)?,
         // タスクの一覧の名前（BACKLOG.md → TASK.md）：ようすを見る・変える・戻す。人の画面だけ（MCP からは呼ばない。不変条件 16）
         "company:taskFiles" => hub.company_task_files(&s(a, 0)?)?,
         "company:taskRename" => hub.company_task_rename(&s(a, 0)?, By::Human)?,
@@ -470,6 +487,8 @@ mod tests {
         assert!(allowed("company:overview"));
         assert!(allowed("company:approve"));
         assert!(allowed("company:taskRename"));
+        assert!(allowed("company:goalsMerge"));
+        assert!(allowed("company:goalsRestore"));
         assert!(allowed("company:taskRestore"));
         assert!(allowed("session:dept"));
         assert!(allowed("session:launchGet"));

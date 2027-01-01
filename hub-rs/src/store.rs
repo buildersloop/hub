@@ -241,6 +241,16 @@ pub struct CompanyGoalRec {
     pub at: i64,
 }
 
+/// 事業の目標を、全社の GOALS.md の節にまとめた記録（hub.json の goalsMerged。goals.rs）：いつ・事業の GOALS.md を変えた名前（空なら、名前は変えていない）
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalsMerged {
+    #[serde(default, deserialize_with = "lenient_ms")]
+    pub at: i64,
+    #[serde(default, deserialize_with = "lenient")]
+    pub file: String,
+}
+
 /// 組織のルールのファイル（hub.json の orgRuleFiles。orgfile.rs）：Hub が書いた中身の指紋・時刻・書いたフォルダ
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -324,6 +334,11 @@ fn lenient_company_goals<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Str
         }
     }
     Ok(out)
+}
+/// 読めない値があっても、まとめた事業だったことは残す（黙って、前の事業の目標に戻さない）
+fn lenient_goals_merged<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, GoalsMerged>, D::Error> {
+    let Value::Object(map) = Value::deserialize(d)? else { return Ok(BTreeMap::new()) };
+    Ok(map.into_iter().filter(|(_, v)| v.is_object()).map(|(k, v)| (k, serde_json::from_value(v).unwrap_or_default())).collect())
 }
 /// 指紋かフォルダの無いものは、捨てる
 fn lenient_org_rule_files<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, OrgRuleFile>, D::Error> {
@@ -483,6 +498,9 @@ pub struct Data {
     /// 経営：人が画面で保存・確認した目標のハッシュ（V8 と同じ形）
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_company_goals")]
     pub company_goals: BTreeMap<String, CompanyGoalRec>,
+    /// 経営：目標を、全社の GOALS.md の「事業ごとの方針」の節にまとめた事業（事業の id → 記録。goals.rs）。人が画面で押した事業だけ
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_goals_merged")]
+    pub goals_merged: BTreeMap<String, GoalsMerged>,
     /// 組織のルールのファイル（事業の id → Hub が書いたもの。orgfile.rs）。人が画面で「置く」を押した事業だけ
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "lenient_org_rule_files")]
     pub org_rule_files: BTreeMap<String, OrgRuleFile>,
@@ -1572,6 +1590,7 @@ mod tests {
         assert_eq!(back["settings"]["hqBusiness"], "hq");
         assert_eq!(back["companyLedger"][0]["action"], "approved");
         assert_eq!(back["companyGoals"]["a"]["hash"], "abc");
+        assert!(back.get("goalsMerged").is_none(), "まとめた事業が無ければ、書かない（前の版の hub.json と同じ形）");
         assert_eq!(back["companyStops"]["a"]["at"], 3000);
         assert_eq!(back["companyGlobalStop"]["at"], 4000);
         assert_eq!(back["sessions"][0]["dept"], "hq");

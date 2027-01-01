@@ -812,6 +812,58 @@ public static class WE {
     } else check('タスクの一覧：画面につながる', false);
   }
 
+  // ---- 事業ごとの方針（各事業の GOALS.md → 全社の GOALS.md の節）：下書きを差つきで見て、画面のボタンでまとめる・戻す
+  if (rustNow && tools.includes('company_get')) {
+    check('事業ごとの方針：まとめる・戻す・下書きの道具は、AI には無い', !tools.some((n) => /goals/i.test(n)), tools.filter((n) => /goal/i.test(n)).join(','));
+    const ui = ship ? null : await screen();
+    if (ship) console.log('SKIP 事業ごとの方針にまとめる・戻す（画面を使うので、試験用の版で確かめる）');
+    else if (ui) {
+      const inv = (ch, ...a) => ui.ev(`window.hub.invoke(${[ch, ...a].map((x) => JSON.stringify(x)).join(',')})`);
+      const got = async () => JSON.parse(txt(await call('company_get', { business: 'goalsapp' })));
+      const until = async (f) => { for (let i = 0; i < 40; i++) { if (await f()) return true; await sleep(250); } return false; };
+      const press = (t) => ui.ev(`(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent === ${JSON.stringify(t)}); if (!b) return false; b.click(); return true; })()`);
+      const boxText = () => ui.ev('(document.querySelector("[data-co=goalsmerge]") || {}).textContent || ""');
+      // 全社の事業は、下地の orghq（作業フォルダは WORK）。まとめる事業は、自分のフォルダを持つ作りものを 1 つ足す
+      const hq = path.join(WORK, 'company', 'GOALS.md'), app = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-e2e-goals-'));
+      const co = path.join(app, 'company'), gf = path.join(co, 'GOALS.md');
+      for (const d of [co, path.dirname(hq)]) fs.mkdirSync(d, { recursive: true });
+      const body = '# GOALS\r\n\r\n## 今期\r\ne2e の事業の目標\r\n';
+      fs.writeFileSync(gf, body);
+      const mk = await inv('business:upsert', { id: 'goalsapp', name: 'e2e の事業', cwd: app });
+      check('事業ごとの方針：試す事業を用意する', mk.ok, JSON.stringify(mk).slice(0, 300));
+      await inv('company:setGoals', 'orghq', '# 全社\n\n## 重点\ne2e の重点\n', '');
+      await ui.ev('window.__confirm = window.confirm; window.__alert = window.alert; window.confirm = (t) => { window.__asked = t; return true; }; window.alert = (t) => { window.__alerted = t; }; openCompany("orghq")');
+      let ok = await until(async () => /goalsapp/.test(await boxText()));
+      // goalsapp だけを選ぶ（ほかの事業の目標には触らない）
+      await ui.ev(`document.querySelectorAll('[data-co=goalsmerge] .coitem').forEach((r) => { const c = r.querySelector('input'); if (c) c.checked = r.textContent.includes('（goalsapp）'); })`);
+      ok = ok && await press('下書きを作る') && await until(async () => /\+ e2e の事業の目標/.test(await boxText()));
+      check('事業ごとの方針：下書きが、いまの全社の目標との差つきで出る（まだ何も変わらない）', ok && fs.readFileSync(gf, 'utf8') === body && !/### goalsapp/.test(fs.readFileSync(hq, 'utf8')), (await boxText()).slice(0, 300));
+      ok = await press('保存してまとめる…') && await until(() => !fs.existsSync(gf));
+      const kept = fs.readdirSync(co).filter((n) => /^GOALS\.md\.merged-\d{8}$/.test(n));
+      check('事業ごとの方針：保存すると、事業の GOALS.md は名前が変わって残る（中身は同じ）', ok && kept.length === 1 && fs.readFileSync(path.join(co, kept[0]), 'utf8') === body && /e2e の重点[\s\S]*### goalsapp/.test(fs.readFileSync(hq, 'utf8')), fs.readdirSync(co).join(','));
+      let g = await got();
+      check('事業ごとの方針：AI の道具は、全社の目標の節を返す', g.goalsSource === 'hq-section' && g.goalsVerified === true && /e2e の事業の目標/.test(g.goals), JSON.stringify([g.goalsSource, g.goalsVerified, g.goals, g.goalsNote]));
+      fs.appendFileSync(hq, '\n画面の外の書き足し\n');
+      g = await got();
+      check('事業ごとの方針：全社の目標が画面の外で変わったら、本文を渡さず「未確認」だけ', g.goals === '' && g.goalsVerified === false && /未確認/.test(g.goalsNote), JSON.stringify([g.goals, g.goalsNote]));
+      fs.writeFileSync(gf, '作り直した目標');
+      await ui.ev('openCompany("goalsapp")');
+      ok = await until(async () => /使っていません/.test(await ui.ev('document.body.textContent')));
+      const rs = await inv('company:goalsRestore', ['goalsapp']);
+      check('事業ごとの方針：作り直された GOALS.md は、画面に出し、戻すときも上書きしない', ok && rs.ok && rs.value.restored[0].ok === false && fs.readFileSync(gf, 'utf8') === '作り直した目標', JSON.stringify(rs));
+      fs.unlinkSync(gf);
+      await ui.ev('openCompany("goalsapp")');
+      check('事業ごとの方針：まとめて GOALS.md が無くなった事業の画面に、方針の節が出る', await until(async () => /この事業の方針（全社の GOALS\.md/.test(await ui.ev('document.body.textContent')) && !/まだ経営のファイル/.test(await ui.ev('document.body.textContent'))));
+      ok = await until(() => press('事業の GOALS に戻す…')) && await until(() => fs.existsSync(gf));
+      g = await got();
+      check('事業ごとの方針：画面のボタンで、事業の GOALS.md に戻る（中身は同じ）', ok && fs.readFileSync(gf, 'utf8') === body && g.goalsSource === undefined, fs.readdirSync(co).join(','));
+      await ui.ev('window.confirm = window.__confirm; window.alert = window.__alert; true');
+      await inv('business:archive', 'goalsapp', true);
+      for (const d of [app, path.dirname(hq)]) fs.rmSync(d, { recursive: true, force: true });
+      ui.close();
+    } else check('事業ごとの方針：画面につながる', false);
+  }
+
   // ---- 組織のルールのファイル：人が「置く」を押した事業の作業フォルダにだけ書き、書き換えられていたら、起こす前に止める（画面が要る）
   const ruleFile = path.join(WORK, '.claude', 'rules', 'buildersloop-hub', 'hub-org-rules.md');
   if (rustNow) {

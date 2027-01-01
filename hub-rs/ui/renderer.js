@@ -1378,7 +1378,7 @@ async function coAll(ov) {
   const badge = {
     ledger: sum.stalledOrders ? `⚠ ${sum.stalledOrders}` : sum.openOrders ? String(sum.openOrders) : '',
     meeting: [sum.meeting ? '● 会議中' : '', sum.asks ? `⚠ ${sum.asks}` : ''].filter(Boolean).join(' '),
-    biz: live.some((b) => b.goalsVerified === false) ? '⚠' : '',
+    biz: live.some((b) => goalsChanged(b) || b.goalsUnused) ? '⚠' : '',
     settings: hqLow || (L.businesses || []).some((x) => x.over) || L.overTotal ? '⚠' : '',
   };
   const body = el('div', { className: 'cotabbody' });
@@ -1442,8 +1442,9 @@ async function coBizTab(live) {
     el('td', { textContent: b.lead ? `${b.lead.status === 'running' ? '●' : '○'} ${b.lead.name}${b.hq ? '' : '（前の版）'}` : '—' })));
   const out = [el('div', { className: 'codim', textContent: '事業の名前を押すと、その事業の画面（目標・承認・停止・計画の承認待ち・日報・組織）を開きます。上の事業のボタンからも開けます。承認待ち・計画の承認待ち・CLAUDE.md の変更案は、上の「決裁箱」にまとめています。' }),
     el('div', { className: 'coscroll' }, el('table', { className: 'cotable' }, el('tr', {}, th('事業'), th('進行中'), th('未着手'), th('ブロック'), th('承認待ち'), th('最新の日報'), th('停止'), th('社長')), ...rows))];
-  const gch = live.filter((b) => b.goalsVerified === false);
+  const gch = live.filter(goalsChanged);
   if (gch.length) out.push(coH('⚠ 目標が、画面の外で変わった事業'), ...gch.map((b) => el('div', { className: 'coitem warn' }, el('div', { className: 'cotext', textContent: `${b.name}：GOALS.md が、最後に画面で保存した内容と違います。` }), el('div', { className: 'coacts' }, el('button', { textContent: '見る', onclick: () => openCompany(b.id) })))));
+  out.push(...goalsUnusedList(live));
   out.push(...await taskRenameList(live));
   out.push(await coBizSettings());
   return out;
@@ -1977,7 +1978,9 @@ async function coBiz(id) {
   const pl = await window.hub.invoke('company:plans', c.id);
   if (pl.ok && pl.value.length) out.push(coSection(`📝 計画の承認待ち（${pl.value.length}）`, true, ...pl.value.map((p) => planBox(p))));
   if (!c.installed) {
-    out.push(el('p', { textContent: 'この事業には、まだ経営のファイル（company/）がありません。「仕組みを入れる」で作ると、社長が使えるようになります。' }), coDepts(c));
+    out.push(el('p', { textContent: 'この事業には、まだ経営のファイル（company/）がありません。「仕組みを入れる」で作ると、社長が使えるようになります。' }));
+    if (c.goalsSource === 'hq-section') out.push(goalsPolicySec(c));   // ファイルの無い事業も、方針の節と「戻す」は出す
+    out.push(coDepts(c));
     // 課は、仕組みを入れた事業で使う。前に作った課が残っていれば、変える・消すために出す
     if ((c.units || []).some((u) => u.business === c.id)) out.push(coUnits(c));
     return out;
@@ -2001,7 +2004,9 @@ async function coBiz(id) {
     if (!r.ok) return toast(r.error);
     delete coDraft[c.id]; toast('保存しました'); refreshCompanyBadge(); openCompany(c.id);
   };
-  out.push(coSection('目標（GOALS.md：オーナーが書く）', !!dr || c.goalsVerified === false || !c.goals.trim(),
+  // まとめた事業は、全社の目標の節を見せるだけ（goals.js）
+  if (c.goalsSource === 'hq-section') out.push(goalsPolicySec(c));
+  else out.push(coSection('目標（GOALS.md：オーナーが書く）', !!dr || c.goalsVerified === false || !c.goals.trim(),
     c.goalsVerified === false ? el('div', { className: 'costop', textContent: '⚠ 目標が、最後に画面で保存・確認した内容と違います（画面の外で変わりました）。中身を確かめてください。' }) : '',
     c.goalsInvisible ? el('div', { className: 'costop', textContent: '⚠ 目標に、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、「いまの内容を確かめた」は使えません。中身を見て「目標を保存」すると、見えない文字を除いて保存します。' }) : '',
     dr && dr.base !== c.goals ? el('div', { className: 'costop', textContent: '⚠ 書きかけのあとに、目標のファイルが変わりました。このままでは保存できません。「書きかけを捨てる」で、いまの内容を読み直してください。' })
@@ -2010,6 +2015,7 @@ async function coBiz(id) {
     el('div', { className: 'corow' }, el('button', { className: 'on', textContent: '目標を保存', onclick: saveGoals }),
       dr ? el('button', { textContent: '書きかけを捨てる', onclick: () => { delete coDraft[c.id]; openCompany(c.id); } }) : '',
       c.goalsVerified === false && !dr && !c.goalsInvisible ? el('button', { textContent: 'いまの内容を確かめた', title: '上に出ている内容を、あなたが確かめた目標として記録します', onclick: () => coDo('company:ackGoals', [c.id, c.goals], '記録しました') }) : '')));
+  if (c.hq) out.push(await goalsMergeSec(c));
   // 全社の必ず守るルール（全社の事業だけ。目標の隣。crules.rs）
   if (c.rulesMax) out.push(coSection('📘 全社のルール（RULES.md：あなたが確かめた版だけを、全セッションに配る）', c.rulesVerified !== true || !!coRulesDraft.d,
     ...coRulesBox(c, () => { refreshCompanyBadge(); openCompany(c.id); })));

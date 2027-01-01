@@ -1618,6 +1618,71 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
     assert.strictEqual((await u.taskListInfo('a'))[0].dataset.taskboth, 'a');
     assert.strictEqual(inboxUi().coBadge({ pending: 0, plans: 0, proposals: 0, claudemd: 0, asks: 0, unverified: 0, tasks: 1 }).text, '🏛 経営 📥1（一覧 1）');
   });
+  // 事業ごとの方針（各事業の GOALS.md → 全社の目標の節。hub-rs/ui/goals.js）
+  const goalsUi = (draft, yes = true, answers = {}) => {
+    const vm = require('vm');
+    const log = { sent: [], toast: [], asked: [], alert: [], opened: [] };
+    const mk = (tag, p = {}, ...kids) => ({ tag, ...p, dataset: {}, kids: kids.filter((k) => k !== ''), append(...k) { this.kids.push(...k); }, replaceChildren(...k) { this.kids = k; },
+      get text() { return (this.textContent || '') + this.kids.map((k) => (typeof k === 'string' ? k : k.text || '')).join(''); } });
+    const invoke = async (...a) => { log.sent.push(JSON.parse(JSON.stringify(a))); return answers[a[0]] || (a[0] === 'company:goalsDraft' ? { ok: true, value: draft(a[1]) } : { ok: true, value: { merged: [], restored: [] } }); };
+    const ctx = vm.createContext({ el: mk, coH: (t) => mk('div', { textContent: t }), coSection: (t, open, ...k) => mk('details', { textContent: t, open }, ...k), fmtAt: () => '12/31 10:00', coScope: 'hq',
+      goneBox: (g, t) => mk('div', { textContent: `${t}：${g.join('／')}` }), toast: (t) => log.toast.push(t), confirm: (t) => { log.asked.push(t); return yes; }, alert: (t) => log.alert.push(t),
+      openCompany: (id) => log.opened.push(id), refreshCompanyBadge() {}, coDo: async (ch, args) => { const r = await invoke(ch, ...args); return r.ok ? r.value : null; }, window: { hub: { invoke } } });
+    vm.runInContext(['linediff.js', 'goals.js'].map((x) => fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', x), 'utf8')).join('\n') + '\n;Object.assign(globalThis, { goalsChanged, goalsUnusedList, goalsPolicySec, goalsMergeSec });', ctx);
+    const all = (n, tag) => [n].flat().flatMap((k) => [...(k.tag === tag ? [k] : []), ...all(k.kids || [], tag)]);
+    return { ...ctx, log, all, btn: (n, t) => all(n, 'button').find((b) => b.textContent === t) };
+  };
+  await checkAsync('事業ごとの方針：下書きは、選んだ事業だけで作り、いまの全社の目標との差を見せる。直した文で保存し、やめたら何も送らない', async () => {
+    const items = [{ id: 'a', name: 'A', picked: true, state: 'unverified', keep: '', long: true, sha: 's1' }, { id: 'b', name: 'B', picked: true, state: 'template', keep: 'git に入っている', long: false, sha: 's2' }, { id: 'c', name: 'C', picked: false, error: '読めない理由' }];
+    const draft = (ids) => ({ base: '全社\r\n消える行', baseShow: '全社\n消える行', verified: null, invisible: false, over: false, merged: [], text: '全社\n## 事業ごとの方針\n### a（A）\n<img src=x onerror=1>',
+      items: items.map((x) => ({ ...x, picked: !x.error && (!ids || ids.includes(x.id)) })) });
+    const u = goalsUi(draft);
+    const sec = await u.goalsMergeSec({ id: 'hq' });
+    assert.ok(/未確認/.test(sec.text) && /ひな形のまま/.test(sec.text) && /git に入っている/.test(sec.text) && /読めない理由/.test(sec.text) && /3000 字を超えて/.test(sec.text), sec.text);
+    assert.ok(u.all(sec, 'textarea').length === 0 && u.btn(sec, '保存してまとめる…') === undefined, '下書きを見る前に、保存は出さない');
+    const cb = u.all(sec, 'input');
+    assert.deepStrictEqual(cb.map((x) => [x.checked, x.disabled]), [[true, false], [true, false], [false, true]], '既定は全部。読めない事業は選べない');
+    cb[1].checked = false;
+    await u.btn(sec, '下書きを作る').onclick();
+    assert.deepStrictEqual(u.log.sent, [['company:goalsDraft', null], ['company:goalsDraft', ['a']]]);
+    assert.ok(/いまの全社の目標から消える行：消える行/.test(sec.text) && sec.text.includes('+ <img src=x onerror=1>') && /画面で確かめた版ではありません/.test(sec.text), sec.text);
+    const ta = u.all(sec, 'textarea')[0];
+    ta.value = '全社\n消える行\n### a\n直した'; ta.oninput(); ta.onchange();
+    assert.ok(sec.text.includes('+ 直した') && /消える行：(?!消える行)/.test(sec.text), sec.text);
+    // 描き直しても、書きかけは残る
+    const again = await u.goalsMergeSec({ id: 'hq' });
+    assert.ok(again.open && u.all(again, 'textarea')[0].value === ta.value && u.log.sent.length === 2);
+    await u.btn(again, '保存してまとめる…').onclick();
+    assert.deepStrictEqual(u.log.sent[2], ['company:goalsMerge', ta.value, '全社\r\n消える行', [{ id: 'a', sha: 's1' }]]);
+    assert.ok(/1 事業/.test(u.log.asked[0]) && u.log.opened.length === 1);
+    // 確認で「いいえ」・断られたとき：書きかけは残る
+    for (const [yes, ans, n] of [[false, {}, 2], [true, { 'company:goalsMerge': { ok: false, error: '変わりました' } }, 3]]) {
+      const v = goalsUi(draft, yes, ans), s = await v.goalsMergeSec({ id: 'hq' });
+      await v.btn(s, '下書きを作る').onclick();
+      await v.btn(s, '保存してまとめる…').onclick();
+      assert.ok(v.log.sent.length === n && v.log.opened.length === 0 && (await v.goalsMergeSec({ id: 'hq' })).open, JSON.stringify(v.log));
+    }
+  });
+  await checkAsync('事業ごとの方針：まとめた事業は節を読むだけで見せ、使っていない GOALS.md を知らせる。戻すは、事業ごと・全部', async () => {
+    const u = goalsUi(() => ({ merged: [{ id: 'a', name: 'A', at: 1, file: 'GOALS.md.merged-20261231', unused: false }, { id: 'b', name: 'B', at: 1, file: '', unused: true }], items: [] }));
+    const p = u.goalsPolicySec({ id: 'a', name: 'A', goals: '守りだけ', goalsNote: '', goalsUnused: true, hqInfo: { business: 'hq' } });
+    assert.ok(p.text.includes('守りだけ') && /使っていません/.test(p.text) && u.all(p, 'textarea').length === 0 && u.btn(p, '目標を保存') === undefined);
+    assert.ok(/未確認/.test(u.goalsPolicySec({ id: 'a', name: 'A', goals: '', goalsNote: '全社の目標は未確認' }).text));
+    const sec = await u.goalsMergeSec({ id: 'hq' });
+    assert.ok(/まとめた事業（2）/.test(sec.text) && sec.text.includes('company/GOALS.md.merged-20261231') && /使っていない GOALS\.md がある/.test(sec.text) && !u.btn(sec, '下書きを作る'), sec.text);
+    await u.btn(sec, '全部を戻す…').onclick();
+    await u.btn(sec, '戻す…').onclick();
+    assert.deepStrictEqual(u.log.sent.slice(1), [['company:goalsRestore', null], ['company:goalsRestore', ['a']]]);
+    const no = goalsUi(() => ({ merged: [], items: [] }), false);
+    await no.btn(no.goalsPolicySec({ id: 'a', name: 'A', goals: '' }), '事業の GOALS に戻す…').onclick();
+    assert.strictEqual(no.log.sent.length, 0);
+    const bad = goalsUi(() => ({}), true, { 'company:goalsRestore': { ok: true, value: { restored: [{ id: 'a', ok: false, error: 'GOALS.md が、もうあります' }] } } });
+    await bad.btn(bad.goalsPolicySec({ id: 'a', name: 'A', goals: '' }), '事業の GOALS に戻す…').onclick();
+    assert.ok(/もうあります/.test(bad.log.alert[0]) && /0 件/.test(bad.log.toast[0]), JSON.stringify(bad.log));
+    // まとめた事業は「目標が画面の外で変わった」に数えない（全社の事業の分だけ）
+    assert.deepStrictEqual([{ goalsVerified: false }, { goalsVerified: false, goalsSource: 'hq-section' }, { goalsVerified: true }].map(u.goalsChanged), [true, false, false]);
+    assert.ok(u.goalsUnusedList([{ id: 'a', name: 'A' }]).length === 0 && u.goalsUnusedList([{ id: 'b', name: 'B', goalsUnused: true }]).length === 2);
+  });
   await checkAsync('組織のルールのファイル：起こすのが止まったら、人に聞き、よければ同じ操作をもう一度送る。やめたら、送らない', async () => {
     const sent = [], asked = [];
     let answers = [], replies = [];

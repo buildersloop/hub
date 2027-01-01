@@ -31,8 +31,8 @@ pub const TASK_MAX: usize = 300;
 pub const TASK_FILE: &str = "TASK.md";
 /// タスクの一覧の、前の名前（V10.2 まで）。TASK.md が無い事業では、これを読み書きする
 pub const OLD_TASK_FILE: &str = "BACKLOG.md";
-/// タスクの一覧の足し書き・名前の変更・導入を 1 本ずつにする（名前を変えたすぐあとに、前の名前で書き直さないように）
-static TASK_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// タスクの一覧の足し書き・ファイルの名前の変更（タスクの一覧・まとめた目標〔goals.rs〕）・導入を 1 本ずつにする（名前を変えたすぐあとに、前の名前で書き直さないように）
+pub(crate) static FILE_MOVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// タスクの一覧の `[部門]` の長さ（課の名前〔40 文字〕も入る）
 pub const DEPT_TAG_MAX: usize = 40;
 pub const LEDGER_MAX: usize = 5000;
@@ -45,7 +45,7 @@ static ITEM_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[-*]\
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static CTRL_LINE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\u{0000}-\u{001f}\u{007f}-\u{009f}\u{2028}\u{2029}]+").unwrap());
 static CTRL_TEXT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\u{0000}-\u{0008}\u{000b}\u{000c}\u{000e}-\u{001f}\u{007f}-\u{009f}\u{2028}\u{2029}]").unwrap());
-static COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+pub(crate) static COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
 static MULTI_NL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 static APPROVAL_BODY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)^(\d{4}-\d{2}-\d{2})\s+(.*)$").unwrap());
 static DECISION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[-*]\s+\S").unwrap());
@@ -532,7 +532,7 @@ static DEPTS: LazyLock<Vec<DeptDef>> = LazyLock::new(|| {
             rules: "あなたは、全社の【社長】です（全社で 1 人。オーナー〔人〕が全体・戦略に指定した事業にいます）。オーナーが決めた全社の目標に照らして、事業の優先順位と方針を決め、部門長に仕事を頼みます。オーナーへの報告は、1 日 2 回のまとめと、オーナーの手が要るときだけです。
 
 ## 組織（V10 の全社の組織。役は、オーナーが画面で付けたもの）
-- オーナー（人）：全社と各事業の目標（company/GOALS.md）を書く。承認（APPROVALS.md）・停止・役を付けることは、Hub の画面で行う。
+- オーナー（人）：全社の目標と、その中の「事業ごとの方針」（まとめる前の事業は、その事業の目標）を書く。承認（APPROVALS.md）・停止・役を付けることは、Hub の画面で行う。
 - 社長（あなた）：全社の目標から、優先順位と方針を決め、部門長に頼む。あなたの company/ は、全社のもの。
 - 秘書：オーナー付きの補佐（まとめを作る。決めない・指示しない）。あなたと同じ、全体・戦略の事業にいる。
 - 部門長（開発部長・品質保証部長・セキュリティ部長・マーケティング部長）：全体・戦略の事業にいて、自分の部門の課に仕事を振る。
@@ -552,7 +552,7 @@ static DEPTS: LazyLock<Vec<DeptDef>> = LazyLock::new(|| {
 {RULES_4_6_PRES}
 
 ## 1 回の流れ
-1. 全社の目標（自分の company/GOALS.md）と、company_overview・directory（all=true）を読む
+1. company_get（自分の事業）で、オーナーが確かめた全社の目標（goals。事業ごとの方針も入っている）を読み、company_overview・directory（all=true）も読む
 2. 事業ごとに、目標とのずれ・止まっているもの（ブロック中・古い承認待ち）・日報が出ていない、を見つける
 3. 優先順位を決め、部門長への頼みを、下の形式で送る（1 人の部門長に、1 回 1〜3 件まで）
 4. 全社の日報（自分の company/reports/YYYY-MM-DD.md）に、事業ごとの状況・決めたこと・オーナーに頼みたいこと（承認・判断）を書く
@@ -740,7 +740,7 @@ pub fn start_prompt(dept: &str, business: &str, date: Option<&str>) -> String {
         )
     } else if dept == "hq" {
         format!(
-            "全社の状況を確認してください。buildersloop-hub の company_overview と directory（all=true）で、各事業の目標・タスクの一覧・承認待ち・日報・停止と、組織（部門長・課）を見て、全社の目標（あなたの company/GOALS.md）に照らして、次をまとめてください。① 事業の優先順位 ② 部門長への頼み（頼みの形式で、session_send で送る。部門長がいなければ、オーナーに付けることを頼む）③ 全社の日報（company/reports/{d}.md）。ほかの事業のファイルは書き換えないでください。外部への送信・公開・デプロイは、承認待ちに積むだけにしてください。"
+            "全社の状況を確認してください。buildersloop-hub の company_overview と directory（all=true）で、各事業の目標・タスクの一覧・承認待ち・日報・停止と、組織（部門長・課）を見て、全社の目標（company_get で自分の事業を読む。オーナーが確かめた目標が goals に出る）に照らして、次をまとめてください。① 事業の優先順位 ② 部門長への頼み（頼みの形式で、session_send で送る。部門長がいなければ、オーナーに付けることを頼む）③ 全社の日報（company/reports/{d}.md）。ほかの事業のファイルは書き換えないでください。外部への送信・公開・デプロイは、承認待ちに積むだけにしてください。"
         )
     } else {
         // V10：事業ごとの社長（前の版の lead）は起動しない（start_company_role が断る）。万一渡るときも、仕事は始めさせない
@@ -772,6 +772,12 @@ pub fn templates(hq: bool) -> Vec<(&'static str, String)> {
 
 ## やらないこと
 <!-- 例：新しい事業は、今期は始めない -->
+
+## 事業ごとの方針
+<!-- 事業ごとに、「### 事業の id（事業の名前）」の見出しで書く（1 つの事業は 3000 字まで）。まとめた事業のセッションに、その節を渡す。例：
+### my-app（わたしのアプリ）
+最初の公開を終えるまでは、新しい機能を足さない
+-->
 "
     } else {
         "# GOALS.md — オーナーが書く目標
@@ -1133,7 +1139,7 @@ pub(crate) fn remove_verified_file_if(p: &Path, expected_dir_key: &str, name: &s
     }
 }
 
-fn check_plain_path(p: &Path) -> Result<()> {
+pub(crate) fn check_plain_path(p: &Path) -> Result<()> {
     let base = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let meta = std::fs::symlink_metadata(p)?;
     if is_link_meta(&meta) {
@@ -1280,7 +1286,7 @@ pub(crate) fn write_in_dir(dir: &Path, expected_dir_key: &str, name: &str, conte
 }
 
 /// その名前のものがあるか（リンクでも「ある」。たどらない）。「無い」以外の失敗は、無いことにしない
-fn there(p: &Path) -> Result<bool> {
+pub(crate) fn there(p: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(p) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1440,14 +1446,14 @@ impl Hub {
         !b.cwd.trim().is_empty() && self.assert_safe_folder(&b.cwd).is_ok()
     }
 
-    fn company_dir_key(b: &Business) -> String {
+    pub(crate) fn company_dir_key(b: &Business) -> String {
         let sep = std::path::MAIN_SEPARATOR;
         format!("{}{sep}{DIR}", Hub::key(&b.cwd))
     }
 
     /// company/ の場所：事業の作業フォルダの中の、リンクでない、実際のフォルダだけ。
     /// ジャンクションで、ほかのフォルダ（ほかの事業の company/ を含む）を指させない。
-    fn company_dir(&self, b: &Business) -> Result<PathBuf> {
+    pub(crate) fn company_dir(&self, b: &Business) -> Result<PathBuf> {
         if b.cwd.trim().is_empty() {
             bail!("事業の作業フォルダが設定されていません");
         }
@@ -1472,7 +1478,7 @@ impl Hub {
     }
 
     /// company/ の中のパス。各要素は単一の名前だけ（`..`・絶対パス・別ドライブを拒否）。途中のフォルダ・ファイルがリンクなら、断る。
-    fn company_path(&self, b: &Business, parts: &[&str]) -> Result<PathBuf> {
+    pub(crate) fn company_path(&self, b: &Business, parts: &[&str]) -> Result<PathBuf> {
         let base = self.company_dir(b)?;
         let base_key = Hub::key(&base.to_string_lossy());
         let sep = std::path::MAIN_SEPARATOR;
@@ -1501,7 +1507,7 @@ impl Hub {
     }
 
     /// 切り詰めずに読む（最大 FILE_REFUSE=4MB。超過はエラー）。検証・書き戻しの土台。
-    fn company_read_full(&self, b: &Business, parts: &[&str]) -> Result<Option<String>> {
+    pub(crate) fn company_read_full(&self, b: &Business, parts: &[&str]) -> Result<Option<String>> {
         let p = self.company_path(b, parts)?;
         let expected_dir_key = Self::company_dir_key(b);
         let name = parts.last().copied().unwrap_or("");
@@ -1802,7 +1808,7 @@ impl Hub {
         Value::Object(o)
     }
 
-    fn goals_state(&self, b: &Business, goals: Option<&str>) -> (Option<bool>, Option<i64>) {
+    pub(crate) fn goals_state(&self, b: &Business, goals: Option<&str>) -> (Option<bool>, Option<i64>) {
         let d = self.store.data.lock();
         let Some(rec) = d.company_goals.get(&b.id) else {
             return (None, None);
@@ -1876,21 +1882,32 @@ impl Hub {
         s.insert("dir".into(), json!(Path::new(&b.cwd).join(DIR).to_string_lossy().to_string()));
         let mut snap: Option<CompanySnap> = None;
         let res: Result<()> = (|| {
-            let goals = self.company_read_full(b, &["GOALS.md"])?;
+            // まとめた事業は、全社の GOALS.md の節（goals.rs）。事業の GOALS.md は読まない
+            let policy = self.company_policy(b);
+            let goals = match &policy {
+                Some(p) => p.text.clone(),
+                None => self.company_read_full(b, &["GOALS.md"])?,
+            };
+            let goals_unused = self.goals_unused(b);
+            // まとめて名前を変えた GOALS.md（控え）しか無い事業も、仕組みを入れた事業のまま
+            let goals_kept = self.goals_merged(&b.id).is_some_and(|m| !m.file.is_empty());
             let (task_file, task_both) = self.company_task_file(b)?;
             let backlog = match task_file {
                 Some(n) => self.company_read(b, &[n])?,
                 None => None,
             };
             let appr = self.company_read_full(b, &["APPROVALS.md"])?;
-            s.insert("installed".into(), json!(goals.is_some() || backlog.is_some() || appr.is_some()));
+            s.insert("installed".into(), json!((policy.is_none() && goals.is_some()) || goals_kept || goals_unused || backlog.is_some() || appr.is_some()));
             // タスクの一覧の、いまのファイルの名前（TASK.md か、前の名前の BACKLOG.md）と、両方あるか（どちらを残すかは、オーナーが決める）
             s.insert("taskFile".into(), json!(task_file.unwrap_or("")));
             s.insert("taskBoth".into(), json!(task_both));
             if task_both && !ui {
                 s.insert("taskNote".into(), json!("BACKLOG.md と TASK.md の両方があります。Hub が読むのは TASK.md だけです（BACKLOG.md には書き足さない。どちらを残すかは、オーナーが決める）"));
             }
-            let (gv, saved_at) = self.goals_state(b, goals.as_deref());
+            let (gv, saved_at) = match &policy {
+                Some(p) => (p.verified, p.at),
+                None => self.goals_state(b, goals.as_deref()),
+            };
             s.insert("goalsVerified".into(), match gv { Some(v) => json!(v), None => Value::Null });
             if let Some(at) = saved_at {
                 s.insert("goalsSavedAt".into(), json!(at));
@@ -1911,6 +1928,16 @@ impl Hub {
                         "オーナーが、まだ画面で目標を確かめていません（本文は出しません）"
                     };
                     s.insert("goalsNote".into(), json!(note));
+                }
+            }
+            if let Some(p) = &policy {
+                // hq-section：全社の GOALS.md の「事業ごとの方針」の節。goalsVerified は、全社の目標を確かめたか
+                s.insert("goalsSource".into(), json!("hq-section"));
+                // だれかが作り直した（か、git に入っていて残した）、使っていない GOALS.md がある
+                s.insert("goalsUnused".into(), json!(goals_unused));
+                s.remove("goalsNote");
+                if !p.note.is_empty() {
+                    s.insert("goalsNote".into(), json!(p.note));
                 }
             }
             let bl = parse_backlog(backlog.as_deref().unwrap_or(""));
@@ -2292,7 +2319,7 @@ impl Hub {
         let b = self.company_biz(id)?;
         let mut created: Vec<String> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
-        let _g = TASK_FILE_LOCK.lock();
+        let _g = FILE_MOVE_LOCK.lock();
         for (name, body) in templates(b.id == self.company_hq_id()) {
             // 前の名前のタスクの一覧（BACKLOG.md）があれば、TASK.md は作らない（両方は作らない）
             if name == TASK_FILE {
@@ -2301,7 +2328,8 @@ impl Hub {
                     continue;
                 }
             }
-            if self.company_path(&b, &[name])?.exists() {
+            // まとめた事業の目標は、全社の GOALS.md の節（goals.rs）。事業の GOALS.md は作らない
+            if self.company_path(&b, &[name])?.exists() || (name == crate::goals::GOALS_FILE && self.goals_merged(&b.id).is_some()) {
                 skipped.push(name.to_string());
                 continue;
             }
@@ -2330,6 +2358,7 @@ impl Hub {
     /// base：画面で読み込んだときの内容。そのあとに、ほかで変わっていたら、上書きしない。
     pub fn company_set_goals(&self, id: &str, text: &str, base: Option<&str>) -> Result<Value> {
         let b = self.company_biz(id)?;
+        self.assert_goals_here(&b)?;
         // 見えない文字（幅のない文字・文字の向きの制御など）は、除いて保存する（見た目と中身をそろえる。絵文字のつなぎは残す）
         let cleaned = strip_invisible(text.strip_prefix('\u{feff}').unwrap_or(text));
         let text = cleaned.as_str();
@@ -2354,6 +2383,7 @@ impl Hub {
     /// 目標が画面の外で変わったとき、人が画面で見た内容（base）を、確かめたものとして記録する。見たあとに変わっていたら、断る。
     pub fn company_acknowledge_goals(&self, id: &str, base: Option<&str>) -> Result<Value> {
         let b = self.company_biz(id)?;
+        self.assert_goals_here(&b)?;
         let cur = self.company_read_for_edit(&b, &["GOALS.md"])?.ok_or_else(|| anyhow!("目標のファイルがありません"))?;
         if has_invisible(&cur) {
             bail!("目標のファイルに、見えない文字（幅のない文字・文字の向きの制御など）があります。見た目と中身が違うおそれがあるので、確かめた記録にできません。中身を見て「目標を保存」すると、見えない文字を除いて保存します");
@@ -2526,7 +2556,7 @@ impl Hub {
         }
         let dp = one_line(dept.unwrap_or(""), DEPT_TAG_MAX).replace(['[', ']'], "");
         let pr = prio.filter(|p| PRIO_RE.is_match(p)).unwrap_or("");
-        let _g = TASK_FILE_LOCK.lock();
+        let _g = FILE_MOVE_LOCK.lock();
         let none = || anyhow!("TASK.md（タスクの一覧）がありません（先に、仕組みを入れてください）");
         let name = self.company_task_file(&b)?.0.ok_or_else(none)?;
         let cur = self.company_read_for_edit(&b, &[name])?.ok_or_else(none)?;
@@ -2575,7 +2605,7 @@ impl Hub {
             bail!("タスクの一覧の名前を変える・戻すのは、人が画面（🏛 経営）で行います");
         }
         let b = self.company_biz(id)?;
-        let _g = TASK_FILE_LOCK.lock();
+        let _g = FILE_MOVE_LOCK.lock();
         let dir = self.company_dir(&b)?;
         if there(&dir.join(to))? {
             bail!("{to} が、もうあります。上書きしないので、名前は変えません（両方あるときは、どちらを残すかを決めて、片方を片付けてから）");
@@ -3132,7 +3162,7 @@ pub(crate) mod tests {
     fn biz_cwd(hub: &Hub, id: &str) -> String {
         hub.store.data.lock().businesses.iter().find(|b| b.id == id).unwrap().cwd.clone()
     }
-    fn co_file(hub: &Hub, id: &str, name: &str) -> PathBuf {
+    pub(crate) fn co_file(hub: &Hub, id: &str, name: &str) -> PathBuf {
         Path::new(&biz_cwd(hub, id)).join(DIR).join(name)
     }
     fn ok_approvals(hub: &Hub, id: &str) -> Vec<(String, bool)> {

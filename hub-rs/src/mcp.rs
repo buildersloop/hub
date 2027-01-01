@@ -1044,6 +1044,11 @@ mod tests {
             "company_task_files",
             "company_task_move",
             "company:task",
+            // 事業の目標を全社の目標にまとめる・戻す・下書きを見る も、人の画面だけ
+            "company_goals_merge",
+            "company_goals_restore",
+            "company_goals_draft",
+            "company:goals",
             "company_set_stop",
             "company_set_global_stop",
             "company_install",
