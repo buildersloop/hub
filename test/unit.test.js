@@ -1837,6 +1837,132 @@ check('CLAUDE.md の差分：それでも大きすぎるときは null（画面�
       assert.throws(() => pdbId(path.join(d, 'b.exe')), /MSF 7.00/);
     } finally { fs.rmSync(d, { recursive: true, force: true }); }
   });
+  check('配る前の確かめ（test/release-check.js）：exe の中の利用者のフォルダのパスを数え、利用者名を出さない。PDB の Hub の関数の名前を数える', () => {
+    const { findUserPaths, hubNames } = require('./release-check.js');
+    // 作りものの利用者のパス（公開用の検査に当たらないよう、つないで作る）
+    const B = '\\'; const U = 'Us' + 'ers';
+    const u8 = Buffer.from('xx C:' + B + U + B + 'alice' + B + '.cargo' + B + 'registry' + B + 'src' + B + 'a.rs\0 c:/' + U.toLowerCase() + '/alice/x.rs\0', 'latin1');
+    const u16 = Buffer.concat([Buffer.from([0x41]), Buffer.from('D:' + B + U.toUpperCase() + B + 'alice' + B + 'AppData\0', 'utf16le')]);   // 奇数の位置から始まる UTF-16
+    const hits = findUserPaths(Buffer.concat([u8, u16, Buffer.from('C:\\Program Files\\x\0', 'latin1')]));
+    assert.deepStrictEqual(hits.map((h) => h.kind), ['UTF-8', 'UTF-8', 'UTF-16']);
+    assert.ok(hits.every((h) => !h.sample.includes('alice') && h.sample.includes('（利用者）')), JSON.stringify(hits));
+    assert.ok(hits[0].sample.includes('.cargo\\registry'), hits[0].sample);
+    assert.deepStrictEqual(findUserPaths(Buffer.from('C:\\Program Files\\Users-guide.txt /usr/lib', 'latin1')), []);
+    const names = hubNames(Buffer.from('\0buildersloop_hub_v10::hub::Hub::start_session\0buildersloop_hub_v10::hub::Hub::start_session\0core::fmt::write\0buildersloop_hub_v11::crash::read_mark\0', 'latin1'));
+    assert.deepStrictEqual(names, ['buildersloop_hub_v10::hub::Hub::start_session', 'buildersloop_hub_v11::crash::read_mark']);
+    assert.deepStrictEqual(hubNames(Buffer.from('core::fmt::write std::rt::lang_start', 'latin1')), []);
+  });
+  check('配る前の確かめ（test/release-check.js）：リポジトリと部品の置き場の実のパスを数え、パスも、渡したファイルの場所も出さない', () => {
+    const { countPath, pathForms, forbiddenWords, repoMark } = require('./release-check.js');
+    const { spawnSync } = require('child_process');
+    const S = path.sep;
+    const dir = ['D:', 'bh-test', '日本 語', 'repo'].join(S);
+    const buf = Buffer.concat([
+      Buffer.from('\0' + dir + S + 'hub-rs\0' + dir.toUpperCase().split(S).join('/') + '/src\0' + dir.split(S).join(S + S) + '\0D:/bh-test/other\0', 'utf8'),
+      Buffer.from([0x41]), Buffer.from(dir + S + 'x\0', 'utf16le')]);
+    assert.strictEqual(countPath(buf, dir), 4, '大文字・小文字、区切りの向きと重なり、UTF-16 も数える');
+    assert.strictEqual(countPath(Buffer.from('/hub/hub-rs/src/main.rs /cargo/registry'), dir), 0);
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'blh-relcheck-'));
+    try {
+      const repo = path.resolve(__dirname, '..');
+      const home = path.join(d, 'cargo-home'); fs.mkdirSync(home);
+      const run = (tool, args, ch) => { const r = spawnSync(process.execPath, [path.join(__dirname, tool), ...args], { encoding: 'utf8', env: { ...process.env, CARGO_HOME: ch || home } }); return { status: r.status, out: r.stdout + r.stderr }; };
+      const secret = (out) => [repo, d, home].some((p) => out.toLowerCase().includes(p.toLowerCase()) || out.toLowerCase().includes(path.basename(p).toLowerCase() + S));
+      const w = (name, text) => { const p = path.join(d, name); fs.writeFileSync(p, text); return p; };
+      const clean = run('release-check.js', [w('ok.exe', 'xx /hub/hub-rs/src/a.rs /cargo/registry/b.rs')]);
+      assert.ok(clean.status === 0 && clean.out.includes('リポジトリの実のパス：0 回') && clean.out.includes('部品の置き場（CARGO_HOME）の実のパス：0 回'), clean.out);
+      // 許すのは、tauri が入れる <リポジトリの実のパス>\hub-rs の、UTF-8 でぴったり 1 回だけ（作りもののリポジトリで見る）
+      const root = path.join(d, 'build-place'); fs.mkdirSync(root);
+      const real = fs.realpathSync.native(root) + S + 'hub-rs';
+      const mark = (v, o) => repoMark(Buffer.from(v), root, { user: 'no-such-user', words: null, ...o });
+      const pick = ({ total, allowed, tainted, ok }) => [total, allowed, tainted, ok];
+      assert.deepStrictEqual(pick(mark('xx\0/hub/hub-rs/src\0')), [0, false, false, true]);
+      const ptr = Buffer.concat([Buffer.from([0x90, 0x01]), Buffer.from(real), Buffer.from([0xc3, 0x01, 0x40])]);   // 隣が NUL でなくても、字でなければよい
+      for (const v of ['xx\0' + real + '\0yy', real, ptr]) assert.deepStrictEqual(pick(mark(v)), [1, true, false, true]);
+      const flip = real[0] === real[0].toUpperCase() ? real[0].toLowerCase() : real[0].toUpperCase();
+      const no = {
+        二回: '\0' + real + '\0\0' + real + '\0', ぴったりと別の形: '\0' + real + '\0' + real + S + 'src\0', 続きのパス: '\0' + real + S + 'src' + S + 'a.rs\0', 続きのパス2: '\0' + real + '/src\0',
+        前に字: 'xx' + real + '\0', 前に空白: '\0 ' + real + '\0', 後ろに字: '\0' + real + '2\0', 後ろに日本語: '\0' + real + 'の中\0', リポジトリだけ: '\0' + path.dirname(real) + '\0',
+        区切りが逆: '\0' + real.split(S).join('/') + '\0', 大文字小文字: '\0' + flip + real.slice(1) + '\0', UTF16: Buffer.from('\0' + real + '\0', 'utf16le'),
+        ぴったりとUTF16: Buffer.concat([Buffer.from('\0' + real + '\0'), Buffer.from('\0' + real + '\0', 'utf16le')]),
+      };
+      for (const [k, v] of Object.entries(no)) { const m = mark(v); assert.ok(m.total >= 1 && !m.allowed && !m.ok, k + JSON.stringify(m)); }
+      // 許した字に、利用者名・禁止語・メールの形が入っていれば「よくない」
+      for (const o of [{ user: 'BUILD-place' }, { words: ['ほかの語', 'Build-Place'] }]) assert.deepStrictEqual(pick(mark('\0' + real + '\0', o)), [1, true, true, false], JSON.stringify(o));
+      const mailRoot = path.join(d, 'someone@example.com'); fs.mkdirSync(mailRoot);
+      assert.strictEqual(repoMark(Buffer.from(path.join(fs.realpathSync.native(mailRoot), 'hub-rs')), mailRoot, { user: 'no-such-user', words: [] }).tainted, true);
+      assert.strictEqual(forbiddenWords(root), null, 'ファイルが無ければ null（「見ていません」と出す）');
+      fs.mkdirSync(path.join(root, 'private')); fs.writeFileSync(path.join(root, 'private', 'forbidden-words.txt'), '# 説明\r\n\r\n ひみつ \r\nabc\n');
+      assert.deepStrictEqual(forbiddenWords(root), ['ひみつ', 'abc']);
+      // 動かした形：ほかの形は「よくない」。許す 1 回があっても、利用者のフォルダ・部品の置き場の検査はそのまま
+      const here = fs.realpathSync.native(repo) + S + 'hub-rs';
+      const one = run('release-check.js', [w('one.exe', 'xx\0' + here + '\0yy')]);
+      assert.ok(one.out.includes('リポジトリの実のパス：1 回（tauri が入れる、許した 1 回）'), one.out);
+      assert.strictEqual(one.out.includes('手元の禁止語は、見ていません'), !fs.existsSync(path.join(repo, 'private', 'forbidden-words.txt')), one.out);
+      if (!repo.toLowerCase().includes(os.userInfo().username.toLowerCase()) && !/[\\/]users[\\/]/i.test(here) && !one.out.includes('どれかが入っています')) assert.strictEqual(one.status, 0, one.out);
+      const r1 = run('release-check.js', [w('no.exe', '\0' + here + S + 'src\0')]);
+      assert.ok(r1.status === 1 && r1.out.includes('リポジトリの実のパス：1 回（許すのは') && r1.out.includes('よくない'), r1.out);
+      const mixed = run('release-check.js', [w('mix.exe', '\0' + here + '\0C:' + S + 'Us' + 'ers' + S + 'alice' + S + 'x\0')]);
+      assert.ok(mixed.status === 1 && !mixed.out.includes('alice'), mixed.out);
+      const r2 = run('release-check.js', [w('home.exe', Buffer.from(fs.realpathSync.native(home) + S + 'registry', 'utf16le'))]);
+      assert.ok(r2.status === 1 && /CARGO_HOME）の実のパス：[1-9]\d* 回/.test(r2.out), r2.out);
+      // 部品の置き場が無ければ、「0 回」と言わずに止まる
+      const r3 = run('release-check.js', [path.join(d, 'ok.exe')], path.join(d, 'no-such-home'));
+      assert.ok(r3.status === 2 && r3.out.includes('読めません：ENOENT'), r3.out);
+      assert.throws(() => pathForms(path.join(d, 'no-such-home')), /ENOENT/);
+      // 読めないとき：エラーの種類だけ。渡したパスは出さない
+      const gone = path.join(d, 'gone.exe');
+      for (const r of [run('release-check.js', [gone]), run('pdb-id.js', [gone, gone])]) assert.ok(r.status === 2 && r.out.trim().endsWith('読めません：ENOENT') && !r.out.includes('gone'), r.out);
+      const bad = run('pdb-id.js', [w('bad.exe', Buffer.alloc(0x200)), gone]);
+      assert.ok(bad.status === 2 && bad.out.trim() === '読めません：中身の形が違います', bad.out);
+      for (const r of [r1, r3, bad]) assert.ok(!secret(r.out), r.out);
+      assert.ok(!r2.out.includes('registry') || !secret(r2.out), r2.out);
+    } finally { fs.rmSync(d, { recursive: true, force: true }); }
+  });
+  check('tauri の設定：devUrl と devCsp が無い（custom-protocol なしの組み立てでは、配る exe でもそちらが使われるため）', () => {
+    const rs = path.join(__dirname, '..', 'hub-rs');
+    // 重ねて読まれる設定（tauri.windows.conf.json・Tauri.toml など）も、置かない
+    assert.deepStrictEqual(fs.readdirSync(rs).filter((n) => /^tauri\b.*\.(json5?|toml)$/i.test(n)), ['tauri.conf.json']);
+    const conf = JSON.parse(fs.readFileSync(path.join(rs, 'tauri.conf.json'), 'utf8'));
+    const keys = []; const walk = (o) => { if (o && typeof o === 'object') for (const [k, v] of Object.entries(o)) { keys.push(k.toLowerCase().replace(/-/g, '')); walk(v); } };
+    walk(conf);
+    assert.ok(keys.includes('frontenddist') && keys.includes('csp'), '設定を読めている');
+    assert.ok(!keys.includes('devurl') && !keys.includes('devcsp'), keys.join());
+  });
+  check('配る exe の組み立て：TAURI_CONFIG・RUSTFLAGS が入っていれば、cargo を動かす前に止まる（値は出さない）', () => {
+    const { blockedEnv } = require('./build-release.js');
+    const conf = '{"build":{"devUrl":"http://himitsu.example"}}';
+    for (const e of [{ TAURI_CONFIG: conf }, { TAURI_CONFIG: '' }, { tauri_config: conf }]) assert.strictEqual(blockedEnv(e), 'TAURI_CONFIG', JSON.stringify(e));
+    for (const e of [{ RUSTFLAGS: '-g' }, { CARGO_ENCODED_RUSTFLAGS: '-g' }]) assert.strictEqual(blockedEnv(e), 'RUSTFLAGS', JSON.stringify(e));
+    for (const e of [{}, { RUSTFLAGS: '' }, { TAURI_CONFIG_X: 'a', PATH: 'x' }]) assert.strictEqual(blockedEnv(e), null, JSON.stringify(e));
+    // 動かした形：PATH を空のフォルダだけにして、cargo は動かさない（止まらなければ「cargo を動かせません」になる）
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-nocargo-'));
+    try {
+      const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(path|tauri_config|rustflags|cargo_encoded_rustflags)$/i.test(k)));
+      const run = (o) => { const r = require('child_process').spawnSync(process.execPath, [path.join(__dirname, 'build-release.js')], { cwd: empty, env: { ...base, PATH: empty, ...o }, encoding: 'utf8' }); return { status: r.status, out: r.stdout + r.stderr }; };
+      for (const v of [conf, '']) { const r = run({ TAURI_CONFIG: v }); assert.ok(r.status === 2 && r.out.includes('止めます：TAURI_CONFIG') && !r.out.includes('himitsu') && !r.out.includes('パスの置き換え：'), r.out); }
+      const rf = run({ RUSTFLAGS: '-g' }); assert.ok(rf.status === 2 && rf.out.includes('止めます：RUSTFLAGS'), rf.out);
+      const none = run({}); assert.ok(none.out.includes('パスの置き換え：') && none.out.includes('cargo を動かせません') && !none.out.includes('止めます'), none.out);
+    } finally { fs.rmSync(empty, { recursive: true, force: true }); }
+  });
+  check('配る exe の組み立て（test/build-release.js）：部品の置き場・リポジトリ・外の出力先を、中立の名前に置き換える', () => {
+    const { remapFlags } = require('./build-release.js');
+    const home = path.resolve('D:/bh-test/home/.cargo'); const root = path.resolve('D:/bh-test/repo');
+    assert.deepStrictEqual(remapFlags({ CARGO_HOME: home }, root, []), [`--remap-path-prefix=${home}=/cargo`, `--remap-path-prefix=${root}=/hub`]);
+    // 出力先がリポジトリの外なら、それも置き換える（引数・= の形・環境変数のどれでも）。中なら、リポジトリの置き換えで足りる
+    const out = path.resolve('D:/bh-test/out');
+    for (const [args, env] of [[['--target-dir', out], {}], [[`--target-dir=${out}`], {}], [[], { CARGO_TARGET_DIR: out }]]) {
+      assert.deepStrictEqual(remapFlags({ CARGO_HOME: home, ...env }, root, args).slice(2), [`--remap-path-prefix=${out}=/target`], JSON.stringify(args));
+    }
+    assert.strictEqual(remapFlags({ CARGO_HOME: home }, root, ['--target-dir', 'hub-rs/target/x']).length, 2);
+    // CARGO_HOME が無ければ、ホームの .cargo
+    assert.ok(remapFlags({}, root, [])[0].startsWith(`--remap-path-prefix=${path.join(os.homedir(), '.cargo')}=`));
+    // 実のパスは、画面に出さない（出すのは置き換えの先の名前だけ）
+    const src = fs.readFileSync(path.join(__dirname, 'build-release.js'), 'utf8');
+    const outs = src.split(/\r?\n/).filter((l) => /console\.(log|error)\(/.test(l));
+    assert.ok(outs.length >= 3, outs.join('\n'));
+    for (const l of outs) for (const m of l.matchAll(/\$\{([^}]*)\}/g)) assert.ok(/^(flags\.length > 2 \?.*|r\.error\.message)$/.test(m[1]), '実のパスを出さない：' + l);
+  });
   await checkAsync('会話での承認：端末の打鍵に、貼り付け・IME の確定・修飾キーつきの Enter の印を付ける', async () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'hub-rs', 'ui', 'renderer.js'), 'utf8').replace(/\r\n/g, '\n');
     const fn = /\nfunction typedMarks\(body\) \{[\s\S]*?\n\}\n/.exec(src)[0];
